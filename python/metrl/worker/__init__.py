@@ -12,6 +12,7 @@ from metrl._core import (
     SampleResponse,
     SamplingParams,
     TensorData,
+    TrainingState,
 )
 from metrl.worker.adapters import AdapterCache
 from metrl.worker.compute import ComputeThread
@@ -37,4 +38,5 @@ __all__ = [
     "SamplingParams",
     "TensorData",
     "Trainer",
+    "TrainingState",
 ]

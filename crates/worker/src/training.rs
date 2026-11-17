@@ -9,13 +9,14 @@ use bytes::Bytes;
 use error_stack::Report;
 use metrl_object::ObjectError;
 use metrl_proto::worker::{
-    self, BindRequest, ExecuteRequest, ExecuteResponse, ForwardBackwardDone, OptimStepDone,
-    SaveWeightsForSamplerDone, TaskFailed, execute_request, execute_response,
+    self, BindRequest, CheckpointRequest, ExecuteRequest, ExecuteResponse, ForwardBackwardDone,
+    LoadStateDone, OptimStepDone, SaveStateDone, SaveWeightsForSamplerDone, TaskFailed,
+    execute_request, execute_response,
 };
 use metrl_types::{AdamParams, Generation, ModelId, Seq};
 use parking_lot::Mutex;
 
-use crate::{Trainer, WorkerError, adapter, tinker};
+use crate::{Trainer, WorkerError, adapter, state, tinker};
 
 /// The server's worker client gives up after 30 seconds. A call that waits
 /// longer for the model's slot answers `Unavailable` before then, so the
@@ -37,9 +38,18 @@ struct Bound {
     generation: Generation,
     /// Named in a saved adapter's config.
     base: String,
+    /// The last seq the state reflected when this worker created it.
+    start: Seq,
     /// The last task that ran, so a repeated call returns its response
     /// instead of applying it twice.
     last: Option<Ran>,
+}
+
+impl Bound {
+    /// The last seq the model's state reflects.
+    fn at(&self) -> Seq {
+        self.last.as_ref().map_or(self.start, |last| last.seq)
+    }
 }
 
 /// A task the engine ran, kept as soon as the engine returns so that nothing
@@ -71,31 +81,51 @@ impl<T: Trainer> Training<T> {
         Arc::clone(models.entry(model).or_default())
     }
 
-    pub(crate) async fn bind(&self, request: BindRequest) -> Result<(), Report<WorkerError>> {
+    /// Returns the last seq the model's state reflects.
+    pub(crate) async fn bind(&self, request: BindRequest) -> Result<Seq, Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
         let generation = Generation(request.generation);
         let slot = self.slot(model);
         let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
             .await
             .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
-        match guard.as_mut() {
+        let at = match guard.as_mut() {
             Some(bound) if bound.generation > generation => {
                 return Err(Report::new(WorkerError::Superseded));
             }
-            Some(bound) => bound.generation = generation,
-            None => {
+            Some(bound) if !request.rebuild => {
+                bound.generation = generation;
+                bound.at()
+            }
+            // Already rebuilt from this source with no task run since, as by a
+            // Bind the server gave up on but that still ran to the end; a
+            // second rebuild would only repeat it, and repeat its timeout.
+            Some(bound) if bound.last.is_none() && bound.start == Seq(request.source_seq) => {
+                bound.generation = generation;
+                bound.start
+            }
+            _ => {
+                // Dropped first, so a failure below leaves no state that a
+                // later Bind would trust.
+                *guard = None;
                 self.trainer
                     .create_model(model, &request.base, request.lora_rank, request.seed)
                     .await?;
+                if let Some(source) = &request.source {
+                    self.load_state(model, source).await?;
+                }
+                let start = Seq(request.source_seq);
                 *guard = Some(Bound {
                     generation,
                     base: request.base,
+                    start,
                     last: None,
                 });
+                start
             }
-        }
+        };
         drop(guard);
-        Ok(())
+        Ok(at)
     }
 
     pub(crate) async fn execute(
@@ -108,23 +138,30 @@ impl<T: Trainer> Training<T> {
         let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
             .await
             .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
-        let Some(bound) = guard.as_mut() else {
-            return Err(Report::new(WorkerError::Unbound));
-        };
-        if bound.generation > generation {
-            return Err(Report::new(WorkerError::Superseded));
-        }
-        if bound.generation < generation {
-            return Err(Report::new(WorkerError::Unbound));
-        }
+        let bound = owned(&mut guard, generation)?;
         match &bound.last {
             Some(last) if last.seq == seq => {}
-            Some(last) if last.seq > seq => return Err(Report::new(WorkerError::Superseded)),
+            _ if seq <= bound.at() => return Err(Report::new(WorkerError::Superseded)),
             _ => {
                 let task = request.task.ok_or_else(|| {
                     Report::new(WorkerError::Failed).attach("execute request has no task")
                 })?;
-                bound.last = Some(self.run(model, seq, &bound.base, task).await?);
+                let mut ran = self.run(model, seq, &bound.base, task).await?;
+                if request.replay {
+                    ran.unwritten.clear();
+                    if matches!(
+                        ran.response.outcome,
+                        Some(execute_response::Outcome::Failed(_))
+                    ) {
+                        // It failed after the engine ran it, as on a worker
+                        // check, so the state may hold it; the next Bind
+                        // rebuilds instead of trusting it.
+                        *guard = None;
+                        drop(guard);
+                        return Ok(ran.response);
+                    }
+                }
+                bound.last = Some(ran);
             }
         }
         let last = bound
@@ -133,18 +170,28 @@ impl<T: Trainer> Training<T> {
             .expect("the task that ran or repeated is the last one");
         // In order, so a checkpoint's manifest lands after its files.
         while let Some(output) = last.unwritten.first() {
-            match self.object.put(&output.key, output.body.clone()).await {
+            match self.put(&output.key, output.body.clone()).await {
                 Ok(()) => {
                     last.unwritten.remove(0);
                 }
-                // Retrying cannot store the output, so the step fails rather
-                // than hold the model forever.
+                // Retrying cannot store the output, so the task gives up on it
+                // rather than hold the model forever.
                 Err(report) if matches!(report.current_context(), ObjectError::Rejected) => {
-                    let report = report.change_context(WorkerError::Failed);
-                    last.response = ExecuteResponse {
-                        outcome: Some(failed(seq, &report)),
-                    };
                     last.unwritten.clear();
+                    // The gradients are pending all the same, and replay runs
+                    // only tasks that did not fail, so the outcome stays; its
+                    // result reads as failed, because the output is missing.
+                    if matches!(
+                        last.response.outcome,
+                        Some(execute_response::Outcome::ForwardBackward(_))
+                    ) {
+                        tracing::error!(error = ?report, "cannot store a forward-backward output");
+                    } else {
+                        let report = report.change_context(WorkerError::Failed);
+                        last.response = ExecuteResponse {
+                            outcome: Some(failed(seq, &report)),
+                        };
+                    }
                 }
                 Err(report) => return Err(report.change_context(WorkerError::Unavailable)),
             }
@@ -152,6 +199,43 @@ impl<T: Trainer> Training<T> {
         let response = last.response.clone();
         drop(guard);
         Ok(response)
+    }
+
+    /// Saves the model's training state, which must reflect `request.seq`,
+    /// under `request.prefix` without running a task.
+    pub(crate) async fn checkpoint(
+        &self, request: CheckpointRequest,
+    ) -> Result<(), Report<WorkerError>> {
+        let model = model_id(&request.model_id)?;
+        let slot = self.slot(model);
+        let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
+            .await
+            .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
+        let bound = owned(&mut guard, Generation(request.generation))?;
+        if bound.at() != Seq(request.seq) {
+            return Err(Report::new(WorkerError::Failed).attach(format!(
+                "the state reflects seq {}, not {}",
+                bound.at().0,
+                request.seq
+            )));
+        }
+        let outputs = outputs(&request.prefix, self.save_state(model, &bound.base).await?);
+        // In order, so the manifest lands after the files.
+        for output in &outputs {
+            self.object
+                .put(&output.key, output.body.clone())
+                .await
+                .map_err(|report| {
+                    let retryable = !matches!(report.current_context(), ObjectError::Rejected);
+                    report.change_context(if retryable {
+                        WorkerError::Unavailable
+                    } else {
+                        WorkerError::Failed
+                    })
+                })?;
+        }
+        drop(guard);
+        Ok(())
     }
 
     /// Runs the task on the engine. Fails, keeping nothing, only on an object
@@ -212,25 +296,44 @@ impl<T: Trainer> Training<T> {
             execute_request::Task::SaveWeightsForSampler(task) => {
                 match self.save_weights_for_sampler(model, base).await {
                     Ok(files) => {
-                        let outputs: Vec<_> = files
-                            .into_iter()
-                            .map(|file| {
-                                Output {
-                                    key: format!("{}{}", task.prefix, file.name),
-                                    body: file.body,
-                                }
-                            })
-                            .collect();
+                        let outputs = outputs(&task.prefix, files);
                         let done = execute_response::Outcome::SaveWeightsForSampler(
                             SaveWeightsForSamplerDone {
                                 prefix: task.prefix,
-                                size_bytes: outputs.iter().map(|o| o.body.len() as u64).sum(),
+                                size_bytes: size_bytes(&outputs),
                             },
                         );
                         (done, outputs)
                     }
                     Err(report) => (failed(seq, &report), Vec::new()),
                 }
+            }
+            execute_request::Task::SaveState(task) => {
+                match self.save_state(model, base).await {
+                    Ok(files) => {
+                        let outputs = outputs(&task.prefix, files);
+                        let done = execute_response::Outcome::SaveState(SaveStateDone {
+                            prefix: task.prefix,
+                            size_bytes: size_bytes(&outputs),
+                        });
+                        (done, outputs)
+                    }
+                    Err(report) => (failed(seq, &report), Vec::new()),
+                }
+            }
+            execute_request::Task::LoadState(task) => {
+                let outcome = match self.load_state(model, &task).await {
+                    Ok(()) => {
+                        execute_response::Outcome::LoadState(LoadStateDone {
+                            prefix: task.prefix,
+                        })
+                    }
+                    Err(report) if matches!(report.current_context(), WorkerError::Unavailable) => {
+                        return Err(report);
+                    }
+                    Err(report) => failed(seq, &report),
+                };
+                (outcome, Vec::new())
             }
         };
         Ok(Ran {
@@ -276,6 +379,60 @@ impl<T: Trainer> Training<T> {
         let weights = self.trainer.save_weights_for_sampler(model).await?;
         adapter::files(&weights, base)
     }
+
+    /// The files of the model's current training state, in write order.
+    async fn save_state(
+        &self, model: ModelId, base: &str,
+    ) -> Result<Vec<adapter::File>, Report<WorkerError>> {
+        let state = self.trainer.save_state(model).await?;
+        state::files(&state, base)
+    }
+
+    /// Writes one of a task's outputs.
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), Report<ObjectError>> {
+        // Chaos tests stand for an object store that refuses the write, as
+        // after a credential expires.
+        fail::fail_point!("worker_reject_output", |_| {
+            Err(Report::new(ObjectError::Rejected).attach(format!("put {key}")))
+        });
+        self.object.put(key, body).await
+    }
+
+    /// Loads the state saved under `source.prefix` into the model.
+    async fn load_state(
+        &self, model: ModelId, source: &worker::LoadState,
+    ) -> Result<(), Report<WorkerError>> {
+        let loaded = state::load(&self.object, &source.prefix, source.optimizer).await?;
+        self.trainer.load_state(model, loaded).await
+    }
+}
+
+/// The model's state as `generation` bound it.
+fn owned(
+    slot: &mut Option<Bound>, generation: Generation,
+) -> Result<&mut Bound, Report<WorkerError>> {
+    match slot {
+        Some(bound) if bound.generation > generation => Err(Report::new(WorkerError::Superseded)),
+        Some(bound) if bound.generation == generation => Ok(bound),
+        _ => Err(Report::new(WorkerError::Unbound)),
+    }
+}
+
+/// A checkpoint's files as the outputs that write them under `prefix`.
+fn outputs(prefix: &str, files: Vec<adapter::File>) -> Vec<Output> {
+    files
+        .into_iter()
+        .map(|file| {
+            Output {
+                key: format!("{prefix}{}", file.name),
+                body: file.body,
+            }
+        })
+        .collect()
+}
+
+fn size_bytes(outputs: &[Output]) -> u64 {
+    outputs.iter().map(|output| output.body.len() as u64).sum()
 }
 
 /// The outcome of a task the engine rejected or failed.
@@ -293,7 +450,6 @@ fn failed(seq: Seq, report: &Report<WorkerError>) -> execute_response::Outcome {
 
 fn model_id(id: &str) -> Result<ModelId, Report<WorkerError>> {
     use error_stack::ResultExt;
-    uuid::Uuid::parse_str(id)
-        .map(ModelId)
-        .change_context_lazy(|| WorkerError::Invalid("model_id must be a UUID".to_owned()))
+    id.parse()
+        .change_context_lazy(|| WorkerError::Invalid(format!("model_id {id:?} is not a model id")))
 }

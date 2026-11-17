@@ -1,5 +1,5 @@
 # Hawk links against compiler internals and only runs on this exact toolchain.
-hawk_toolchain := "1.99.0"
+hawk_toolchain := "1.100.0"
 
 default:
     @just --list
@@ -59,13 +59,13 @@ lint:
 test: up
     cargo nextest run --workspace --all-targets --all-features --no-tests=pass
     cargo build -p metrl-bin --bin metrl-server --features failpoints
-    uv run --no-sync maturin develop --uv --generate-stubs
+    uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
     uv run --no-sync pytest -q
 
 # E2E on the MLX engine with a tiny Qwen3; macOS only, outside `check`
 test-mlx: up
     cargo build -p metrl-bin --bin metrl-server --features failpoints
-    uv run --no-sync maturin develop --uv --generate-stubs
+    uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
     uv run --no-sync pytest -q tests/test_mlx.py
 
 # Everything CI checks except the stable toolchain

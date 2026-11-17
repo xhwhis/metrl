@@ -1,15 +1,15 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use error_stack::Report;
 use metrl_proto::worker::{self, SampleRequest};
 use metrl_server::{SampleResult, Sampling, ServerError};
-use metrl_types::{ModelId, Role, SessionId};
+use metrl_types::{Role, SamplerId, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::extract::{ApiJson, Org};
+use crate::extract::{ApiJson, ApiPath, Org};
 
 /// With `parallel_fwdbwd_chunks` the SDK sends a split call's first chunk
 /// last, so 64 later chunks waiting for it would leave it rejected by the
@@ -75,13 +75,13 @@ pub(crate) async fn create_sampler(
 }
 
 pub(crate) async fn sampler(
-    Org(org): Org, State(service): State<Sampling>, Path(id): Path<String>,
+    Org(org): Org, State(service): State<Sampling>, ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     use error_stack::ResultExt;
-    let model = uuid::Uuid::parse_str(&id)
-        .map(ModelId)
+    let sampler = uuid::Uuid::parse_str(&id)
+        .map(SamplerId)
         .change_context(ServerError::Invalid("sampler_id must be a UUID"))?;
-    let sampler = service.sampler(&org, model).await?;
+    let sampler = service.sampler(&org, sampler).await?;
     Ok(Json(json!({
         "sampler_id": id, "base_model": sampler.base, "model_path": sampler.model_path,
     })))
@@ -104,7 +104,7 @@ pub(crate) async fn capabilities(_: Org, State(service): State<Sampling>) -> Jso
 
 #[derive(Deserialize)]
 pub(crate) struct Sample {
-    sampling_session_id: ModelId,
+    sampling_session_id: SamplerId,
     seq_id: u64,
     num_samples: u32,
     prompt: Prompt,

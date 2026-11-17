@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use error_stack::Report;
-use metrl_types::{ModelId, RequestId, Seq, ServerId, WorkerId};
+use metrl_types::{RequestId, Seq, ServerId, WorkerId};
 use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
 use tokio::sync::watch;
 use tokio_postgres::config::Host;
@@ -356,7 +356,7 @@ fn delete(relation: &Relation, key: &[Value]) -> Result<Change, Report<MetaError
         }
         "tasks" => {
             Ok(Change::DeleteTask {
-                model: ModelId(row.get("model_id")?),
+                model: view::model_id(&row, "model_id")?,
                 seq: Seq(row.get::<i64>("seq")? as u64),
             })
         }

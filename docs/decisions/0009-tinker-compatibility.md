@@ -13,6 +13,13 @@ would give us nothing they need.
 - `proto/tinker.proto` is generated from the SDK's wire descriptor by
   `just tinker-proto`; on upgrade, regenerate it and diff the SDK's `types/` and routes
   against the API.
+- Model ids follow Tinker's `{session_id}:train:{model_seq_id}`: the SDK derives it
+  when it creates a model by `load_weights`, without reading the server's answer.
+- A save's name holds at most 128 bytes and its `user_metadata` at most 512 bytes of
+  JSON. Both live in the task's input and in its checkpoint row, and a load's name in
+  its task's input; a row Postgres moves out of line streams its unchanged columns
+  without their values when the outcome is recorded, which no view can apply, so
+  every server would rescan.
 - Everything internal may change without compatibility.
 
 ## Alternatives

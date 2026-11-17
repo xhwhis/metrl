@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
-use metrl_types::{Generation, ModelId, OrgId, Outcome, RequestId, Seq, ServerId, WorkerId};
+use metrl_types::{
+    CheckpointKind, Generation, ModelId, OrgId, Outcome, RequestId, Seq, ServerId, WorkerId,
+};
 use tokio_postgres::types::Json;
 
-use crate::view::Columns;
-use crate::{MetaError, Store};
+use crate::view::{self, Columns};
+use crate::{MetaError, Store, store};
 
 /// A model this server owns, as of its last lease renewal.
 #[derive(Clone, Debug)]
@@ -23,27 +25,44 @@ pub struct Lease {
     pub base_revision: String,
     pub lora_rank: u32,
     pub seed: u64,
-    /// The trainer that holds the model's state, if any task has run.
+    /// The trainer that holds the model's state, recorded when an owner binds
+    /// one; `None` until the first bind.
     pub worker: Option<WorkerId>,
+    /// The checkpoint a model created by `load_weights` starts from. Until
+    /// the model has an auto checkpoint, a trainer that builds its state
+    /// loads this one and replays every applied task.
+    pub source: Option<Load>,
 }
 
-/// The checkpoint a `save_weights_for_sampler` task wrote. Its base, revision,
-/// and rank are the model's.
+/// A training checkpoint a trainer loads into a model.
+#[derive(Clone, Debug)]
+pub struct Load {
+    pub prefix: String,
+    pub optimizer: bool,
+}
+
+/// A training state an owner saved on its own, outside the task log.
+#[derive(Clone, Debug)]
+pub struct AutoCheckpoint {
+    /// The last seq the state reflects.
+    pub seq: Seq,
+    pub prefix: String,
+}
+
+/// The checkpoint a save task wrote. Its base, revision, and rank are the
+/// model's.
 pub struct NewCheckpoint<'a> {
     /// The save's request.
     pub id: RequestId,
+    pub kind: CheckpointKind,
     pub name: Option<&'a str>,
+    /// Replaces the model's checkpoint of the same kind and name.
+    pub overwrite: bool,
     pub prefix: &'a str,
     pub size_bytes: u64,
     pub ttl_seconds: Option<u64>,
     pub user_metadata: &'a BTreeMap<String, String>,
 }
-
-/// Bounds each owner write. A link that freezes mid-query would otherwise
-/// hold the write until TCP gives up, while renewals on other connections
-/// keep the lease and no other server can take the model over. Every write
-/// it bounds is safe to repeat if it committed before the timeout.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Store {
     /// Extends this server's leases by `ttl`, takes over every model whose
@@ -63,18 +82,37 @@ impl Store {
         rows.iter().map(lease).collect()
     }
 
+    /// The last seq the model applied, or `None` when the model is not in the
+    /// org. Read on its own, because sweeps delete applied tasks.
+    pub async fn applied(
+        &self, org: &OrgId, model: ModelId,
+    ) -> Result<Option<Seq>, Report<MetaError>> {
+        self.client()
+            .await?
+            .query_opt(
+                include_str!("../sql/select_applied.sql"),
+                &[&model.to_string(), &org.0],
+            )
+            .await
+            .change_context(MetaError::Query)?
+            .as_ref()
+            // Seqs are stored as bigint; the cast round-trips.
+            .map(|row| Columns::get::<i64>(row, "applied").map(|applied| Seq(applied as u64)))
+            .transpose()
+    }
+
     /// Records the trainer that holds the model's state. False once a newer
     /// generation owns the model.
     pub async fn record_worker(
         &self, lease: &Lease, worker: WorkerId,
     ) -> Result<bool, Report<MetaError>> {
-        bounded(async {
+        store::bounded(async {
             self.client()
                 .await?
                 .execute(
                     include_str!("../sql/record_worker.sql"),
                     &[
-                        &lease.model.0,
+                        &lease.model.to_string(),
                         &(lease.generation.0 as i64),
                         &worker.0,
                         &lease.org.0,
@@ -102,22 +140,23 @@ impl Store {
     }
 
     /// Records a finished save with the checkpoint it wrote and advances
-    /// `applied` to it. When another of the model's checkpoints holds the
-    /// name, records `name_taken` instead and no checkpoint. False once a
-    /// newer generation owns the model.
+    /// `applied` to it. When another of the model's checkpoints of the same
+    /// kind holds the name and the save does not overwrite it, records
+    /// `name_taken` instead and no checkpoint. False once a newer generation
+    /// owns the model.
     pub async fn complete_save(
         &self, lease: &Lease, seq: Seq, saved: &Outcome, name_taken: &Outcome,
         checkpoint: &NewCheckpoint<'_>,
     ) -> Result<bool, Report<MetaError>> {
         // Sizes and ttls are stored as bigint; the casts round-trip.
-        bounded(async {
+        store::bounded(async {
             let row = self
                 .client()
                 .await?
                 .query_one(
                     include_str!("../sql/complete_save.sql"),
                     &[
-                        &lease.model.0,
+                        &lease.model.to_string(),
                         &(lease.generation.0 as i64),
                         &(seq.0 as i64),
                         &Json(saved),
@@ -129,11 +168,63 @@ impl Store {
                         &(checkpoint.size_bytes as i64),
                         &checkpoint.ttl_seconds.map(|ttl| ttl as i64),
                         &Json(checkpoint.user_metadata),
+                        &view::kind_text(checkpoint.kind),
+                        &checkpoint.overwrite,
                     ],
                 )
                 .await
                 .change_context(MetaError::Query)?;
             Columns::get(&row, "owned")
+        })
+        .await
+    }
+
+    /// Records an auto checkpoint the trainer wrote and drops all but it and
+    /// the newest one before it. False once a newer generation owns the model.
+    pub async fn record_auto_checkpoint(
+        &self, lease: &Lease, checkpoint: &AutoCheckpoint,
+    ) -> Result<bool, Report<MetaError>> {
+        store::bounded(async {
+            let row = self
+                .client()
+                .await?
+                .query_one(
+                    include_str!("../sql/record_auto_checkpoint.sql"),
+                    &[
+                        &lease.model.to_string(),
+                        &(lease.generation.0 as i64),
+                        &(checkpoint.seq.0 as i64),
+                        &lease.org.0,
+                        &checkpoint.prefix,
+                    ],
+                )
+                .await
+                .change_context(MetaError::Query)?;
+            Columns::get(&row, "owned")
+        })
+        .await
+    }
+
+    /// The model's newest auto checkpoint.
+    pub async fn latest_auto_checkpoint(
+        &self, lease: &Lease,
+    ) -> Result<Option<AutoCheckpoint>, Report<MetaError>> {
+        store::bounded(async {
+            self.client()
+                .await?
+                .query_opt(
+                    include_str!("../sql/select_latest_auto_checkpoint.sql"),
+                    &[&lease.model.to_string(), &lease.org.0],
+                )
+                .await
+                .change_context(MetaError::Query)?
+                .map(|row| {
+                    Ok(AutoCheckpoint {
+                        seq: Seq(Columns::get::<i64>(&row, "seq")? as u64),
+                        prefix: Columns::get(&row, "prefix")?,
+                    })
+                })
+                .transpose()
         })
         .await
     }
@@ -150,14 +241,14 @@ impl Store {
     async fn fenced_write(
         &self, statement: &str, lease: &Lease, seq: Seq, outcome: &Outcome,
     ) -> Result<bool, Report<MetaError>> {
-        bounded(async {
+        store::bounded(async {
             let row = self
                 .client()
                 .await?
                 .query_one(
                     statement,
                     &[
-                        &lease.model.0,
+                        &lease.model.to_string(),
                         &(lease.generation.0 as i64),
                         &(seq.0 as i64),
                         &Json(outcome),
@@ -172,19 +263,10 @@ impl Store {
     }
 }
 
-async fn bounded<T>(
-    write: impl Future<Output = Result<T, Report<MetaError>>>,
-) -> Result<T, Report<MetaError>> {
-    tokio::time::timeout(WRITE_TIMEOUT, write)
-        .await
-        .change_context(MetaError::Unavailable)
-        .attach(format!("no answer within {}s", WRITE_TIMEOUT.as_secs()))?
-}
-
 // Generations, seqs, and seeds are stored as bigint; the casts round-trip.
 fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
     Ok(Lease {
-        model: ModelId(row.get("id")?),
+        model: view::model_id(row, "id")?,
         org: OrgId(row.get("org_id")?),
         generation: Generation(row.get::<i64>("generation")? as u64),
         applied: Seq(row.get::<i64>("applied")? as u64),
@@ -193,5 +275,9 @@ fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
         lora_rank: row.get::<i32>("lora_rank")? as u32,
         seed: row.get::<i64>("seed")? as u64,
         worker: row.get::<Option<_>>("worker_id")?.map(WorkerId),
+        source: match (row.get("source_prefix")?, row.get("source_optimizer")?) {
+            (Some(prefix), Some(optimizer)) => Some(Load { prefix, optimizer }),
+            _ => None,
+        },
     })
 }

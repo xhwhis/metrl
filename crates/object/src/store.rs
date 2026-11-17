@@ -12,7 +12,7 @@ use crate::ObjectError;
 
 /// The object store, rooted at the configured URL's path.
 #[derive(Clone)]
-pub struct Store(Arc<dyn ObjectStore>);
+pub struct Store(pub(crate) Arc<dyn ObjectStore>);
 
 pub fn open(config: &ObjectConfig) -> Result<Store, Report<ObjectError>> {
     let url = Url::parse(&config.url)
@@ -67,7 +67,7 @@ impl Store {
     }
 }
 
-fn report(error: object_store::Error) -> Report<ObjectError> {
+pub(crate) fn report(error: object_store::Error) -> Report<ObjectError> {
     let context = match error {
         object_store::Error::NotFound { .. }
         | object_store::Error::PermissionDenied { .. }

@@ -9,11 +9,13 @@ through the Tinker SDK.
 - Each test gets its own Postgres database cloned from a template, and its own
   object store prefix.
 - Chaos uses `fail` points in Rust (`failpoints` feature) and `METRL_MOCK_FAULT` in the
-  mock engine. Assert on recovered results, not on logs. Seeded runs print their seed.
-- `just test` builds `metrl-server` with `--features failpoints`; a test turns fail
-  points on by setting `FAILPOINTS` (`name=action;…`) for a process it spawns, and
-  checks that the fault took effect, so a build without the feature fails instead of
-  passing without the fault.
+  mock engine. Assert on recovered results, not on logs. Randomized tests take the
+  `seed` fixture; a failure's report prints `METRL_TEST_SEED`, which repeats the run.
+- `just test` builds `metrl-server` and `metrl-py` with `--features failpoints`; a test
+  turns fail points on by setting `FAILPOINTS` (`name=action;…`) for a process it
+  spawns, through `server_env` or `worker_extra_env` for the cluster's own, and checks
+  that the fault took effect, so a build without the feature fails instead of passing
+  without the fault.
 - Multi-tenant flows must interleave at least two orgs and match isolated runs.
 - Add a test for a user-visible behavior or a real failure mode. Do not add tests for
   coverage or to restate an implementation.

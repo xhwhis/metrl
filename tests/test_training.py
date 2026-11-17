@@ -1,8 +1,16 @@
 import asyncio
+import contextlib
 import itertools
+import json
 import math
+import os
+import random
+import re
 import signal
+import string
+import subprocess
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -11,7 +19,7 @@ from typing import Any
 import httpx
 import pytest
 import tinker
-from conftest import SERVER, Cluster, free_ports, spawn, wait_for
+from conftest import SERVER, WORKER, Cluster, free_ports, spawn, wait_for
 from tinker import types
 from tinker.proto.request_conv import forward_backward_request_to_proto
 from tinker.proto.response_conv import deserialize_forward_backward_output
@@ -257,13 +265,15 @@ def test_restart_keeps_models_and_ends_long_polls(cluster: Cluster, tmp_path: Pa
             wait_for(retried, "the restarted server never answered create_model")
 
 
-def create(client: httpx.Client, headers: dict[str, str], session: str, model_seq_id: int) -> str:
-    """A rank-8 mock model with seed 5, so models created alike train alike."""
+def create(
+    client: httpx.Client, headers: dict[str, str], session: str, model_seq_id: int, seed: int = 5
+) -> str:
+    """A rank-8 mock model, so models created alike train alike."""
     body = {
         "session_id": session,
         "model_seq_id": model_seq_id,
         "base_model": "mock",
-        "lora_config": {"rank": 8, "seed": 5},
+        "lora_config": {"rank": 8, "seed": seed},
     }
     return client.post("/api/v1/create_model", headers=headers, json=body).json()["model_id"]
 
@@ -296,29 +306,45 @@ def outcome(
 def test_takeover_returns_the_kept_result_instead_of_repeating_a_step(
     cluster: Cluster, tmp_path: Path
 ) -> None:
-    """The owner dies after the trainer ran a step but before the outcome is
-    committed. The next owner dispatches the same seq; the step must apply once."""
+    """The owner dies after the trainer ran a task but before the outcome is
+    committed. The next owner dispatches the same seq; a step must apply once, and
+    a load whose checkpoint was deleted meanwhile still succeeds, as it did on the
+    trainer."""
     alpha = {"x-api-key": cluster.key("alpha")}
     with httpx.Client(base_url=cluster.url, timeout=30) as client:
         session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
-        reference, model = create(client, alpha, session, 0), create(client, alpha, session, 1)
+        reference, model, loader = (create(client, alpha, session, n) for n in range(3))
         expected = [
             outcome(client, alpha, submit(client, alpha, reference, seq)) for seq in range(1, 5)
         ]
         assert expected[1] != expected[3], "the second step must change the model"
-        ran = [outcome(client, alpha, submit(client, alpha, model, seq)) for seq in (1, 2)]
-        assert ran == expected[:2], "models with the same seed and inputs must agree"
+        saved = {"model_id": reference, "seq_id": 5, "path": "source"}
+        response = client.post("/api/v1/save_weights", headers=alpha, json=saved)
+        path = f"tinker://{reference}/weights/source"
+        assert outcome(client, alpha, response.json()["request_id"]) == {
+            "path": path,
+            "type": "save_weights",
+        }
+        # The step after the save, which the loader's step after the load matches.
+        after_load = outcome(client, alpha, submit(client, alpha, reference, 6))
+        for trained in (model, loader):
+            ran = [outcome(client, alpha, submit(client, alpha, trained, seq)) for seq in (1, 2)]
+            assert ran == expected[:2], "models with the same seed and inputs must agree"
 
         with ExitStack() as stack:
-            cluster.psql_background(stack, "hold_model_lock", model=model)
+            cluster.psql_background(stack, "hold_model_lock", models=f"{model},{loader}")
             wait_for(
-                lambda: cluster.psql("model_lock_held") == "t", "the model lock was never held"
+                lambda: cluster.psql("model_lock_held") == "t", "the model locks were never held"
             )
             backward = submit(client, alpha, model, 3)
+            load = {"model_id": loader, "seq_id": 3, "path": path, "optimizer": True}
+            loaded = client.post("/api/v1/load_weights", headers=alpha, json=load).json()
             wait_for(
-                lambda: cluster.psql("outcome_blocked") == "t",
-                "the owner never ran seq 3 and waited to commit it",
+                lambda: cluster.psql("outcome_blocked") == "2",
+                "the owner never ran both seq 3s and waited to commit them",
             )
+            name = f"/api/v1/training_runs/{reference}/checkpoints/weights/source"
+            assert client.delete(name, headers=alpha).status_code == 204
             cluster.server.kill()
             cluster.server.wait()
             # The dead owner's commit still waits on the lock; it must not land.
@@ -344,6 +370,264 @@ def test_takeover_returns_the_kept_result_instead_of_repeating_a_step(
         assert outcome(client, alpha, submit(client, alpha, model, 4)) == expected[3], (
             "the step that ran before the takeover applied twice or not at all"
         )
+        assert outcome(client, alpha, loaded["request_id"]) == {
+            "path": path,
+            "model_id": loader,
+            "type": "load_weights",
+        }, "the next owner failed a load the trainer ran, so the log and the state split"
+        assert outcome(client, alpha, submit(client, alpha, loader, 4)) == after_load
+
+
+def run(client: httpx.Client, headers: dict[str, str], model: str, seqs: range) -> list[object]:
+    """Runs `seqs` in batches the pending limit admits; returns their outcomes in order."""
+    outcomes = []
+    for batch in itertools.batched(seqs, 50, strict=False):
+        requests = [submit(client, headers, model, seq) for seq in batch]
+        outcomes += [outcome(client, headers, request, timeout=60) for request in requests]
+    return outcomes
+
+
+def test_random_trainer_kills_leave_every_result_as_without_them(
+    cluster: Cluster, tmp_path: Path, seed: int
+) -> None:
+    """While two orgs train, the trainer dies at a random seq in each of three
+    stretches, the first before any auto checkpoint, with tasks in flight. Every
+    result, losses and state hashes included, matches runs without kills bit for bit."""
+    rng = random.Random(seed)
+    orgs = {org: {"x-api-key": cluster.key(org)} for org in ("alpha", "beta")}
+    # Each stretch fits the pending limit; auto checkpoints follow seqs 40, 80, and 120.
+    stretches = (range(1, 41), range(41, 81), range(81, 131))
+    with httpx.Client(base_url=cluster.url, timeout=30) as client, ExitStack() as stack:
+        models: dict[str, str] = {}
+        expected: dict[str, list[object]] = {}
+        # Different seeds, so a task applied to the other org's model would show.
+        for seed_of, (org, headers) in enumerate(orgs.items(), start=5):
+            session = client.post("/api/v1/create_session", headers=headers).json()["session_id"]
+            reference = create(client, headers, session, 0, seed_of)
+            models[org] = create(client, headers, session, 1, seed_of)
+            expected[org] = run(client, headers, reference, range(1, 131))
+            # Every 20 optimizer steps, that is 40 seqs; only the newest two stay.
+            wait_for(
+                lambda model=reference: cluster.psql("auto_checkpoints", model=model) == "80,120",
+                "auto checkpoints were not taken every 20 steps or not trimmed to two",
+            )
+        assert expected["alpha"] != expected["beta"], "the orgs' models must train apart"
+
+        worker = cluster.worker
+        outcomes: dict[str, list[object]] = {org: [] for org in orgs}
+        for number, stretch in enumerate(stretches):
+            # At least one task after the kill runs on the new trainer.
+            kill = rng.choice(stretch[:-1])
+            requests: dict[str, list[str]] = {org: [] for org in orgs}
+            for seq in stretch:
+                for org, headers in orgs.items():
+                    requests[org].append(submit(client, headers, models[org], seq))
+                if seq == kill:
+                    worker.kill()
+                    worker.wait()
+                    log = stack.enter_context((tmp_path / f"restarted-{number}.log").open("wb"))
+                    # On the same address, so its registration replaces the dead one.
+                    worker = spawn(stack, [WORKER], cluster.worker_env, log)
+            for org, headers in orgs.items():
+                outcomes[org] += [outcome(client, headers, r, timeout=60) for r in requests[org]]
+            for org in orgs:
+                assert outcomes[org] == expected[org][: stretch.stop - 1], (
+                    f"{org}'s results diverged after the trainer died at seq {kill}"
+                )
+
+
+def stored(root: Path) -> set[tuple[str, str, str]]:
+    """What a local object store holds: (model, `input` or `output`, seq) for task
+    files, (model, `auto`, seq) for auto checkpoints, and (model, kind, request) for
+    saves."""
+    held: set[tuple[str, str, str]] = set()
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        match path.relative_to(root).parts:
+            case ("orgs", _, "tasks", model, seq, _, "input.pb"):
+                held.add((model, "input", str(int(seq))))
+            case ("orgs", _, "tasks", model, seq, _, _, "output.pb"):
+                held.add((model, "output", str(int(seq))))
+            case ("orgs", _, "models", model, "checkpoints", "auto", seq, _, _):
+                held.add((model, "auto", str(int(seq))))
+            case ("orgs", _, "models", model, kind, request, _, _):
+                held.add((model, kind, request))
+            case parts:
+                pytest.fail(f"unexpected object {'/'.join(parts)}")
+    return held
+
+
+@pytest.mark.parametrize(
+    ("local_objects", "server_env"),
+    [
+        (
+            True,
+            {
+                "METRL_SWEEP__INTERVAL": "1",
+                "METRL_SWEEP__RESULT_TTL": "15",
+                # The test ages objects by hand, so only the ones it plants are young,
+                # and stay young while it waits.
+                "METRL_SWEEP__GRACE": "300",
+            },
+        )
+    ],
+)
+def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_path: Path) -> None:
+    """Results expire after their ttl. Sweeps delete expired tasks that an auto
+    checkpoint covers, expired checkpoints, and objects no row names once they are
+    older than the grace period, but keep every object a lost trainer needs to
+    rebuild a model's state."""
+    alpha, beta = ({"x-api-key": cluster.key(org)} for org in ("alpha", "beta"))
+    objects = cluster.object_dir
+    assert objects is not None, "the cluster keeps objects in a local directory"
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        reference, swept, saver = (create(client, alpha, session, n) for n in range(3))
+        expected = run(client, alpha, reference, range(1, 91))
+        # Submitted first, so their request ids are known; seq 85 waits for the rest.
+        first, last = submit(client, alpha, swept, 1), submit(client, alpha, swept, 85)
+        # Auto checkpoints after seqs 40 and 80; sweeps delete the tasks before the
+        # newest, so recovery must start from it. The model stops after a
+        # forward-backward pass, so a replay needs the inputs after the checkpoint.
+        assert run(client, alpha, swept, range(1, 86)) == expected[:85]
+        their_session = client.post("/api/v1/create_session", headers=beta).json()["session_id"]
+        theirs = create(client, beta, their_session, 0)
+        assert run(client, beta, theirs, range(1, 4)) == expected[:3]
+
+        def save(seq: int, **fields: object) -> str:
+            body = {"model_id": saver, "seq_id": seq} | fields
+            response = client.post("/api/v1/save_weights", headers=alpha, json=body)
+            assert response.status_code == 200, response.text
+            request = response.json()["request_id"]
+            outcome(client, alpha, request)
+            return request
+
+        source = save(1, path="source")
+        load = {
+            "session_id": session,
+            "model_seq_id": 3,
+            "path": f"tinker://{saver}/weights/source",
+            "optimizer": True,
+        }
+        loaded = client.post("/api/v1/load_weights", headers=alpha, json=load).json()["model_id"]
+        # Once the name holds other files, only the loaded model names these.
+        replacement = save(2, path="source", overwrite=True)
+        save(3, path="expiring", ttl_seconds=3600)
+        cluster.psql("expire_checkpoint", model=saver, name="expiring")
+
+        # From here every object is older than the grace period, so only rows keep them.
+        hour_ago = time.time() - 3600
+        for path in objects.rglob("*"):
+            with contextlib.suppress(FileNotFoundError):
+                if path.is_file():
+                    os.utime(path, (hour_ago, hour_ago))
+        # Like the input of an insert that lost to a retry, but young.
+        orphan = objects.joinpath(
+            "orgs", "alpha", "tasks", swept, f"{1:020}", str(uuid.uuid4()), "input.pb"
+        )
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"")
+        kept = {
+            *((reference, "input", str(seq)) for seq in range(81, 90, 2)),
+            *((swept, "input", str(seq)) for seq in (1, 81, 83, 85)),
+            *((theirs, "input", str(seq)) for seq in (1, 3)),
+            *((model, "auto", str(seq)) for model in (reference, swept) for seq in (40, 80)),
+            (saver, "weights", source),
+            (saver, "weights", replacement),
+        }
+        wait_for(
+            lambda: stored(objects) == kept,
+            "sweeps kept an object no row names, or deleted one a result or recovery needs",
+            timeout=60,
+        )
+        seqs = ",".join(str(seq) for seq in range(81, 86))
+        assert cluster.psql("task_seqs", model=swept) == seqs
+        retried = client.post(
+            "/api/v1/forward_backward", headers=alpha, content=forward_backward(swept, 1)
+        )
+        assert retried.status_code == 400, retried.text
+        assert cluster.psql("task_seqs", model=swept) == seqs, "a deleted task was appended again"
+        # Deleted or not, an expired task answers alike.
+        assert result(client, alpha, first).status_code == 400
+        assert result(client, alpha, last).status_code == 400
+        expired = {"tinker_path": f"tinker://{saver}/weights/expiring"}
+        assert client.post("/api/v1/weights_info", headers=alpha, json=expired).status_code == 404
+
+        cluster.worker.kill()
+        cluster.worker.wait()
+        with ExitStack() as stack, (tmp_path / "restarted.log").open("wb") as log:
+            # On the same address, so its registration replaces the dead one.
+            spawn(stack, [WORKER], cluster.worker_env, log)
+            assert run(client, alpha, swept, range(86, 91)) == expected[85:90], (
+                "the trainer could not resume from the newest auto checkpoint and the tasks "
+                "after it"
+            )
+            assert run(client, beta, theirs, range(4, 7)) == expected[3:6], (
+                "the trainer could not rebuild the state from the seed"
+            )
+            assert run(client, alpha, loaded, range(1, 3)) == expected[:2], (
+                "the trainer could not load the files the model was created from"
+            )
+
+
+@pytest.mark.parametrize(
+    "server_env", [{"METRL_SWEEP__INTERVAL": "1", "METRL_SWEEP__RESULT_TTL": "15"}]
+)
+def test_model_back_on_a_trainer_that_lost_it_starts_from_the_log(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """A model moves to another trainer while its first one is unreachable, then
+    idles at an auto checkpoint until sweeps delete the tasks it covers. Back on the
+    first trainer, it starts from that checkpoint instead of the state that trainer
+    kept, and the seq it runs next is admitted behind 64 later ones."""
+    alpha = {"x-api-key": cluster.key("alpha")}
+    first = cluster.worker
+    with httpx.Client(base_url=cluster.url, timeout=30) as client, ExitStack() as stack:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        reference, model = create(client, alpha, session, 0), create(client, alpha, session, 1)
+        expected = run(client, alpha, reference, range(1, 106))
+        assert run(client, alpha, model, range(1, 3)) == expected[:2]
+
+        (port,) = free_ports(1)
+        env = cluster.worker_env | {"METRL_GRPC_ADDR": f"127.0.0.1:{port}"}
+        second = spawn(
+            stack, [WORKER], env, stack.enter_context((tmp_path / "second.log").open("wb"))
+        )
+        # Stopped, so it cannot register again while the model moves.
+        first.send_signal(signal.SIGSTOP)
+        stack.callback(first.send_signal, signal.SIGCONT)
+        cluster.psql("delete_worker", addr=cluster.worker_env["METRL_GRPC_ADDR"])
+        # Only the second trainer answers; an auto checkpoint follows seq 40.
+        assert run(client, alpha, model, range(3, 41)) == expected[2:40]
+        wait_for(
+            lambda: cluster.psql("task_seqs", model=model) == "",
+            "sweeps never deleted the tasks the auto checkpoint covers",
+            timeout=60,
+        )
+        first.send_signal(signal.SIGCONT)
+        second.terminate()
+        assert second.wait(timeout=30) == 0, "the second trainer must unregister and stop"
+
+        # Seq 41 is missing, so these wait and fill the pending limit.
+        later = [submit(client, alpha, model, seq) for seq in range(42, 106)]
+        lsn = cluster.psql("wal_insert_lsn")
+        wait_for(
+            lambda: cluster.psql("slot_confirmed", lsn=lsn) == "t",
+            "the server never applied the waiting tasks",
+        )
+        step = {"model_id": model, "seq_id": 106, "adam_params": ADAM.model_dump()}
+        assert client.post("/api/v1/optim_step", headers=alpha, json=step).status_code == 429
+        resumed = client.post(
+            "/api/v1/forward_backward", headers=alpha, content=forward_backward(model, 41)
+        )
+        assert resumed.status_code == 200, (
+            "a model whose last applied task was swept refused the seq it runs next"
+        )
+        requests = [resumed.json()["request_id"], *later]
+        assert [outcome(client, alpha, r, timeout=60) for r in requests] == expected[40:105], (
+            "the first trainer resumed from the state it kept instead of the log"
+        )
 
 
 # Before the fix, the worker gave up on an engine call after 25s and reported the
@@ -361,6 +645,56 @@ def test_engine_call_slower_than_the_rpc_timeouts_applies_once(cluster: Cluster)
         ran = [outcome(client, alpha, request, timeout=60) for request in requests]
         expected = [outcome(client, alpha, submit(client, alpha, reference, seq)) for seq in (1, 2)]
         assert ran == expected, "a slow step must apply exactly once and report its result"
+
+
+# The engine's second to fourth calls to create a model take 35s each. The
+# server gives up on a Bind after 30s and repeats it, while the first one runs
+# to the end; a repeat that rebuilt the model again would only time out again.
+@pytest.mark.parametrize(
+    "mock_fault", [",".join(f"delay:create_model:{call}:35" for call in (2, 3, 4))]
+)
+def test_bind_slower_than_the_rpc_timeout_completes(cluster: Cluster) -> None:
+    alpha = {"x-api-key": cluster.key("alpha")}
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        reference = create(client, alpha, session, 0)
+        # Binds on its first task, so it creates the engine's first model.
+        expected = outcome(client, alpha, submit(client, alpha, reference, 1))
+        slow = create(client, alpha, session, 1)
+        started = time.monotonic()
+        assert outcome(client, alpha, submit(client, alpha, slow, 1), timeout=60) == expected, (
+            "a Bind slower than the RPC timeout never completed"
+        )
+        assert time.monotonic() - started >= 30, "the delay fault did not hold the Bind"
+
+
+@pytest.mark.parametrize("worker_extra_env", [{"FAILPOINTS": "worker_reject_output=1*return"}])
+def test_forward_backward_whose_output_is_lost_still_trains(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """The object store refuses a forward-backward pass's output. Its result
+    reads as failed, but its gradients are pending all the same, so a trainer
+    that rebuilds the model from the log must apply them too."""
+    alpha = {"x-api-key": cluster.key("alpha")}
+    with httpx.Client(base_url=cluster.url, timeout=30) as client, ExitStack() as stack:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        model, reference = create(client, alpha, session, 0), create(client, alpha, session, 1)
+        # The model's output is the worker's first, so it is the one refused.
+        lost = outcome(client, alpha, submit(client, alpha, model, 1))
+        assert isinstance(lost, dict) and lost["category"] == "server", (
+            f"the output was stored; build metrl-py with --features failpoints: {lost}"
+        )
+        expected = run(client, alpha, reference, range(1, 5))
+        assert outcome(client, alpha, submit(client, alpha, model, 2)) == expected[1]
+
+        cluster.worker.kill()
+        cluster.worker.wait()
+        env = {name: value for name, value in cluster.worker_env.items() if name != "FAILPOINTS"}
+        # On the same address, so its registration replaces the dead one.
+        spawn(stack, [WORKER], env, stack.enter_context((tmp_path / "restarted.log").open("wb")))
+        assert run(client, alpha, model, range(3, 5)) == expected[2:4], (
+            "a rebuilt trainer dropped the gradients of the pass whose output was lost"
+        )
 
 
 def sample(client: httpx.Client, headers: dict[str, str], sampling_session: str) -> httpx.Response:
@@ -525,6 +859,353 @@ def test_sampler_save_routes(cluster: Cluster) -> None:
         ]
         assert samples[0] == samples[1]
 
+        # A sampling session keeps the checkpoint it was created on, so its
+        # retry gets it once the checkpoint's name no longer resolves.
+        deleted = client.delete(
+            f"/api/v1/training_runs/{model}/checkpoints/sampler_weights/step-2", headers=alpha
+        )
+        assert deleted.status_code == 204, deleted.text
+        wait_for(
+            lambda: (
+                client.post(
+                    "/api/v1/weights_info", headers=alpha, json={"tinker_path": path}
+                ).status_code
+                == 404
+            ),
+            "the deleted checkpoint is still found",
+        )
+        assert sampler(alpha, 0, path).json() == named_sampler
+
+
+async def step(training: tinker.TrainingClient) -> float:
+    """One forward-backward and optimizer step; returns the mock's state hash."""
+    backward = training.forward_backward([datum([7, 11, 4, 9])], "cross_entropy")
+    applied = training.optim_step(ADAM)
+    await backward
+    return (await applied).metrics["state_hash:unique"]
+
+
+async def resumed(client: tinker.ServiceClient, seed: int) -> list[float]:
+    """Saves a model's state, keeps training it, and resumes the save in fresh
+    models; returns every state hash."""
+    ours = await client.create_lora_training_client(base_model="mock", rank=8, seed=seed)
+    await step(ours)
+    saved = await ours.save_state("step-1")
+    assert saved.path == f"tinker://{ours.model_id}/weights/step-1"
+    after = await step(ours)
+
+    restored = await client.create_training_client_from_state_with_optimizer(saved.path)
+    weights_only = await client.create_training_client_from_state(saved.path)
+    assert re.fullmatch(r"[0-9a-f-]{36}:train:\d+", restored.model_id), restored.model_id
+    assert restored.get_info().lora_rank == 8
+    # A model loads the files its path named when it was created, even once a
+    # later save replaces them.
+    await ours.save_state("step-1", overwrite=True)
+    later = await step(ours)
+    # Another seed, so only the load can make it match; the load must drop
+    # the gradients this pass leaves pending.
+    existing = await client.create_lora_training_client(base_model="mock", rank=8, seed=seed + 1)
+    await existing.forward_backward([datum([3, 3, 8, 1])], "cross_entropy")
+    with pytest.warns(FutureWarning):
+        loading = existing.load_state_with_optimizer(saved.path)
+    response = await loading
+    assert (response.path, response.model_id) == (saved.path, existing.model_id)
+
+    async def logprobs(training: tinker.TrainingClient) -> list[float]:
+        output = await training.forward([datum([7, 11, 4, 9])], "cross_entropy")
+        return output.loss_fn_outputs[0]["logprobs"].tolist()
+
+    assert await logprobs(weights_only) == await logprobs(restored), (
+        "a model created without the optimizer must still load the saved weights"
+    )
+    hashes = [after, later]
+    hashes += [await step(restored), await step(weights_only), await step(existing)]
+    assert hashes[2] == after, "a model created from a save must train as the original"
+    assert hashes[3] != after, "a model created without the optimizer must start a fresh one"
+    assert hashes[4] == later, (
+        "a load must read the save that holds the name then, without pending gradients"
+    )
+    return hashes
+
+
+def test_training_saves_sdk_and_isolation(cluster: Cluster) -> None:
+    alpha = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
+    beta = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("beta"))
+
+    async def run() -> None:
+        # Names are per model, so both orgs save as "step-1"; different seeds,
+        # so a load of the other org's save would show.
+        interleaved = await asyncio.gather(resumed(alpha, 5), resumed(beta, 7))
+        alone = [await resumed(alpha, 5), await resumed(beta, 7)]
+        assert interleaved == alone, "one org's saves and loads changed another org's"
+        ours, theirs = interleaved
+        assert ours != theirs, "the orgs' models must train apart"
+
+    asyncio.run(run())
+
+
+def test_training_save_routes(cluster: Cluster) -> None:
+    alpha = {"x-api-key": cluster.key("alpha")}
+    beta = {"x-api-key": cluster.key("beta")}
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        model = create(client, alpha, session, 0)
+        outcome(client, alpha, submit(client, alpha, model, 1))
+
+        def post(route: str, headers: dict[str, str], **body: object) -> httpx.Response:
+            return client.post(f"/api/v1/{route}", headers=headers, json=body)
+
+        rng = random.Random(0)
+
+        def text(length: int) -> str:
+            # Incompressible, so Postgres cannot keep a longer row inline.
+            return "".join(rng.choices(string.ascii_letters + string.digits, k=length))
+
+        name = text(128)
+        metadata = {"k": text(504)}
+        assert len(json.dumps(metadata, separators=(",", ":"))) == 512
+        for invalid in (
+            {},
+            {"path": "a/b"},
+            {"path": "a", "ttl_seconds": 60},
+            {"path": name + "a"},
+            {"path": "a", "user_metadata": {"k": text(505)}},
+        ):
+            for route in ("save_weights", "save_weights_for_sampler"):
+                response = post(route, alpha, model_id=model, seq_id=2, **invalid)
+                assert response.status_code == 400, (route, invalid)
+
+        # Saves as large as the API takes must not make the view resync; a row
+        # Postgres moves out of line streams its unchanged columns without values.
+        largest = create(client, alpha, session, 9)
+        outcome(client, alpha, submit(client, alpha, largest, 1))
+        slot = cluster.psql("slot_name")
+        for seq, (route, extra) in enumerate(
+            (
+                ("save_weights", {}),
+                ("save_weights", {"overwrite": True}),
+                ("save_weights_for_sampler", {}),
+            ),
+            start=2,
+        ):
+            body = {"model_id": largest, "seq_id": seq, "path": name, "user_metadata": metadata}
+            response = post(route, alpha, **body | extra)
+            assert response.status_code == 200, response.text
+            saved = outcome(client, alpha, response.json()["request_id"])
+            assert isinstance(saved, dict) and "path" in saved, saved
+        lsn = cluster.psql("wal_insert_lsn")
+        wait_for(
+            lambda: cluster.psql("slot_confirmed", lsn=lsn) == "t",
+            "the server never applied the saves",
+        )
+        assert cluster.psql("slot_name") == slot, (
+            "a save as large as the API takes resynced the view"
+        )
+        named = {"path": "ckpt", "ttl_seconds": 3600, "user_metadata": {"step": "1"}}
+        request = post("save_weights", alpha, model_id=model, seq_id=2, **named).json()
+        assert post("save_weights", alpha, model_id=model, seq_id=2, **named).json() == request
+        assert post("save_weights", alpha, model_id=model, seq_id=2, path="b").status_code == 400
+        assert post("save_weights", beta, model_id=model, seq_id=2, **named).status_code == 404
+        path = f"tinker://{model}/weights/ckpt"
+        assert outcome(client, alpha, request["request_id"]) == {
+            "path": path,
+            "type": "save_weights",
+        }
+        taken = post("save_weights", alpha, model_id=model, seq_id=3, path="ckpt").json()
+        failed = outcome(client, alpha, taken["request_id"])
+        assert isinstance(failed, dict) and failed["category"] == "user", failed
+        # Training and sampler checkpoints are named apart.
+        sampler = post("save_weights_for_sampler", alpha, model_id=model, seq_id=4, path="ckpt")
+        assert outcome(client, alpha, sampler.json()["request_id"]) == {
+            "path": f"tinker://{model}/sampler_weights/ckpt",
+            "type": "save_weights_for_sampler",
+        }
+
+        target = create(client, alpha, session, 1)
+        for invalid in (
+            {"path": f"tinker://{model}/sampler_weights/ckpt"},
+            {"path": "ckpt"},
+            {"path": path, "weights_access_token": "token"},
+            {"path": path, "optimizer_config": {"type": "dimuon"}},
+            {"path": path, "session_id": session, "model_seq_id": 3},
+            {"path": path, "seq_id": None},
+            {"path": f"tinker://{model}/weights/{name}a"},
+        ):
+            body = {"model_id": target, "seq_id": 1, "optimizer": True} | invalid
+            assert post("load_weights", alpha, **body).status_code == 400, invalid
+
+        # The SDK sends a model's next seqs even after one was refused, so a
+        # load that cannot run still takes its seq and fails as a user error.
+        def load_fails(headers: dict[str, str], body: dict[str, object]) -> None:
+            response = post("load_weights", headers, **body)
+            assert response.status_code == 200, (body, response.text)
+            failed = outcome(client, headers, response.json()["request_id"])
+            assert isinstance(failed, dict) and failed["category"] == "user", (body, failed)
+
+        missing = f"tinker://{model}/weights/missing"
+        load = {"model_id": target, "seq_id": 1, "optimizer": True}
+        load_fails(alpha, load | {"path": missing})
+        theirs = client.post("/api/v1/create_session", headers=beta).json()["session_id"]
+        their_model = create(client, beta, theirs, 0)
+        load_fails(beta, load | {"model_id": their_model, "path": path})
+        other_rank = {
+            "session_id": session,
+            "model_seq_id": 2,
+            "base_model": "mock",
+            "lora_config": {"rank": 4},
+        }
+        narrow = post("create_model", alpha, **other_rank).json()["model_id"]
+        load_fails(alpha, load | {"model_id": narrow, "path": path})
+        # The failed load still let the model's next seq run.
+        load = load | {"seq_id": 2}
+        loaded = post("load_weights", alpha, **load, path=path).json()
+        assert outcome(client, alpha, loaded["request_id"]) == {
+            "path": path,
+            "model_id": target,
+            "type": "load_weights",
+        }
+
+        # Addressed by session, a load creates the model on the checkpoint's
+        # base and rank.
+        by_session = {"session_id": session, "model_seq_id": 3, "path": path, "optimizer": False}
+        created = post("load_weights", alpha, **by_session).json()
+        assert created["model_id"] == f"{session}:train:3"
+        assert post("load_weights", alpha, **by_session).json() == created
+        assert outcome(client, alpha, created["request_id"]) == {
+            "path": path,
+            "model_id": created["model_id"],
+            "type": "load_weights",
+        }
+        info = post("get_info", alpha, model_id=created["model_id"]).json()
+        assert (info["model_name"], info["lora_rank"]) == ("mock", 8)
+        for changed in ({"optimizer": True}, {"path": missing}, {"base_model": "other"}):
+            assert post("load_weights", alpha, **by_session | changed).status_code == 400, changed
+        taken = {"session_id": session, "model_seq_id": 3, "base_model": "mock"}
+        assert post("create_model", alpha, **taken, lora_config={"rank": 8}).status_code == 400
+        new_seq = by_session | {"model_seq_id": 4}
+        assert post("load_weights", alpha, **new_seq | {"path": missing}).status_code == 404
+        assert post("load_weights", alpha, **new_seq, base_model="other").status_code == 400
+        assert post("load_weights", beta, **new_seq).status_code == 404
+        assert post("load_weights", beta, **new_seq | {"session_id": theirs}).status_code == 404
+
+        info = {
+            "base_model": "mock",
+            "optimizer_config": {"type": "adamw"},
+            "is_lora": True,
+            "lora_rank": 8,
+            "train_unembed": True,
+            "train_mlp": True,
+            "train_attn": True,
+        }
+        assert post("weights_info", alpha, tinker_path=path).json() == info
+        sampler_path = f"tinker://{model}/sampler_weights/ckpt"
+        assert post("weights_info", alpha, tinker_path=sampler_path).json() == info
+        assert post("weights_info", beta, tinker_path=path).status_code == 404
+        assert post("weights_info", alpha, tinker_path=missing).status_code == 404
+        assert post("weights_info", alpha, tinker_path="ckpt").status_code == 400
+
+
+def test_storage_limit_fails_saves_until_checkpoints_are_deleted(cluster: Cluster) -> None:
+    """Named checkpoints count against their org's storage limit; once they hold
+    it, named saves fail as user errors until a deleted checkpoint frees room."""
+    keys = {org: cluster.key(org) for org in ("alpha", "beta")}
+    admin = {
+        org: tinker.AdminClient(base_url=cluster.url, api_key=key) for org, key in keys.items()
+    }
+    rest = tinker.RestClient(base_url=cluster.url, api_key=keys["alpha"])
+    headers = {org: {"x-api-key": key} for org, key in keys.items()}
+
+    def usage(org: str) -> tuple[int, int]:
+        [item] = admin[org].get_current_checkpoint_storage_usage().result().data
+        return item.checkpoint_count, item.size_bytes
+
+    def limit(org: str, *max_bytes: str) -> None:
+        subprocess.run(
+            [SERVER, "org", "set-storage-limit", "--org", org, *max_bytes],
+            env=cluster.env,
+            check=True,
+        )
+
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        models = {}
+        for org, org_headers in headers.items():
+            session = client.post("/api/v1/create_session", headers=org_headers).json()
+            models[org] = create(client, org_headers, session["session_id"], 0)
+
+        def save(org: str, seq: int, route: str = "save_weights", **fields: object) -> object:
+            body = {"model_id": models[org], "seq_id": seq} | fields
+            response = client.post(f"/api/v1/{route}", headers=headers[org], json=body)
+            assert response.status_code == 200, response.text
+            return outcome(client, headers[org], response.json()["request_id"])
+
+        assert usage("alpha") == (0, 0)
+        save("alpha", 1, path="first")
+        count, size = usage("alpha")
+        assert (count, size > 0) == (1, True)
+        # Full once the checkpoints hold the limit, so the next named save fails.
+        limit("alpha", "--max-bytes", str(size))
+        for seq, route, name in (
+            (2, "save_weights", "second"),
+            (3, "save_weights_for_sampler", "s"),
+        ):
+            failed = save("alpha", seq, route, path=name)
+            assert isinstance(failed, dict) and failed["category"] == "user", failed
+        # An unnamed sampler save backs one sampling client and does not count.
+        unnamed = save("alpha", 4, "save_weights_for_sampler", sampling_session_seq_id=0)
+        assert isinstance(unnamed, dict) and "sampling_session_id" in unnamed, unnamed
+        assert usage("alpha") == (1, size)
+        # The limit is the org's own.
+        save("beta", 1, path="first")
+        save("beta", 2, path="second")
+        assert usage("beta") == (2, 2 * size)
+
+        their_path = f"tinker://{models['beta']}/weights/first"
+        with pytest.raises(tinker.NotFoundError):
+            rest.delete_checkpoint_from_tinker_path(their_path).result()
+        path = f"tinker://{models['alpha']}/weights/first"
+        rest.delete_checkpoint_from_tinker_path(path).result()
+        assert usage("alpha") == (0, 0)
+        assert usage("beta") == (2, 2 * size)
+        wait_for(
+            lambda: (
+                client.post(
+                    "/api/v1/weights_info", headers=headers["alpha"], json={"tinker_path": path}
+                ).status_code
+                == 404
+            ),
+            "the deleted checkpoint is still found",
+        )
+        assert save("alpha", 5, path="second") == {
+            "path": f"tinker://{models['alpha']}/weights/second",
+            "type": "save_weights",
+        }
+        # An expired checkpoint frees its room before any sweep runs, and its
+        # name with it.
+        cluster.psql("expire_checkpoint", model=models["alpha"], name="second")
+        assert usage("alpha") == (0, 0)
+        second = {"tinker_path": f"tinker://{models['alpha']}/weights/second"}
+        # The view applies the expiry through CDC; the first sweep runs only
+        # after 600s, so this is not a sweep's doing.
+        wait_for(
+            lambda: (
+                client.post(
+                    "/api/v1/weights_info", headers=headers["alpha"], json=second
+                ).status_code
+                == 404
+            ),
+            "the expired checkpoint is still found",
+        )
+        with pytest.raises(tinker.NotFoundError):
+            rest.delete_checkpoint_from_tinker_path(second["tinker_path"]).result()
+        assert save("alpha", 6, path="second") == {
+            "path": f"tinker://{models['alpha']}/weights/second",
+            "type": "save_weights",
+        }
+        # Without --max-bytes the org has no limit.
+        limit("alpha")
+        save("alpha", 7, path="third")
+        assert usage("alpha") == (2, 2 * size)
+
 
 PROMPT = [2, 7, 11]
 
@@ -600,13 +1281,12 @@ def test_importance_sampling_loop(cluster: Cluster) -> None:
     asyncio.run(run())
 
 
-def test_server_whose_view_lags_samples_a_checkpoint_saved_through_it(
-    cluster: Cluster, tmp_path: Path
-) -> None:
+def test_server_whose_view_lags_answers_from_postgres(cluster: Cluster, tmp_path: Path) -> None:
     """A second server applies no commit after its startup scan, standing for one
     whose CDC lags. It answers a save from Postgres once the model's owner ran
-    it; sampling that checkpoint there right away must not return 404, which
-    the SDK does not retry."""
+    it, and sampling that checkpoint there right away must not return 404, which
+    the SDK does not retry; nor may the retry of a load whose checkpoint was
+    deleted since."""
     alpha = {"x-api-key": cluster.key("alpha")}
     http, grpc, system = free_ports(3)
     lagging_env = cluster.env | {
@@ -670,3 +1350,19 @@ def test_server_whose_view_lags_samples_a_checkpoint_saved_through_it(
             return [sampled(client, alpha, session), sampled(client, alpha, unnamed)]
 
         assert samples(lagging) == samples(owner), "the lagging server sampled other weights"
+
+        def post(client: httpx.Client, route: str, **body: object) -> httpx.Response:
+            response = client.post(f"/api/v1/{route}", headers=alpha, json=body)
+            assert response.status_code == 200, response.text
+            return response
+
+        saved = post(owner, "save_weights", model_id=model, seq_id=4, path="state")
+        outcome(owner, alpha, saved.json()["request_id"])
+        load = {"model_id": model, "seq_id": 5, "path": f"tinker://{model}/weights/state"}
+        loaded = post(owner, "load_weights", **load, optimizer=True).json()
+        outcome(owner, alpha, loaded["request_id"])
+        rest = f"/api/v1/training_runs/{model}/checkpoints/weights/state"
+        assert owner.delete(rest, headers=alpha).status_code == 204
+        assert post(lagging, "load_weights", **load, optimizer=True).json() == loaded, (
+            "a load's retry missed the task once its checkpoint was deleted"
+        )

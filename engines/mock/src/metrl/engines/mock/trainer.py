@@ -13,7 +13,11 @@ from metrl.worker import (
     Datum,
     ForwardBackwardOutput,
     TensorData,
+    TrainingState,
 )
+
+# The optimizer state of a new model, and of one loaded without it.
+_FRESH_MOMENT = hashlib.blake2b(b"moment", digest_size=16).digest()
 
 
 @dataclass(slots=True)
@@ -24,6 +28,9 @@ class _Model:
     base_model: str
     rank: int
     state: bytes
+    # The optimizer state, which every step folds into `state`, so a model
+    # loaded without it steps differently.
+    moment: bytes = _FRESH_MOMENT
     # Gradients accumulated since the last optimizer step.
     pending: bytes = b""
 
@@ -74,7 +81,8 @@ class Trainer:
                 adam_params.weight_decay,
                 adam_params.grad_clip_norm,
             )
-            model.state = _digest(model.state, model.pending, hyperparameters)
+            model.moment = _digest(model.moment, model.pending, hyperparameters)
+            model.state = _digest(model.state, model.moment)
             model.pending = b""
             # 48 bits, so the hash is exact as a float.
             return {"state_hash:unique": float(int.from_bytes(model.state[:6], "little"))}
@@ -85,6 +93,30 @@ class Trainer:
         await self._faults.before("save_weights_for_sampler")
 
         return await self._compute.run(lambda: _adapter(self._models[model_id]))
+
+    async def save_state(self, model_id: str) -> TrainingState:
+        await self._faults.before("save_state")
+
+        def run() -> TrainingState:
+            model = self._models[model_id]
+            return TrainingState(
+                weights={"state": _tensor(model.state)},
+                optimizer={"moment": _tensor(model.moment)},
+            )
+
+        return await self._compute.run(run)
+
+    async def load_state(self, model_id: str, state: TrainingState) -> None:
+        await self._faults.before("load_state")
+
+        def run() -> None:
+            model = self._models[model_id]
+            weights = _digest_of(state.weights, "state")
+            optimizer = state.optimizer
+            moment = _FRESH_MOMENT if optimizer is None else _digest_of(optimizer, "moment")
+            model.state, model.moment, model.pending = weights, moment, b""
+
+        await self._compute.run(run)
 
     def _run(
         self, model_id: str, data: list[Datum], loss_fn: str, *, backward: bool
@@ -154,6 +186,26 @@ def _adapter(model: _Model) -> AdapterWeights:
             "base_model.model.mock.lora_B.weight": TensorData(lora_b, "float32", [width, rank]),
         },
     )
+
+
+def _tensor(digest: bytes) -> TensorData:
+    """A digest as one int64 per byte."""
+    return TensorData(struct.pack(f"<{len(digest)}q", *digest), "int64", [len(digest)])
+
+
+def _digest_of(tensors: dict[str, TensorData], name: str) -> bytes:
+    """The digest `_tensor` stored as `name`, the only tensor in `tensors`."""
+    tensor = tensors.get(name)
+    if (
+        tensors.keys() != {name}
+        or tensor is None
+        or (tensor.dtype, tensor.shape) != ("int64", [16])
+    ):
+        raise ValueError("the state was not saved by the mock engine")
+    values = tensor.view().cast("q").tolist()
+    if any(not 0 <= value < 256 for value in values):
+        raise ValueError("the state was not saved by the mock engine")
+    return bytes(values)
 
 
 def _score(weights: bytes, tokens: list[int], targets: list[int]) -> list[float]:

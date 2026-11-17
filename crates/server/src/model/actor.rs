@@ -37,13 +37,15 @@ pub(super) async fn run(lease: Lease, store: Store, mut view: View, workers: Wor
         applied: lease.applied,
     };
     let effects = model::on_event(&mut state, Instant::now(), acquired);
+    let owner = Owner {
+        lease,
+        store,
+        view: view.clone(),
+        workers,
+    };
     let mut actor = Actor {
-        binding: Some(Binding::new(lease.worker, lease.applied)),
-        owner: Owner {
-            lease,
-            store,
-            workers,
-        },
+        binding: Some(Binding::new(&owner).await),
+        owner,
         view,
         state,
         running: JoinSet::new(),
@@ -130,8 +132,9 @@ impl Actor {
             match effect {
                 Effect::Execute { seq, request, .. } => {
                     let Some(task) = self.view.task(self.owner.lease.model, seq) else {
-                        // Only a reset of the database removes tasks; the
-                        // model's lease goes with them.
+                        // Sweeps delete only applied tasks, so only a reset
+                        // of the database removes this one; the model's lease
+                        // goes with it.
                         tracing::warn!(seq = seq.0, "dispatched task is gone from the log");
                         continue;
                     };

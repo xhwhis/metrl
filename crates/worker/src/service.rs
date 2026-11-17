@@ -3,8 +3,8 @@ use std::sync::Arc;
 use error_stack::Report;
 use metrl_proto::worker::worker_service_server::WorkerService;
 use metrl_proto::worker::{
-    self, BindRequest, BindResponse, DescribeRequest, DescribeResponse, ExecuteRequest,
-    ExecuteResponse, SampleRequest, SampleResponse,
+    self, BindRequest, BindResponse, CheckpointRequest, CheckpointResponse, DescribeRequest,
+    DescribeResponse, ExecuteRequest, ExecuteResponse, SampleRequest, SampleResponse,
 };
 use metrl_types::WorkerId;
 use tonic::{Request, Response, Status};
@@ -106,7 +106,7 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         tokio::spawn(async move { training.bind(request).await }.instrument(span))
             .await
             .map_err(|error| Status::internal(error.to_string()))?
-            .map(|()| Response::new(BindResponse {}))
+            .map(|at| Response::new(BindResponse { at: at.0 }))
             .map_err(|report| status(&report))
     }
 
@@ -129,6 +129,28 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .map(Response::new)
+            .map_err(|report| status(&report))
+    }
+
+    async fn checkpoint(
+        &self, request: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointResponse>, Status> {
+        use tracing::Instrument;
+        let request = request.into_inner();
+        self.addressed(&request.worker_id)?;
+        let span = tracing::info_span!(
+            "checkpoint",
+            model_id = %request.model_id,
+            generation = request.generation,
+            seq = request.seq
+        );
+        let training = Arc::clone(&self.training);
+        // Runs to completion even if the server gives up, so the files are
+        // never written while a later task changes the state.
+        tokio::spawn(async move { training.checkpoint(request).await }.instrument(span))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map(|()| Response::new(CheckpointResponse {}))
             .map_err(|report| status(&report))
     }
 }

@@ -40,7 +40,7 @@ impl Adapter {
 
 /// Holds each model's trainer state. Calls for one model never overlap.
 pub trait Trainer: Send + Sync + 'static {
-    /// Creates the model's fresh trainer state.
+    /// Creates the model's fresh trainer state, replacing any it holds.
     fn create_model(
         &self, model: ModelId, base_model: &str, rank: u32, seed: u64,
     ) -> impl Future<Output = Result<(), Report<WorkerError>>> + Send;
@@ -59,6 +59,27 @@ pub trait Trainer: Send + Sync + 'static {
     fn save_weights_for_sampler(
         &self, model: ModelId,
     ) -> impl Future<Output = Result<AdapterWeights, Report<WorkerError>>> + Send;
+
+    /// The model's weights and optimizer state, without gradients pending a
+    /// step. `optimizer` is always set.
+    fn save_state(
+        &self, model: ModelId,
+    ) -> impl Future<Output = Result<TrainingState, Report<WorkerError>>> + Send;
+
+    /// Replaces the model's state with one `save_state` returned for the same
+    /// engine and base, and drops gradients pending a step. Without
+    /// `optimizer` the optimizer starts fresh.
+    fn load_state(
+        &self, model: ModelId, state: TrainingState,
+    ) -> impl Future<Output = Result<(), Report<WorkerError>>> + Send;
+}
+
+/// A trainer's saved state, in tensors whose names and layout only its engine
+/// knows.
+#[derive(Clone, Debug)]
+pub struct TrainingState {
+    pub weights: BTreeMap<String, Tensor>,
+    pub optimizer: Option<BTreeMap<String, Tensor>>,
 }
 
 /// A low-rank adapter in PEFT layout: `rank`, `alpha`, and `target_modules`

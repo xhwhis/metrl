@@ -10,14 +10,14 @@ use crate::{MetaError, Store};
 
 impl Store {
     /// Appends a pending task to its model's log. False when the seq is
-    /// taken.
+    /// taken, or the model has applied it already.
     pub async fn insert_task(&self, task: &Task) -> Result<bool, Report<MetaError>> {
         self.client()
             .await?
             .execute(
                 include_str!("../sql/insert_task.sql"),
                 &[
-                    &task.model.0,
+                    &task.model.to_string(),
                     &(task.seq.0 as i64),
                     &task.request.0,
                     &task.org.0,
@@ -37,7 +37,7 @@ impl Store {
             .await?
             .query_opt(
                 include_str!("../sql/select_task.sql"),
-                &[&model.0, &(seq.0 as i64), &org.0],
+                &[&model.to_string(), &(seq.0 as i64), &org.0],
             )
             .await
             .change_context(MetaError::Query)?

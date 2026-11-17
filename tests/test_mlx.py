@@ -2,18 +2,30 @@
 tiny Qwen3. Left out of the default run; `just test-mlx` runs it on macOS."""
 
 import asyncio
+import random
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import pytest
 import tinker
-from conftest import Cluster
+from conftest import WORKER, Cluster, spawn
 
 TINY = "trl-internal-testing/tiny-Qwen3ForCausalLM"
 # Clients see the alias; the worker loads `TINY` from its `path`.
 BASE = "tiny-qwen3"
 PROMPT = [9707, 11, 1879, 0]
 ADAM = tinker.AdamParams(learning_rate=1e-2, beta2=0.95, grad_clip_norm=1.0)
+# Trains on the prompt itself.
+DATUM = tinker.Datum(
+    model_input=tinker.ModelInput.from_ints(PROMPT[:-1]),
+    loss_fn_inputs={
+        "target_tokens": tinker.TensorData(data=PROMPT[1:], dtype="int64"),
+        "weights": tinker.TensorData(data=[1.0] * (len(PROMPT) - 1), dtype="float32"),
+    },
+)
+# Smaller than `ADAM`'s, so the loss still moves late in a long run.
+SLOW = tinker.AdamParams(learning_rate=1e-3)
 
 
 @pytest.fixture
@@ -108,6 +120,90 @@ def test_rl_loop_and_isolation(cluster: Cluster) -> None:
     asyncio.run(run())
 
 
+def test_random_trainer_kills_keep_the_loss_curve(
+    cluster: Cluster, tmp_path: Path, seed: int
+) -> None:
+    """The trainer dies right after a random step is submitted, once before the
+    first auto checkpoint and once after it; the loss curve matches a run without
+    kills."""
+    rng = random.Random(seed)
+    # Auto checkpoints follow steps 20 and 40. A kill at step 21 may land before
+    # the checkpoint after step 20 is saved.
+    kills = {rng.randrange(1, 20), rng.randrange(22, 45)}
+    client = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
+
+    async def curve(stack: ExitStack, kill: set[int]) -> list[float]:
+        training = await client.create_lora_training_client(base_model=BASE, rank=4, seed=5)
+        losses = []
+        worker = cluster.worker
+        for step in range(1, 46):
+            backward = training.forward_backward([DATUM], "cross_entropy")
+            update = training.optim_step(SLOW)
+            if step in kill:
+                worker.kill()
+                worker.wait()
+                log = stack.enter_context((tmp_path / f"restarted-{step}.log").open("wb"))
+                # On the same address, so its registration replaces the dead one.
+                worker = spawn(stack, [WORKER], cluster.worker_env, log)
+            output, _ = await backward, await update
+            losses.append(output.metrics["loss:sum"])
+        return losses
+
+    async def run() -> None:
+        with ExitStack() as stack:
+            expected = await curve(stack, set())
+            killed = await curve(stack, kills)
+        assert expected[-1] < expected[0], "training must lower the loss"
+        # A lost or repeated step moves the rest of the curve far more than this;
+        # replay runs the same kernels, so only float noise may differ.
+        assert killed == pytest.approx(expected, rel=0, abs=1e-5), (
+            f"the loss curve diverged after the trainer died at steps {sorted(kills)}"
+        )
+
+    asyncio.run(run())
+
+
+async def losses(training: tinker.TrainingClient, steps: int) -> list[float]:
+    """The loss of each of `steps` training steps."""
+    trace = []
+    for _ in range(steps):
+        backward = training.forward_backward([DATUM], "cross_entropy")
+        update = training.optim_step(SLOW)
+        output, _ = await backward, await update
+        trace.append(output.metrics["loss:sum"])
+    return trace
+
+
+def test_saved_state_resumes_training(cluster: Cluster) -> None:
+    """A save before any step holds AdamW's step alone, and one after it every
+    moment; a model created from either trains on as the original did, and one
+    created without the optimizer state starts AdamW over."""
+    client = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
+
+    async def run() -> None:
+        original = await client.create_lora_training_client(base_model=BASE, rank=4, seed=5)
+        fresh = await original.save_state("fresh")
+        expected = await losses(original, 1)
+        stepped = await original.save_state("stepped")
+        expected += await losses(original, 3)
+
+        from_fresh = await client.create_training_client_from_state_with_optimizer(fresh.path)
+        from_stepped = await client.create_training_client_from_state_with_optimizer(stepped.path)
+        weights_only = await client.create_training_client_from_state(stepped.path)
+        # The same kernels on the same state, so only float noise may differ.
+        assert await losses(from_fresh, 4) == pytest.approx(expected, rel=0, abs=1e-5)
+        assert await losses(from_stepped, 3) == pytest.approx(expected[1:], rel=0, abs=1e-5), (
+            "a model created from a save must keep AdamW's moments and step"
+        )
+        restarted = await losses(weights_only, 3)
+        assert restarted[0] == pytest.approx(expected[1], rel=0, abs=1e-5), "the weights must load"
+        assert restarted[1:] != pytest.approx(expected[2:], rel=0, abs=1e-5), (
+            "a model created without the optimizer state must start AdamW over"
+        )
+
+    asyncio.run(run())
+
+
 def test_sampling_and_short_training(cluster: Cluster) -> None:
     client = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
     prompt = tinker.ModelInput.from_ints(PROMPT)
@@ -121,19 +217,12 @@ def test_sampling_and_short_training(cluster: Cluster) -> None:
         # A fresh adapter changes nothing, so the trainer's logprobs of the
         # prompt are the base's.
         scored = await sampler.compute_logprobs(prompt)
-        datum = tinker.Datum(
-            model_input=tinker.ModelInput.from_ints(PROMPT[:-1]),
-            loss_fn_inputs={
-                "target_tokens": tinker.TensorData(data=PROMPT[1:], dtype="int64"),
-                "weights": tinker.TensorData(data=[1.0] * (len(PROMPT) - 1), dtype="float32"),
-            },
-        )
-        output = await training.forward_backward([datum], "cross_entropy")
+        output = await training.forward_backward([DATUM], "cross_entropy")
         assert scored[0] is None
         assert output.loss_fn_outputs[0]["logprobs"].tolist() == pytest.approx(scored[1:], abs=1e-3)
         # Inputs this short take MLX attention kernels without a backward pass.
         await training.optim_step(ADAM)
-        after = await training.forward([datum], "cross_entropy")
+        after = await training.forward([DATUM], "cross_entropy")
         assert after.metrics["loss:sum"] < output.metrics["loss:sum"], "a step must lower the loss"
         assert await sampler.compute_logprobs(prompt) == scored, (
             "a trained model must not change the base other clients sample"

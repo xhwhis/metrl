@@ -8,3 +8,9 @@ database_url = "postgres://metrl@127.0.0.1:5432/metrl"
 url = "s3://metrl"
 endpoint = "http://127.0.0.1:9000"
 access_key_id = "metrl"
+
+# In seconds.
+[sweep]
+interval = 600
+result_ttl = 3600
+grace = 3600

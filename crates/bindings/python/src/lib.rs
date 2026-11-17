@@ -23,5 +23,5 @@ mod _core {
     #[pymodule_export]
     use crate::tensor::TensorData;
     #[pymodule_export]
-    use crate::trainer::{AdamParams, AdapterWeights, Datum, ForwardBackwardOutput};
+    use crate::trainer::{AdamParams, AdapterWeights, Datum, ForwardBackwardOutput, TrainingState};
 }

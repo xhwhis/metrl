@@ -7,7 +7,7 @@ use metrl_types::{Generation, ModelId, OrgId, RequestId, Seq};
 pub fn task_input(org: &OrgId, model: ModelId, seq: Seq, request: RequestId) -> String {
     format!(
         "orgs/{}/tasks/{}/{:020}/{}/input.pb",
-        org.0, model.0, seq.0, request.0
+        org.0, model, seq.0, request.0
     )
 }
 
@@ -18,7 +18,7 @@ pub fn task_output(
 ) -> String {
     format!(
         "orgs/{}/tasks/{}/{:020}/{}/g{}/output.pb",
-        org.0, model.0, seq.0, request.0, generation.0
+        org.0, model, seq.0, request.0, generation.0
     )
 }
 
@@ -30,6 +30,25 @@ pub fn sampler_weights(
 ) -> String {
     format!(
         "orgs/{}/models/{}/sampler_weights/{}/g{}/",
-        org.0, model.0, request.0, generation.0
+        org.0, model, request.0, generation.0
+    )
+}
+
+/// The prefix of a `save_weights` call's training state files. Each
+/// generation writes its own, like [`sampler_weights`].
+pub fn weights(org: &OrgId, model: ModelId, request: RequestId, generation: Generation) -> String {
+    format!(
+        "orgs/{}/models/{}/weights/{}/g{}/",
+        org.0, model, request.0, generation.0
+    )
+}
+
+/// The prefix of the auto checkpoint taken after `seq`. Each generation
+/// writes its own, so a fenced owner never overwrites one its successor
+/// recorded.
+pub fn auto_checkpoint(org: &OrgId, model: ModelId, seq: Seq, generation: Generation) -> String {
+    format!(
+        "orgs/{}/models/{}/checkpoints/auto/{:020}/g{}/",
+        org.0, model, seq.0, generation.0
     )
 }

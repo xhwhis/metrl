@@ -14,6 +14,11 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 - `Trainer` and `Sampler` are async Protocols whose methods follow Tinker names:
   `create_model`, `forward`, `forward_backward`, `optim_step`,
   `save_weights_for_sampler`, and `sample`. Every call carries `model_id`.
+- `Trainer.save_state` returns a `TrainingState`: weights and optimizer tensors whose
+  names and layout only the engine knows. `load_state` takes one back for the same
+  base, with or without the optimizer, and drops gradients pending a step. The worker
+  stores it as `weights.safetensors` and `optimizer.safetensors`; samplers never read
+  it.
 - Blocking compute runs on the one `ComputeThread` per worker via
   `await compute.run(fn)`, in submission order. A cancelled await leaves the call
   running to the end, so engine state never sees half a call.

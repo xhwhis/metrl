@@ -19,7 +19,7 @@ dev = [
   "ruff>=0.17",
   "tinker>=0.39",
   "types-protobuf>=7.35",
-  "ty>=0.0.100",
+  "ty>=0.0.105",
 ]
 
 [build-system]

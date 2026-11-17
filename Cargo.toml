@@ -104,6 +104,7 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 deadpool-postgres = "0.14"
 error-stack = { version = "0.8", default-features = false, features = ["std"] }
 fail = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 insta = "1"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }

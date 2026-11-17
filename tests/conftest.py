@@ -2,6 +2,7 @@
 fresh Postgres database per test."""
 
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -61,6 +62,9 @@ class Cluster:
     server: subprocess.Popen[bytes]
     worker: subprocess.Popen[bytes]
     env: dict[str, str]
+    worker_env: dict[str, str]
+    # The object store's root, when it is a local directory.
+    object_dir: Path | None
 
     def psql(self, script: str, **variables: str) -> str:
         return psql(script, self.database, **variables)
@@ -165,6 +169,34 @@ def worker_config() -> Path:
 
 
 @pytest.fixture
+def local_objects() -> bool:
+    """Whether the cluster keeps objects in a local directory a test can inspect,
+    instead of the local RustFS; override with `pytest.mark.parametrize`."""
+    return False
+
+
+@pytest.fixture
+def server_env() -> dict[str, str]:
+    """Extra environment for the server; override with `pytest.mark.parametrize`."""
+    return {}
+
+
+@pytest.fixture
+def worker_extra_env() -> dict[str, str]:
+    """Extra environment for the worker; override with `pytest.mark.parametrize`."""
+    return {}
+
+
+@pytest.fixture
+def seed(request: pytest.FixtureRequest) -> int:
+    """A random seed, or `METRL_TEST_SEED` to repeat a run; a failure's report
+    shows it."""
+    seed = int(os.environ.get("METRL_TEST_SEED") or random.randrange(2**32))
+    request.node.add_report_section("setup", "seed", f"METRL_TEST_SEED={seed}")
+    return seed
+
+
+@pytest.fixture
 def startup() -> float:
     """Seconds the worker may take to load its engine and register."""
     return 10
@@ -172,13 +204,25 @@ def startup() -> float:
 
 @pytest.fixture
 def cluster(
-    template: str, tmp_path: Path, mock_fault: str, worker_config: Path, startup: float
+    template: str,
+    tmp_path: Path,
+    mock_fault: str,
+    worker_config: Path,
+    startup: float,
+    local_objects: bool,
+    server_env: dict[str, str],
+    worker_extra_env: dict[str, str],
 ) -> Iterator[Cluster]:
     name = f"metrl_test_{uuid.uuid4().hex[:12]}"
     http, grpc, system, worker_grpc = free_ports(4)
+    object_dir = tmp_path / "objects" if local_objects else None
+    if object_dir is not None:
+        object_dir.mkdir()
     # The local object store, under a prefix of the test's own.
     objects = {
-        "METRL_OBJECT__URL": f"s3://metrl/tests/{name}",
+        "METRL_OBJECT__URL": f"s3://metrl/tests/{name}"
+        if object_dir is None
+        else object_dir.as_uri(),
         "METRL_OBJECT__SECRET_ACCESS_KEY": "metrl-dev-secret",
     }
     env = (
@@ -190,6 +234,7 @@ def cluster(
             "METRL_GRPC_ADDR": f"127.0.0.1:{grpc}",
             "METRL_SYSTEM_ADDR": f"127.0.0.1:{system}",
         }
+        | server_env
     )
     worker_env = (
         os.environ
@@ -200,6 +245,7 @@ def cluster(
             "METRL_SERVERS": f"http://127.0.0.1:{grpc}",
             "METRL_MOCK_FAULT": mock_fault,
         }
+        | worker_extra_env
     )
     server_log, worker_log = tmp_path / "server.log", tmp_path / "worker.log"
     psql("clone_database", ADMIN_DATABASE, name=name, template=template)
@@ -213,7 +259,13 @@ def cluster(
         server = spawn(stack, [SERVER], env, stack.enter_context(server_log.open("wb")))
         worker = spawn(stack, [WORKER], worker_env, stack.enter_context(worker_log.open("wb")))
         cluster = Cluster(
-            url=f"http://127.0.0.1:{http}", database=name, server=server, worker=worker, env=env
+            url=f"http://127.0.0.1:{http}",
+            database=name,
+            server=server,
+            worker=worker,
+            env=env,
+            worker_env=worker_env,
+            object_dir=object_dir,
         )
 
         def registered() -> bool:

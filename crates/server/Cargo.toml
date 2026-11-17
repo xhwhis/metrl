@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 bytes = { workspace = true }
 error-stack = { workspace = true }
+metrl-config = { workspace = true }
 metrl-meta = { workspace = true }
 metrl-object = { workspace = true }
 metrl-proto = { workspace = true }

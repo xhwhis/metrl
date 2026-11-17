@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use error_stack::{Report, ResultExt};
@@ -33,6 +34,11 @@ enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// Manage orgs.
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -42,6 +48,20 @@ enum KeyCommand {
     Create {
         #[arg(long)]
         org: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgCommand {
+    /// Set how many bytes an org's named checkpoints may hold before saves
+    /// fail, creating the org if needed. Without `--max-bytes` the org has no
+    /// limit.
+    SetStorageLimit {
+        #[arg(long)]
+        org: String,
+        /// Stored as a Postgres bigint.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=i64::MAX as u64))]
+        max_bytes: Option<u64>,
     },
 }
 
@@ -92,8 +112,18 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     let object = metrl_object::open(&config.object)
         .change_context(ServerError)
         .attach_with(|| format!("open object store {:?}", config.object))?;
-    let training =
-        metrl_server::Training::new(store.clone(), view.clone(), workers.clone(), object);
+    // Detached like the models: a sweep cut short leaves nothing to undo.
+    tokio::spawn(
+        metrl_server::sweep(config.sweep, store.clone(), object.clone())
+            .instrument(tracing::info_span!("sweep", server_id = %server.0)),
+    );
+    let training = metrl_server::Training::new(
+        store.clone(),
+        view.clone(),
+        workers.clone(),
+        object,
+        Duration::from_secs(config.sweep.result_ttl),
+    );
     let sampling = metrl_server::Sampling::new(view, workers, store.clone());
     // The API also ends its long polls on this token; the HTTP drain would
     // otherwise wait for them.
@@ -143,6 +173,16 @@ async fn main() -> Result<(), Report<ServerError>> {
                 .attach_with(|| format!("create API key for org {}", org.0))?;
             println!("{key}");
             Ok(())
+        }
+        Command::Org {
+            command: OrgCommand::SetStorageLimit { org, max_bytes },
+        } => {
+            let org = OrgId(org);
+            store
+                .set_storage_limit(&org, max_bytes)
+                .await
+                .change_context(ServerError)
+                .attach_with(|| format!("set the storage limit of org {}", org.0))
         }
     }
 }

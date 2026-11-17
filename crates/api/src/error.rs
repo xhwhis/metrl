@@ -24,7 +24,7 @@ impl IntoResponse for ApiError {
         }
         let body = Json(json!({"error": context.to_string()}));
         let status = match context {
-            ServerError::Invalid(_) => StatusCode::BAD_REQUEST,
+            ServerError::Invalid(_) | ServerError::Expired => StatusCode::BAD_REQUEST,
             ServerError::NotFound => StatusCode::NOT_FOUND,
             ServerError::Gone => StatusCode::GONE,
             ServerError::Unauthorized => StatusCode::UNAUTHORIZED,

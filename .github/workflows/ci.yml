@@ -48,7 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt, clippy
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: taiki-e/install-action@cargo-shear
       - uses: taiki-e/install-action@taplo
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
@@ -80,16 +80,17 @@ jobs:
         run: cargo +nightly clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: hawk
-        run: cargo +1.99.0 hawk check -D warnings --exclude-crate metrl_proto
+        run: cargo +1.100.0 hawk check -D warnings --exclude-crate metrl_proto
 
       - name: ruff
         run: |
           uv run --no-sync ruff check .
           uv run --no-sync ruff format --check .
 
+      # e2e below runs on this failpoints build of metrl-py.
       - name: ty
         run: |
-          uv run --no-sync maturin develop --uv --generate-stubs
+          uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
           uv run --no-sync ty check
 
       - name: e2e

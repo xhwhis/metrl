@@ -54,6 +54,13 @@ pub async fn serve<S: Sampler, T: Trainer>(
 ) -> Result<(), Report<WorkerError>> {
     use error_stack::ResultExt;
     use tracing::Instrument;
+    // Only a `failpoints` build reads `FAILPOINTS`. The configuration lasts
+    // as long as the process, so its guard is never dropped; it holds a
+    // process-wide lock, so a second `serve` must not set it up again.
+    static FAILPOINTS: std::sync::Once = std::sync::Once::new();
+    if fail::has_failpoints() {
+        FAILPOINTS.call_once(|| std::mem::forget(fail::FailScenario::setup()));
+    }
     let object = metrl_object::open(object)
         .change_context(WorkerError::Failed)
         .attach_with(|| format!("open object store {object:?}"))?;

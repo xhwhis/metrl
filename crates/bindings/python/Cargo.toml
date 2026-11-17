@@ -11,6 +11,9 @@ workspace = true
 name = "_core"
 crate-type = ["cdylib"]
 
+[features]
+failpoints = ["metrl-worker/failpoints"]
+
 [dependencies]
 bytes = { workspace = true }
 error-stack = { workspace = true }

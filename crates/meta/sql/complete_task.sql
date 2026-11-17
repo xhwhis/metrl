@@ -8,7 +8,7 @@ WITH owner AS (
     FOR NO KEY UPDATE
 ),
 recorded AS (
-    UPDATE tasks SET outcome = $4
+    UPDATE tasks SET outcome = $4, completed_at = now()
     WHERE model_id = $1 AND seq = $3 AND org_id = $5 AND outcome IS NULL
         AND EXISTS (SELECT FROM owner WHERE applied < $3)
     RETURNING seq

@@ -17,6 +17,22 @@ const POOL_TIMEOUTS: Timeouts = Timeouts {
     recycle: Some(Duration::from_secs(2)),
 };
 
+/// Bounds each statement an owner runs while it holds a model. A link that
+/// freezes mid-query would otherwise hold the statement until TCP gives up,
+/// while renewals on other connections keep the lease and no other server
+/// can take the model over. Every write it bounds is safe to repeat if it
+/// committed before the timeout.
+const OWNER_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn bounded<T>(
+    statement: impl Future<Output = Result<T, Report<MetaError>>>,
+) -> Result<T, Report<MetaError>> {
+    tokio::time::timeout(OWNER_TIMEOUT, statement)
+        .await
+        .change_context(MetaError::Unavailable)
+        .attach(format!("no answer within {}s", OWNER_TIMEOUT.as_secs()))?
+}
+
 /// The Postgres control plane. Every statement comes from `sql/`.
 #[derive(Clone)]
 pub struct Store {

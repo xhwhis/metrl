@@ -9,14 +9,20 @@ service WorkerService {
   // INVALID_ARGUMENT for a request the engine cannot run as given; its
   // message is shown to the user.
   rpc Sample(SampleRequest) returns (SampleResponse);
-  // Makes `generation` the model's owner on this worker, creating the trainer
-  // state on first bind. ABORTED for an older generation than the bound one.
+  // Makes `generation` the model's owner on this worker, building the trainer
+  // state on first bind or when `rebuild` is set, and answers with the last
+  // seq the state reflects. ABORTED for an older generation than the bound
+  // one.
   rpc Bind(BindRequest) returns (BindResponse);
   // Runs one task of a bound model. ABORTED when a newer generation has bound
-  // or a later seq has run; FAILED_PRECONDITION when `generation` has not
-  // bound. Repeating the last seq returns its response without running it
-  // again. Task failures are responses, not errors.
+  // or the state already reflects the seq; FAILED_PRECONDITION when
+  // `generation` has not bound. Repeating the last seq returns its response
+  // without running it again. Task failures are responses, not errors.
   rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+  // Saves a bound model's training state as it is after `seq`, outside the
+  // task log. ABORTED when a newer generation has bound; FAILED_PRECONDITION
+  // as Execute; INTERNAL when the state is not at `seq`.
+  rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
 }
 
 message BindRequest {
@@ -27,9 +33,23 @@ message BindRequest {
   uint32 lora_rank = 5;
   uint64 seed = 6;
   string revision = 7;
+  // The state to start from instead of the seed, loaded only when the model
+  // is not bound on this worker yet or `rebuild` is set.
+  optional LoadState source = 8;
+  // The last seq `source` reflects; 0 for the seed or a model's own source.
+  uint64 source_seq = 9;
+  // This worker is not the model's recorded trainer, so any state it holds
+  // for the model may have fallen behind the log or run ahead of it; it
+  // drops that state and starts from `source` or the seed. A state it built
+  // from `source_seq` and ran no task on since is kept, so repeating a
+  // rebuild the server gave up on does not run it again.
+  bool rebuild = 10;
 }
 
-message BindResponse {}
+message BindResponse {
+  // The last seq the model's state on this worker reflects.
+  uint64 at = 1;
+}
 
 message ExecuteRequest {
   string worker_id = 1;
@@ -40,7 +60,14 @@ message ExecuteRequest {
     ForwardBackward forward_backward = 5;
     AdamParams optim_step = 6;
     SaveWeightsForSampler save_weights_for_sampler = 7;
+    SaveState save_state = 8;
+    LoadState load_state = 9;
   }
+  // Runs a task that already ran on a trainer that is gone, only to rebuild
+  // the state: it writes no output. A replay that fails, as on a worker check
+  // after the engine ran it, drops the model's state, so the next Bind
+  // rebuilds it instead of trusting a state that may hold part of the task.
+  bool replay = 10;
 }
 
 // Reads a Tinker `ForwardBackwardRequest` from `input_key` and writes a Tinker
@@ -66,6 +93,8 @@ message ExecuteResponse {
     OptimStepDone optim_step = 2;
     TaskFailed failed = 3;
     SaveWeightsForSamplerDone save_weights_for_sampler = 4;
+    SaveStateDone save_state = 5;
+    LoadStateDone load_state = 6;
   }
 }
 
@@ -93,6 +122,45 @@ message SaveWeightsForSamplerDone {
   // Total size of the files written.
   uint64 size_bytes = 2;
 }
+
+// Writes the model's training state under `prefix`, which is unique to the
+// request and generation: `weights.safetensors`, `optimizer.safetensors`,
+// then `manifest.json`. Gradients pending a step are not saved.
+message SaveState {
+  string prefix = 1;
+}
+
+message SaveStateDone {
+  // The `prefix` of the call that ran the task. A repeated call after a
+  // takeover returns the earlier generation's prefix.
+  string prefix = 1;
+  // Total size of the files written.
+  uint64 size_bytes = 2;
+}
+
+// Replaces the model's training state with the one saved under `prefix`,
+// dropping gradients pending a step. Without `optimizer` the optimizer
+// starts fresh.
+message LoadState {
+  string prefix = 1;
+  bool optimizer = 2;
+}
+
+message LoadStateDone {
+  // The `prefix` of the call that ran the task.
+  string prefix = 1;
+}
+
+// Writes the model's training state under `prefix` as SaveState does.
+message CheckpointRequest {
+  string worker_id = 1;
+  string model_id = 2;
+  uint64 generation = 3;
+  uint64 seq = 4;
+  string prefix = 5;
+}
+
+message CheckpointResponse {}
 
 message TaskFailed {
   ErrorCategory category = 1;

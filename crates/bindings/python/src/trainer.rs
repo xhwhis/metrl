@@ -118,6 +118,55 @@ impl AdapterWeights {
     }
 }
 
+/// What `Trainer.save_state` returns and `Trainer.load_state` receives: the
+/// model's weights and optimizer state, in tensors whose names and layout
+/// only the engine knows. `optimizer` is `None` when the optimizer was not
+/// loaded and must start fresh.
+#[pyclass(frozen, module = "metrl._core")]
+pub(crate) struct TrainingState(metrl_worker::TrainingState);
+
+#[pymethods]
+impl TrainingState {
+    #[new]
+    #[pyo3(signature = (*, weights, optimizer))]
+    fn new(
+        weights: BTreeMap<String, Py<TensorData>>,
+        optimizer: Option<BTreeMap<String, Py<TensorData>>>,
+    ) -> Self {
+        let tensors = |tensors: BTreeMap<String, Py<TensorData>>| {
+            tensors
+                .into_iter()
+                .map(|(name, tensor)| (name, tensor.get().0.clone()))
+                .collect()
+        };
+        Self(metrl_worker::TrainingState {
+            weights: tensors(weights),
+            optimizer: optimizer.map(tensors),
+        })
+    }
+
+    /// In name order.
+    #[getter]
+    fn weights(&self) -> BTreeMap<String, TensorData> {
+        self.0
+            .weights
+            .iter()
+            .map(|(name, tensor)| (name.clone(), TensorData(tensor.clone())))
+            .collect()
+    }
+
+    /// In name order.
+    #[getter]
+    fn optimizer(&self) -> Option<BTreeMap<String, TensorData>> {
+        self.0.optimizer.as_ref().map(|optimizer| {
+            optimizer
+                .iter()
+                .map(|(name, tensor)| (name.clone(), TensorData(tensor.clone())))
+                .collect()
+        })
+    }
+}
+
 pub(crate) struct PythonTrainer(pub(crate) Engine);
 
 impl metrl_worker::Trainer for PythonTrainer {
@@ -129,7 +178,7 @@ impl metrl_worker::Trainer for PythonTrainer {
                 engine.call_method1(
                     py,
                     "create_model",
-                    (model.0.to_string(), base_model, rank, seed),
+                    (model.to_string(), base_model, rank, seed),
                 )
             })
             .await
@@ -152,7 +201,7 @@ impl metrl_worker::Trainer for PythonTrainer {
                     .into_iter()
                     .map(|datum| Py::new(py, Datum(datum)))
                     .collect::<PyResult<Vec<_>>>()?;
-                engine.call_method1(py, method, (model.0.to_string(), data, request.loss_fn))
+                engine.call_method1(py, method, (model.to_string(), data, request.loss_fn))
             })
             .await?;
         Python::attach(|py| {
@@ -179,7 +228,7 @@ impl metrl_worker::Trainer for PythonTrainer {
                     weight_decay: adam_params.weight_decay,
                     grad_clip_norm: adam_params.grad_clip_norm,
                 };
-                engine.call_method1(py, "optim_step", (model.0.to_string(), adam_params))
+                engine.call_method1(py, "optim_step", (model.to_string(), adam_params))
             })
             .await?;
         Python::attach(|py| metrics.extract(py)).map_err(engine_error)
@@ -191,7 +240,7 @@ impl metrl_worker::Trainer for PythonTrainer {
         let weights = self
             .0
             .call(|py, engine| {
-                engine.call_method1(py, "save_weights_for_sampler", (model.0.to_string(),))
+                engine.call_method1(py, "save_weights_for_sampler", (model.to_string(),))
             })
             .await?;
         Python::attach(|py| {
@@ -202,5 +251,34 @@ impl metrl_worker::Trainer for PythonTrainer {
                 .map_err(PyErr::from)
         })
         .map_err(engine_error)
+    }
+
+    async fn save_state(
+        &self, model: ModelId,
+    ) -> Result<metrl_worker::TrainingState, Report<WorkerError>> {
+        let state = self
+            .0
+            .call(|py, engine| engine.call_method1(py, "save_state", (model.to_string(),)))
+            .await?;
+        Python::attach(|py| {
+            state
+                .bind(py)
+                .cast::<TrainingState>()
+                .map(|state| state.get().0.clone())
+                .map_err(PyErr::from)
+        })
+        .map_err(engine_error)
+    }
+
+    async fn load_state(
+        &self, model: ModelId, state: metrl_worker::TrainingState,
+    ) -> Result<(), Report<WorkerError>> {
+        self.0
+            .call(|py, engine| {
+                let state = Py::new(py, TrainingState(state))?;
+                engine.call_method1(py, "load_state", (model.to_string(), state))
+            })
+            .await
+            .map(drop)
     }
 }

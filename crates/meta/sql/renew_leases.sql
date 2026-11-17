@@ -10,4 +10,6 @@ SET
         ELSE generation + 1
     END
 WHERE owner_server = $1 OR owner_server IS NULL OR lease_until <= now()
-RETURNING id, org_id, base, base_revision, lora_rank, seed, generation, applied, worker_id
+RETURNING
+    id, org_id, base, base_revision, lora_rank, seed, generation, applied, worker_id,
+    source_prefix, source_optimizer

@@ -1,4 +1,5 @@
 import math
+import struct
 from dataclasses import dataclass
 
 import numpy as np
@@ -11,6 +12,7 @@ from metrl.worker import (
     Datum,
     ForwardBackwardOutput,
     TensorData,
+    TrainingState,
 )
 
 import mlx.core as mx
@@ -77,8 +79,7 @@ class Trainer:
                 for key, (path, layer) in zip(keys, base.layers.items(), strict=True)
             }
             mx.eval(weights)
-            optimizer = optim.AdamW(learning_rate=0.0, bias_correction=True)
-            self._models[model_id] = _Model(base, rank, weights, optimizer)
+            self._models[model_id] = _Model(base, rank, weights, _optimizer())
 
         await self._compute.run(run)
 
@@ -119,6 +120,60 @@ class Trainer:
 
         return await self._compute.run(run)
 
+    async def save_state(self, model_id: str) -> TrainingState:
+        """Weights as `{path}.a` and `{path}.b`; the optimizer as `step` and,
+        once a step has run, `{path}.{a|b}.m` and `.v`."""
+
+        def run() -> TrainingState:
+            model = self._models[model_id]
+            state = model.optimizer.state
+            step = struct.pack("<q", state["step"].item())
+            optimizer = {"step": TensorData(step, "int64", [])}
+            for path, arrays in model.weights.items():
+                if path not in state:
+                    break
+                for name in arrays:
+                    for moment in ("m", "v"):
+                        optimizer[f"{path}.{name}.{moment}"] = _tensor(state[path][name][moment])
+            weights = {
+                f"{path}.{name}": _tensor(array)
+                for path, arrays in model.weights.items()
+                for name, array in arrays.items()
+            }
+            return TrainingState(weights=weights, optimizer=optimizer)
+
+        return await self._compute.run(run)
+
+    async def load_state(self, model_id: str, state: TrainingState) -> None:
+        def run() -> None:
+            model = self._models[model_id]
+            shapes = {
+                path: {
+                    "a": [layer.input_dims, model.rank],
+                    "b": [model.rank, layer.output_dims],
+                }
+                for path, layer in model.base.layers.items()
+            }
+            names = {f"{path}.{name}" for path, arrays in shapes.items() for name in arrays}
+            # The binding builds a new dict on every read.
+            tensors = state.weights
+            if tensors.keys() != names:
+                raise ValueError("the state does not fit this model's base and rank")
+            weights = {
+                path: {
+                    name: _array(tensors[f"{path}.{name}"], "float32", shape)
+                    for name, shape in arrays.items()
+                }
+                for path, arrays in shapes.items()
+            }
+            optimizer = _optimizer()
+            if (moments := state.optimizer) is not None:
+                optimizer.state = _optimizer_state(moments, shapes)
+            mx.eval(weights, optimizer.state)
+            model.weights, model.optimizer, model.pending = weights, optimizer, None
+
+        await self._compute.run(run)
+
     def _run(
         self, model_id: str, data: list[Datum], loss_fn: str, *, backward: bool
     ) -> ForwardBackwardOutput:
@@ -146,6 +201,49 @@ class Trainer:
         if backward:
             model.pending = pending
         return ForwardBackwardOutput(outputs, {"loss:sum": total})
+
+
+def _optimizer() -> optim.AdamW:
+    return optim.AdamW(learning_rate=0.0, bias_correction=True)
+
+
+def _optimizer_state(
+    tensors: dict[str, TensorData], shapes: dict[str, dict[str, list[int]]]
+) -> dict[str, object]:
+    """The AdamW state `save_state` saved: the step alone before any step
+    has run, and every moment after."""
+    moments = {
+        f"{path}.{name}.{moment}"
+        for path, arrays in shapes.items()
+        for name in arrays
+        for moment in ("m", "v")
+    }
+    if tensors.keys() not in ({"step"}, {"step"} | moments):
+        raise ValueError("the optimizer state does not fit this model's base and rank")
+    step = _array(tensors["step"], "int64", [])
+    state: dict[str, object] = {"step": step.astype(mx.uint64)}
+    if len(tensors) > 1:
+        for path, arrays in shapes.items():
+            state[path] = {
+                name: {
+                    moment: _array(tensors[f"{path}.{name}.{moment}"], "float32", shape)
+                    for moment in ("m", "v")
+                }
+                for name, shape in arrays.items()
+            }
+    return state
+
+
+def _tensor(array: mx.array) -> TensorData:
+    data = array.astype(mx.float32)
+    return TensorData(bytes(memoryview(data)), "float32", list(data.shape))
+
+
+def _array(tensor: TensorData, dtype: str, shape: list[int]) -> mx.array:
+    """A saved tensor, checked against the model it loads into."""
+    if (tensor.dtype, tensor.shape) != (dtype, shape):
+        raise ValueError("the state does not fit this model's base and rank")
+    return mx.array(np.frombuffer(tensor.view(), dtype=dtype).reshape(shape))
 
 
 def _deltas(model: _Model, weights: Weights) -> dict[str, lora.Delta]:

@@ -1,8 +1,10 @@
--- Records a `save_weights_for_sampler` outcome with the checkpoint it wrote,
--- and advances `applied`, all only for the owning generation. When another of
--- the model's checkpoints holds the name, records the name-taken outcome and
--- no checkpoint. `owned` is false once a newer generation took the model over.
--- A task that is already applied records nothing.
+-- Records a save's outcome with the checkpoint of kind $13 it wrote, and
+-- advances `applied`, all only for the owning generation. When another of the
+-- model's checkpoints of that kind holds the name, replaces it if $14 is set
+-- or it expired, which reads as deleted, and otherwise records the name-taken
+-- outcome and no checkpoint. `owned` is
+-- false once a newer generation took the model over. A task that is already
+-- applied records nothing.
 WITH owner AS (
     SELECT applied, base, base_revision, lora_rank FROM models
     WHERE id = $1 AND generation = $2 AND org_id = $6
@@ -10,21 +12,28 @@ WITH owner AS (
 ),
 inserted AS (
     INSERT INTO checkpoints (
-        id, org_id, model_id, seq, name, prefix, base, base_revision, lora_rank,
-        size_bytes, ttl_seconds, expires_at, user_metadata
+        id, org_id, model_id, seq, kind, name, prefix, base, base_revision,
+        lora_rank, size_bytes, ttl_seconds, expires_at, user_metadata
     )
     SELECT
-        $7::uuid, $6::text, $1::uuid, $3::bigint, $8::text, $9::text,
+        $7::uuid, $6::text, $1::text, $3::bigint, $13::text, $8::text, $9::text,
         base, base_revision, lora_rank, $10::bigint, $11::bigint,
         now() + make_interval(secs => $11::bigint), $12::jsonb
     FROM owner
     WHERE applied < $3
-    ON CONFLICT (model_id, name) DO NOTHING
+    ON CONFLICT (model_id, kind, name) DO UPDATE SET
+        id = EXCLUDED.id, seq = EXCLUDED.seq, prefix = EXCLUDED.prefix,
+        size_bytes = EXCLUDED.size_bytes, ttl_seconds = EXCLUDED.ttl_seconds,
+        expires_at = EXCLUDED.expires_at, user_metadata = EXCLUDED.user_metadata,
+        created_at = EXCLUDED.created_at
+    WHERE $14::boolean OR checkpoints.expires_at <= now()
     RETURNING id
 ),
 recorded AS (
     UPDATE tasks
-    SET outcome = CASE WHEN EXISTS (SELECT FROM inserted) THEN $4::jsonb ELSE $5::jsonb END
+    SET
+        outcome = CASE WHEN EXISTS (SELECT FROM inserted) THEN $4::jsonb ELSE $5::jsonb END,
+        completed_at = now()
     WHERE model_id = $1 AND seq = $3 AND org_id = $6 AND outcome IS NULL
         AND EXISTS (SELECT FROM owner WHERE applied < $3)
     RETURNING seq

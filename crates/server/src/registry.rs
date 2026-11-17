@@ -124,7 +124,7 @@ impl Workers {
     /// for `affinity`. Every server ranks alike without coordinating, and
     /// when a worker joins or leaves only the keys it ranks first for move.
     pub(crate) fn pick(
-        &self, base: &str, revision: &str, role: Role, affinity: Uuid,
+        &self, base: &str, revision: &str, role: Role, affinity: &[u8],
     ) -> Result<Live, Report<ServerError>> {
         use sha2::Digest;
         self.live()
@@ -137,7 +137,7 @@ impl Workers {
             .max_by_key(|live| {
                 <[u8; 32]>::from(
                     sha2::Sha256::new()
-                        .chain_update(affinity.as_bytes())
+                        .chain_update(affinity)
                         .chain_update(live.id.0.as_bytes())
                         .finalize(),
                 )
@@ -260,7 +260,7 @@ fn status(report: &Report<ServerError>) -> Status {
     tracing::warn!(error = ?report, "worker registration call failed");
     let message = report.current_context().to_string();
     match report.current_context() {
-        ServerError::Invalid(_) => Status::invalid_argument(message),
+        ServerError::Invalid(_) | ServerError::Expired => Status::invalid_argument(message),
         ServerError::NotFound | ServerError::Gone => Status::not_found(message),
         ServerError::Unauthorized => Status::unauthenticated(message),
         ServerError::Capacity => Status::resource_exhausted(message),

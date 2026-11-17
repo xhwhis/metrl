@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ModelId;
+
 /// Position of a task in its model's log: the SDK's `seq_id`, starting at 1.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Seq(pub u64);
@@ -27,6 +29,24 @@ pub enum TaskInput {
         ttl_seconds: Option<u64>,
         user_metadata: BTreeMap<String, String>,
     },
+    SaveWeights {
+        name: String,
+        /// Replaces the model's training checkpoint of the same name;
+        /// without it, a taken name fails the task.
+        overwrite: bool,
+        /// `None` never expires.
+        ttl_seconds: Option<u64>,
+        user_metadata: BTreeMap<String, String>,
+    },
+    /// Loads the training checkpoint that `model`, a model of the same org,
+    /// saved as `name`.
+    LoadWeights {
+        model: ModelId,
+        name: String,
+        /// Restores the optimizer state too; without it the optimizer starts
+        /// fresh.
+        optimizer: bool,
+    },
 }
 
 /// Tinker `AdamParams`.
@@ -51,6 +71,11 @@ pub enum Outcome {
     /// The adapter's files are under `prefix`, and the task's checkpoint row
     /// points to them.
     SaveWeightsForSampler { prefix: String, size_bytes: u64 },
+    /// The training state's files are under `prefix`, and the task's
+    /// checkpoint row points to them.
+    SaveWeights { prefix: String, size_bytes: u64 },
+    /// The trainer loaded the state under `prefix`.
+    LoadWeights { prefix: String },
     Failed {
         category: ErrorCategory,
         message: String,

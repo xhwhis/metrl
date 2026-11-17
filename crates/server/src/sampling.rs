@@ -5,15 +5,16 @@ use std::time::{Duration, Instant};
 use error_stack::Report;
 use metrl_meta::{Checkpoint, Store, View};
 use metrl_proto::worker::{SampleRequest, SampleResponse};
-use metrl_types::{Base, ErrorCategory, KeyHash, ModelId, OrgId, RequestId, Role, SessionId};
+use metrl_types::{
+    Base, CheckpointKind, ErrorCategory, KeyHash, OrgId, RequestId, Role, SamplerId, SessionId,
+};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use uuid::Uuid;
 
-use crate::error::DATABASE;
 use crate::registry::Live;
-use crate::{ServerError, Workers, sampler_path};
+use crate::{ServerError, Workers, checkpoint};
 
 /// Samples one org may hold, so one org cannot take every slot.
 const MAX_SAMPLES_PER_ORG: usize = 1024;
@@ -82,7 +83,7 @@ pub struct SamplerRecord {
 
 struct Sample {
     org: OrgId,
-    model: ModelId,
+    sampler: SamplerId,
     seq: u64,
     request: SampleRequest,
     result: SampleResult,
@@ -97,7 +98,7 @@ struct ExpiredSample {
 #[derive(Default)]
 struct State {
     sessions: HashMap<SessionId, Session>,
-    samplers: HashMap<ModelId, SamplingSession>,
+    samplers: HashMap<SamplerId, SamplingSession>,
     samples: HashMap<RequestId, Sample>,
     expired_samples: HashMap<RequestId, ExpiredSample>,
 }
@@ -213,7 +214,7 @@ impl Sampling {
 
     pub fn create_sampler(
         &self, org: &OrgId, session: SessionId, seq: u64, base: &str,
-    ) -> Result<ModelId, Report<ServerError>> {
+    ) -> Result<SamplerId, Report<ServerError>> {
         self.heartbeat(org, session)?;
         let mut state = self.state.lock();
         // A retry returns the existing sampler even if its worker has left
@@ -243,7 +244,7 @@ impl Sampling {
         if held >= MAX_SAMPLERS_PER_ORG || state.samplers.len() >= MAX_SAMPLERS {
             return Err(Report::new(ServerError::Capacity));
         }
-        let id = ModelId(Uuid::now_v7());
+        let id = SamplerId(Uuid::now_v7());
         state.samplers.insert(
             id,
             SamplingSession {
@@ -258,60 +259,32 @@ impl Sampling {
         Ok(id)
     }
 
-    /// The checkpoint a save wrote. The view may lag a save that another
-    /// server answered from Postgres, so a miss there asks Postgres.
-    async fn checkpoint(
-        &self, org: &OrgId, id: RequestId,
-    ) -> Result<Option<Checkpoint>, Report<ServerError>> {
-        use error_stack::ResultExt;
-        if let Some(checkpoint) = self.view.checkpoint(org, id) {
-            return Ok(Some(checkpoint));
-        }
-        self.store
-            .checkpoint(org, id)
-            .await
-            .change_context(DATABASE)
-            .attach(format!("checkpoint {}", id.0))
-    }
-
-    /// The model's checkpoint saved as `name`, from the view or, like
-    /// [`Self::checkpoint`], from Postgres.
-    async fn named_checkpoint(
-        &self, org: &OrgId, model: ModelId, name: &str,
-    ) -> Result<Option<Checkpoint>, Report<ServerError>> {
-        use error_stack::ResultExt;
-        if let Some(checkpoint) = self.view.named_checkpoint(org, model, name) {
-            return Ok(Some(checkpoint));
-        }
-        self.store
-            .named_checkpoint(org, model, name)
-            .await
-            .change_context(DATABASE)
-            .attach(format!("model {}, checkpoint {name}", model.0))
-    }
-
     /// A sampling session on the checkpoint a named save answered with as
     /// `path`.
     pub async fn create_checkpoint_sampler(
         &self, org: &OrgId, session: SessionId, seq: u64, path: &str,
-    ) -> Result<ModelId, Report<ServerError>> {
-        let path = sampler_path::parse(path).ok_or_else(|| {
-            Report::new(ServerError::Invalid(
-                "model_path must be tinker://<model_id>/sampler_weights/<name>",
-            ))
-        })?;
+    ) -> Result<SamplerId, Report<ServerError>> {
+        let path = checkpoint::parse(path)
+            .filter(|path| path.kind == CheckpointKind::Sampler)
+            .ok_or_else(|| {
+                Report::new(ServerError::Invalid(
+                    "model_path must be tinker://<model_id>/sampler_weights/<name>",
+                ))
+            })?;
         self.heartbeat(org, session)?;
-        let checkpoint = self.named_checkpoint(org, path.model, path.name).await?;
+        let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &path).await?;
         let mut state = self.state.lock();
         if let Some((id, sampler)) = state
             .samplers
             .iter()
             .find(|(_, s)| s.parent == session && s.seq == seq)
         {
-            let unchanged = sampler
-                .checkpoint
-                .as_ref()
-                .is_some_and(|held| checkpoint.as_ref().is_some_and(|found| found.id == held.id));
+            // By path: the checkpoint the session holds may have been deleted
+            // or replaced by name since, and the session still samples it.
+            let unchanged = sampler.checkpoint.as_ref().is_some_and(|held| {
+                (held.model, held.kind, held.name.as_deref())
+                    == (path.model, path.kind, Some(path.name))
+            });
             if !unchanged {
                 return Err(Report::new(ServerError::Invalid(
                     "sampling session retry changed the model",
@@ -328,7 +301,7 @@ impl Sampling {
         if held >= MAX_SAMPLERS_PER_ORG || state.samplers.len() >= MAX_SAMPLERS {
             return Err(Report::new(ServerError::Capacity));
         }
-        let id = ModelId(Uuid::now_v7());
+        let id = SamplerId(Uuid::now_v7());
         state.samplers.insert(
             id,
             SamplingSession {
@@ -343,14 +316,14 @@ impl Sampling {
         Ok(id)
     }
 
-    /// What the sampling session `model` samples.
-    async fn target(&self, org: &OrgId, model: ModelId) -> Result<Target, Report<ServerError>> {
+    /// What the sampling session `sampler` samples.
+    async fn target(&self, org: &OrgId, sampler: SamplerId) -> Result<Target, Report<ServerError>> {
         let session = {
             let mut state = self.state.lock();
             state.expire();
             state
                 .samplers
-                .get(&model)
+                .get(&sampler)
                 .filter(|s| state.sessions.get(&s.parent).is_some_and(|s| &s.org == org))
                 .map(|s| {
                     Target {
@@ -365,9 +338,9 @@ impl Sampling {
         }
         // An unnamed save answers with its checkpoint's id as the sampling
         // session.
-        let checkpoint = self
-            .checkpoint(org, RequestId(model.0))
+        let checkpoint = checkpoint::by_id(&self.view, &self.store, org, RequestId(sampler.0))
             .await?
+            .filter(|checkpoint| checkpoint.kind == CheckpointKind::Sampler)
             .ok_or_else(|| Report::new(ServerError::NotFound))?;
         Ok(Target {
             base: checkpoint.base.clone(),
@@ -379,13 +352,13 @@ impl Sampling {
     /// The SDK reads it to learn the base of a sampler it created from a path
     /// or an unnamed save.
     pub async fn sampler(
-        &self, org: &OrgId, model: ModelId,
+        &self, org: &OrgId, sampler: SamplerId,
     ) -> Result<SamplerRecord, Report<ServerError>> {
-        let target = self.target(org, model).await?;
+        let target = self.target(org, sampler).await?;
         let model_path = target.checkpoint.and_then(|checkpoint| {
             checkpoint
                 .name
-                .map(|name| sampler_path::format(checkpoint.model, &name))
+                .map(|name| checkpoint::format(checkpoint.model, checkpoint.kind, &name))
         });
         Ok(SamplerRecord {
             base: target.base,
@@ -394,7 +367,7 @@ impl Sampling {
     }
 
     pub async fn sample(
-        &self, org: &OrgId, model: ModelId, seq: u64, mut request: SampleRequest,
+        &self, org: &OrgId, sampler: SamplerId, seq: u64, mut request: SampleRequest,
     ) -> Result<RequestId, Report<ServerError>> {
         use tracing::Instrument;
         let id = RequestId(Uuid::now_v7());
@@ -402,8 +375,8 @@ impl Sampling {
             base,
             revision,
             checkpoint,
-        } = self.target(org, model).await?;
-        request.model_id = model.0.to_string();
+        } = self.target(org, sampler).await?;
+        request.model_id = sampler.0.to_string();
         request.base_model = base.clone();
         request.adapter = checkpoint
             .as_ref()
@@ -412,7 +385,7 @@ impl Sampling {
         if let Some((id, sample)) = state
             .samples
             .iter()
-            .find(|(_, s)| &s.org == org && s.model == model && s.seq == seq)
+            .find(|(_, s)| &s.org == org && s.sampler == sampler && s.seq == seq)
         {
             if sample.request != request {
                 return Err(Report::new(ServerError::Invalid(
@@ -429,7 +402,7 @@ impl Sampling {
             id,
             Sample {
                 org: org.clone(),
-                model,
+                sampler,
                 seq,
                 request: request.clone(),
                 result: SampleResult::Pending,
@@ -439,8 +412,10 @@ impl Sampling {
         drop(state);
         // Samples of one adapter go to the worker that has it loaded; those
         // of a bare base stay with their session's worker.
-        let affinity = checkpoint.map_or(model.0, |checkpoint| checkpoint.id.0);
-        let worker = self.workers.pick(&base, &revision, Role::Sampler, affinity);
+        let affinity = checkpoint.map_or(sampler.0, |checkpoint| checkpoint.id.0);
+        let worker = self
+            .workers
+            .pick(&base, &revision, Role::Sampler, affinity.as_bytes());
         let service = self.clone();
         tokio::spawn(
             async move {
@@ -533,12 +508,11 @@ mod tests {
             .expect("the database url is valid");
         let service = Sampling::new(view.clone(), Workers::new(view), store);
         let id = RequestId(Uuid::now_v7());
-        let model = ModelId(Uuid::now_v7());
         service.state.lock().samples.insert(
             id,
             Sample {
                 org: OrgId("alpha".to_owned()),
-                model,
+                sampler: SamplerId(Uuid::now_v7()),
                 seq: 0,
                 request: SampleRequest::default(),
                 result: SampleResult::Pending,

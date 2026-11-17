@@ -28,13 +28,39 @@ continue without losing or repeating steps, and SDK retries must not double-appl
   gets that response. A transient object store failure returns `UNAVAILABLE`: on the
   input it keeps nothing, and on the output a repeated call writes it again. A
   missing or forbidden object fails the task instead, so it cannot block the model.
+  A forward-backward pass whose output is refused keeps its outcome, because its
+  gradients are pending and replay must apply them too; its result reads as a failed
+  task, since the output is missing.
 - The model's trainer state stays on the worker recorded in `models.worker_id`, and a
-  new owner binds the same worker. A model moves to another worker only before any
-  task has applied.
-- Recovery loads the latest checkpoint and replays later tasks. It is semantically
-  equivalent, not bit-exact. Until checkpoints exist, a model whose worker is gone
-  fails every later task with a server error.
-- Auto checkpoints every 20 optimizer steps and on worker SIGTERM; keep the latest 2.
+  new owner binds the same worker. A model moves to another worker only once that
+  worker is no longer registered. Binding a worker that is not the recorded one sets
+  `rebuild`: it drops any state it still holds for the model, which may have fallen
+  behind the log or run ahead of it, and starts as a new trainer would. A state it
+  already built from the same source, with no task run since, is kept: the owner
+  repeats a rebuild that outlasts its call timeout, and rebuilding again would only
+  time out again.
+- An owner binds before it resolves a task's checkpoint or checks storage. When the
+  trainer reports that it ran the seq for an earlier generation, the owner records the
+  response it kept, even if the checkpoint or the storage changed since.
+- Recovery binds another worker with the newest auto checkpoint, or the model's source
+  or seed before the first, and replays every applied task after it in seq order. Saves
+  and failed tasks are skipped; a replayed forward-backward writes no output, and
+  replay never rewrites `tasks.outcome`, so results users already have stay as they
+  are. `Bind` reports the last seq the worker's state reflects, so a replay cut short
+  resumes where it stopped. A replayed task that fails leaves the state where it was and
+  fails the task being dispatched with a server error. Recovery is semantically
+  equivalent, not bit-exact; the mock engine is bit-exact.
+- Binding reads the newest auto checkpoint from Postgres each time rather than the one
+  the owner last recorded: a recording whose answer was lost may have committed, and
+  sweeps delete the tasks the newest one covers once their results expire. A seq at or
+  below `applied` whose task was deleted is never appended again; its retry gets 400.
+- Auto checkpoints every 20 optimizer steps; keep the latest 2. A checkpoint is the
+  trainer's weights and optimizer state, without gradients pending a step. The owner
+  takes one after the step's outcome commits and before the next task runs, through a
+  `Checkpoint` call outside the log, and records it in `auto_checkpoints`, fenced by
+  generation. A save that fails is tried again after the next step. Workers do
+  not save on SIGTERM: a save at shutdown would race the process's exit, and replay
+  from the last interval checkpoint covers a worker that leaves for any reason.
 
 ## Alternatives
 
@@ -43,5 +69,6 @@ continue without losing or repeating steps, and SDK retries must not double-appl
 
 ## Consequences
 
-Replay time is bounded by the checkpoint interval. Task inputs must stay in the object
-store until a later checkpoint covers them.
+Replay time is bounded by the checkpoint interval. A task and its input stay until its
+result expired and the newest auto checkpoint covers it, so a model that never reaches
+an auto checkpoint keeps its whole log.

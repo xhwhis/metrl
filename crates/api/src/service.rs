@@ -73,6 +73,17 @@ pub fn router(sampling: Sampling, training: Training, shutdown: CancellationToke
             "/save_weights_for_sampler",
             routing::post(training::save_weights_for_sampler),
         )
+        .route("/save_weights", routing::post(training::save_weights))
+        .route("/load_weights", routing::post(training::load_weights))
+        .route("/weights_info", routing::post(training::weights_info))
+        .route(
+            "/training_runs/{model_id}/checkpoints/{kind}/{name}",
+            routing::delete(training::delete_checkpoint),
+        )
+        .route(
+            "/billing/usage/checkpoints/current",
+            routing::get(training::checkpoint_storage_usage),
+        )
         .route("/retrieve_future", routing::post(futures::retrieve))
         .with_state(Services {
             sampling,

@@ -12,6 +12,11 @@ checkpoint.
 - Payload files are written first and `manifest.json` last.
 - A checkpoint exists only when its manifest exists and a Postgres row points to it.
 - `tinker://` paths are logical and resolve through the `checkpoints` table.
+- A checkpoint past `expires_at` reads as deleted: lookups, storage, and a new save of
+  its name ignore it. Sweeps delete its row, even when deleting objects failed, and
+  files no row names once unchanged for a grace period. Rows that name files:
+  checkpoints, auto checkpoints, the source of a model with no auto checkpoint yet,
+  and loads above the newest auto checkpoint, which a trainer may replay.
 
 ## Alternatives
 
@@ -20,5 +25,9 @@ checkpoint.
 
 ## Consequences
 
-Orphaned objects from failed writes are harmless and cleaned by sweep. Renaming or
-moving a checkpoint is a row update, not an object copy.
+Orphaned objects from failed or fenced writes, and the files of replaced, expired, or
+trimmed checkpoints, are harmless until a sweep deletes them. The grace period must
+exceed the longest time between writing files and committing the row that names them.
+A sweep deletes expired checkpoint rows after the objects, so their files last until
+the next sweep, which sees any load or new model that resolved them just before they
+expired. Renaming or moving a checkpoint is a row update, not an object copy.

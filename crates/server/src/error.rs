@@ -6,6 +6,10 @@ pub enum ServerError {
     NotFound,
     #[error("sampling result expired")]
     Gone,
+    /// A task result past its retention, or a request for a task whose
+    /// result expired and that a sweep deleted since.
+    #[error("result expired")]
+    Expired,
     #[error("invalid API key")]
     Unauthorized,
     #[error("capacity exhausted")]

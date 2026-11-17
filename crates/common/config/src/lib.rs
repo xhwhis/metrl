@@ -25,6 +25,21 @@ pub struct ServerConfig {
     pub system_addr: SocketAddr,
     pub database_url: String,
     pub object: ObjectConfig,
+    pub sweep: SweepConfig,
+}
+
+/// When task results expire, and how servers sweep expired task results and
+/// checkpoints and the objects no row names. Every field is in seconds.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct SweepConfig {
+    /// Between a server's attempts to sweep; one server at a time does.
+    pub interval: u64,
+    /// How long a task's result stays readable after it is recorded.
+    pub result_ttl: u64,
+    /// How long an object must be unchanged before a sweep may delete it.
+    /// Objects are written before the rows that name them, so this must
+    /// exceed the longest time between the two.
+    pub grace: u64,
 }
 
 /// Leaves out `database_url`, whose password may be inline, so a config can
@@ -36,6 +51,7 @@ impl fmt::Debug for ServerConfig {
             .field("grpc_addr", &self.grpc_addr)
             .field("system_addr", &self.system_addr)
             .field("object", &self.object)
+            .field("sweep", &self.sweep)
             .finish_non_exhaustive()
     }
 }

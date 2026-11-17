@@ -3,7 +3,9 @@ use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime};
 
 use error_stack::Report;
-use metrl_types::{Base, KeyHash, ModelId, OrgId, Outcome, RequestId, Seq, TaskInput, WorkerId};
+use metrl_types::{
+    Base, CheckpointKind, KeyHash, ModelId, OrgId, Outcome, RequestId, Seq, TaskInput, WorkerId,
+};
 use tokio::sync::watch;
 use tokio_postgres::types::{FromSql, Json, Type};
 
@@ -29,21 +31,36 @@ pub struct Task {
     pub outcome: Option<Outcome>,
     /// When the receiving server appended it, by that server's clock.
     pub created_at: SystemTime,
+    /// When its outcome was recorded, by the database's clock; `None` while
+    /// the task is pending.
+    pub completed_at: Option<SystemTime>,
 }
 
-/// Saved adapter weights a sampler can load.
+/// Saved weights: an adapter a sampler loads, or a trainer's state.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     /// The request of the save that wrote it.
     pub id: RequestId,
     org: OrgId,
     pub model: ModelId,
+    pub kind: CheckpointKind,
     /// `None` for an unnamed save.
     pub name: Option<String>,
-    /// Object prefix of the adapter's files, ending in `/`.
+    /// Object prefix of the checkpoint's files, ending in `/`.
     pub prefix: String,
     pub base: String,
     pub base_revision: String,
+    pub lora_rank: u32,
+    /// By the database's clock; `None` never expires.
+    expires_at: Option<SystemTime>,
+}
+
+impl Checkpoint {
+    /// An expired checkpoint reads as deleted before a sweep deletes it.
+    fn live(&self) -> bool {
+        self.expires_at
+            .is_none_or(|expires_at| expires_at > SystemTime::now())
+    }
 }
 
 /// How far behind the database the view may be before readers must stop
@@ -60,6 +77,7 @@ struct TaskKey {
 #[derive(Eq, Hash, PartialEq)]
 struct CheckpointName {
     model: ModelId,
+    kind: CheckpointKind,
     name: String,
 }
 
@@ -147,6 +165,7 @@ impl State {
                 if let Some(name) = &checkpoint.name {
                     let key = CheckpointName {
                         model: checkpoint.model,
+                        kind: checkpoint.kind,
                         name: name.clone(),
                     };
                     self.checkpoint_names.insert(key, checkpoint.id);
@@ -171,12 +190,13 @@ impl State {
     fn remove_checkpoint(&mut self, id: RequestId) {
         if let Some(Checkpoint {
             model,
+            kind,
             name: Some(name),
             ..
         }) = self.checkpoints.remove(&id)
         {
             self.checkpoint_names
-                .remove(&CheckpointName { model, name });
+                .remove(&CheckpointName { model, kind, name });
         }
     }
 }
@@ -256,20 +276,23 @@ impl View {
             .borrow()
             .checkpoints
             .get(&id)
-            .filter(|checkpoint| checkpoint.org == *org)
+            .filter(|checkpoint| checkpoint.org == *org && checkpoint.live())
             .cloned()
     }
 
-    pub fn named_checkpoint(&self, org: &OrgId, model: ModelId, name: &str) -> Option<Checkpoint> {
+    pub fn named_checkpoint(
+        &self, org: &OrgId, model: ModelId, kind: CheckpointKind, name: &str,
+    ) -> Option<Checkpoint> {
         let state = self.0.borrow();
         let key = CheckpointName {
             model,
+            kind,
             name: name.to_owned(),
         };
         state
             .checkpoints
             .get(state.checkpoint_names.get(&key)?)
-            .filter(|checkpoint| checkpoint.org == *org)
+            .filter(|checkpoint| checkpoint.org == *org && checkpoint.live())
             .cloned()
     }
 
@@ -326,6 +349,15 @@ impl Columns for ChangedRow<'_> {
     }
 }
 
+/// Model ids are stored as their text form.
+pub(crate) fn model_id(row: &impl Columns, column: &str) -> Result<ModelId, Report<MetaError>> {
+    use error_stack::ResultExt;
+    row.get::<&str>(column)?
+        .parse()
+        .change_context(MetaError::Query)
+        .attach_with(|| format!("column {column}"))
+}
+
 pub(crate) fn key_hash(row: &impl Columns) -> Result<KeyHash, Report<MetaError>> {
     use error_stack::ResultExt;
     let bytes: &[u8] = row.get("key_hash")?;
@@ -348,26 +380,46 @@ pub(crate) fn task(row: &impl Columns) -> Result<Task, Report<MetaError>> {
     let Json(input) = row.get("input")?;
     let outcome: Option<Json<Outcome>> = row.get("outcome")?;
     Ok(Task {
-        model: ModelId(row.get("model_id")?),
+        model: model_id(row, "model_id")?,
         seq: Seq(row.get::<i64>("seq")? as u64),
         request: RequestId(row.get("request_id")?),
         org: OrgId(row.get("org_id")?),
         input,
         outcome: outcome.map(|Json(outcome)| outcome),
         created_at: row.get("created_at")?,
+        completed_at: row.get("completed_at")?,
     })
 }
 
+// Ranks are stored as integer; the cast round-trips.
 pub(crate) fn checkpoint(row: &impl Columns) -> Result<Checkpoint, Report<MetaError>> {
+    let kind = match row.get::<&str>("kind")? {
+        "training" => CheckpointKind::Training,
+        "sampler" => CheckpointKind::Sampler,
+        other => {
+            return Err(Report::new(MetaError::Query).attach(format!("checkpoint kind {other}")));
+        }
+    };
     Ok(Checkpoint {
         id: RequestId(row.get("id")?),
         org: OrgId(row.get("org_id")?),
-        model: ModelId(row.get("model_id")?),
+        model: model_id(row, "model_id")?,
+        kind,
         name: row.get("name")?,
         prefix: row.get("prefix")?,
         base: row.get("base")?,
         base_revision: row.get("base_revision")?,
+        lora_rank: row.get::<i32>("lora_rank")? as u32,
+        expires_at: row.get("expires_at")?,
     })
+}
+
+/// How the `kind` column holds `kind`.
+pub(crate) fn kind_text(kind: CheckpointKind) -> &'static str {
+    match kind {
+        CheckpointKind::Training => "training",
+        CheckpointKind::Sampler => "sampler",
+    }
 }
 
 pub(crate) fn worker(row: &impl Columns) -> Result<Change, Report<MetaError>> {

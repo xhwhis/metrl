@@ -125,8 +125,7 @@ fn reconcile(
         current
     });
     for (model, lease) in leases {
-        let span =
-            tracing::info_span!("model", model_id = %model.0, generation = lease.generation.0);
+        let span = tracing::info_span!("model", model_id = %model, generation = lease.generation.0);
         let generation = lease.generation;
         let handle = tokio::spawn(
             actor::run(lease, store.clone(), view.clone(), workers.clone()).instrument(span),

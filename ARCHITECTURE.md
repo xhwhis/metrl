@@ -58,7 +58,17 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   `models.worker_id`, sends `Execute` for `applied + 1`, and commits the outcome and
   `applied` fenced by generation. Workers keep each model's last response, so an
   owner that repeats a seq after a takeover gets the earlier result instead of a
-  second step. Forward-backward inputs and outputs are Tinker protobufs in the object
+  second step; the owner binds before it resolves the task, so a load or save the
+  trainer already ran keeps its outcome even if its checkpoint or storage changed.
+  After every 20th optimizer step since the last one, the owner has the
+  trainer write an auto checkpoint (`Checkpoint`, outside the log) and records it in
+  `auto_checkpoints`, keeping the newest 2. When the recorded trainer is no longer
+  registered, the owner binds another one with the newest auto checkpoint, or the
+  model's source or seed before the first, and that trainer drops any state it still
+  held for the model; `Bind` answers with the last seq the
+  trainer's state reflects, and the owner sends every applied task after it again with
+  `replay` set, skipping saves and failed tasks. A replay writes no output and records
+  nothing; a replayed task that fails now fails the task being dispatched. Forward-backward inputs and outputs are Tinker protobufs in the object
   store; the worker decodes them into `TensorData`, which crosses to Python through
   the buffer protocol.
 - Mock trainer: `cross_entropy` (`target_tokens`, `weights`) and `importance_sampling`
@@ -79,9 +89,11 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   at the tokenizer's end-of-sequence tokens, and stop strings end a sequence once its
   decoded completion contains one. Inputs shorter than 9 tokens are padded for training,
   since MLX 0.32's short-query attention kernels have no backward pass.
-- Training API: `create_model` checks the base and rank against a registered trainer,
-  stores the model, and answers with a finished future; a retry with the same session
-  and `model_seq_id` returns the same model. `forward_backward` (also `forward`) and
+- Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which
+  the SDK also derives itself, so a retry with the same session and `model_seq_id`
+  finds the model the first call created, even on another server. `create_model`
+  checks the base and rank against a registered trainer, stores the model with a
+  request id of its own, and answers with that request as a finished future. `forward_backward` (also `forward`) and
   `optim_step` append to the task log as described in Training path. `get_info` and
   `retrieve_future` read Postgres or the view. The mock base reports the
   `Qwen/Qwen3-0.6B` tokenizer so that SDK tokenizer calls work, and LoRA rank up to 64.
@@ -91,24 +103,111 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   inserts the `checkpoints` row in the statement that commits the outcome. A named
   save answers with `tinker://{model}/sampler_weights/{name}`, and a name already
   used by the model fails the task as a user error. An unnamed save answers with the
-  checkpoint's id as a sampling session. `create_sampling_session` and `asample`
+  checkpoint's id as a sampling session; without a `ttl_seconds` it expires after 24h,
+  since Tinker treats it as backing one sampling client and RL loops make one per step. `create_sampling_session` and `asample`
   find a checkpoint in the view, or in Postgres when the view lags a save that
   `retrieve_future` already answered from Postgres. `GET /samplers/{id}` answers
   with the session's base model and, for a named save, its `tinker://` path; the SDK
   calls it when it creates a sampling client from a path. Only `snapshot` saves are
   supported.
+- Training saves: `save_weights` is a task. The trainer writes `weights.safetensors`,
+  `optimizer.safetensors`, then `manifest.json` under
+  `orgs/{org}/models/{model}/weights/{request}/g{generation}/`, and the owner records a
+  `training` checkpoint as for sampler saves; training and sampler checkpoints are
+  named apart. It answers with `tinker://{model}/weights/{name}`. A taken name fails
+  the task unless the save sets `overwrite`, which replaces the row. `load_weights`
+  addressed by `model_id` and `seq_id` is a task that loads a training checkpoint of
+  the same org, base, and rank into the model, with or without its optimizer state;
+  the owner resolves the path when it dispatches the load, and fails the task as a
+  user error when no such checkpoint fits. Submission does not check it: the SDK
+  sends the model's next seqs even after a refused load, and the log never runs past
+  a missing seq. Addressed by `session_id`
+  and `model_seq_id`, as `create_training_client_from_state*` sends it, `load_weights`
+  creates the model on the checkpoint's base and rank and records the checkpoint's
+  files as the model's source; the first trainer to bind the model loads them instead
+  of initializing from the seed, so a later save over the name does not change it.
+  `weights_info` reports a checkpoint's base and rank. Samplers never read training
+  checkpoints. A save's name holds at most 128 bytes and its `user_metadata` at most
+  512 bytes of JSON, so its task and checkpoint rows stay inline (0009).
+- Storage: an org's named checkpoints count against its `orgs.max_storage_bytes`, set
+  with `metrl-server org set-storage-limit --org <org> [--max-bytes <n>]` (none by
+  default). Unnamed sampler saves and auto checkpoints do not count. A named save that
+  would run while the org's checkpoints hold at least the limit fails as a user error
+  before it writes anything, so the log moves past it; saves running at once may pass
+  the limit together. `DELETE /training_runs/{model}/checkpoints/{kind}/{name}`
+  (`RestClient.delete_checkpoint`) deletes a named checkpoint of the caller's org, and
+  `GET /billing/usage/checkpoints/current`
+  (`AdminClient.get_current_checkpoint_storage_usage`) reports the org's count and
+  bytes as one item, with no projects, owners, or rates.
+- Retention: a task's result stays readable for `sweep.result_ttl` (1h) after its
+  outcome is recorded (`tasks.completed_at`); then `retrieve_future` and retries of the
+  seq answer 400. Every server tries to sweep every `sweep.interval` (10 min) under a
+  Postgres advisory lock, and the one that takes it deletes, across every org: expired
+  tasks that the model's newest auto checkpoint covers; every object under `orgs/`
+  unchanged for `sweep.grace` (1h) that no row names; then checkpoints past
+  `expires_at`, even when deleting objects failed, whose files go in the next sweep.
+  An expired checkpoint reads as deleted before then: lookups, storage usage, and a
+  new save of its name ignore it. Rows name task inputs, unexpired
+  forward-backward outputs, checkpoint and auto checkpoint files, the source of a model
+  with no auto checkpoint yet, and the files of loads a trainer may replay. Deletes
+  reach every view through CDC. A request for a deleted task answers 400 once its
+  UUIDv7 is older than the TTL, and a submit at or below `applied` appends nothing, so
+  a retry cannot leave a task no owner runs. Binding a trainer reads the newest auto
+  checkpoint from Postgres, because the tasks before it may be gone. A model that never
+  reaches an auto checkpoint keeps all its tasks and their inputs.
 
-Not implemented yet: training-state saves, and recovery from a
-checkpoint, so a model whose trainer leaves fails every later task; checkpoint expiry
-and sweep; loss functions other than `cross_entropy` and `importance_sampling`,
-`loss_fn_config`,
-and optimizers other than AdamW; zstd request bodies; task output expiry;
-lease release on shutdown, so a restarted server's models wait up to 10s; placement
-by load; peer routing, revision conflict checks, dead-worker
-detection for workers that exit without unregistering, TLS to Postgres,
-authenticated worker registration, and the 408 `paused_capacity` /
-`paused_rate_limit` queue states (408 always reports `active`). A server restart loses sampling state. The sections
-below describe the target architecture.
+Not implemented yet:
+
+- Loss functions other than `cross_entropy` and `importance_sampling`,
+  `loss_fn_config`, optimizers other than AdamW, and zstd request bodies.
+- Lease release on shutdown, so a restarted server's models wait up to 10s; placement
+  by load; peer routing; revision conflict checks; TLS to Postgres; authenticated
+  worker registration; and the 408 `paused_capacity` / `paused_rate_limit` queue
+  states (408 always reports `active`). A server restart loses sampling state.
+- Dead-worker detection for workers that exit without unregistering: their models
+  recover only once a worker registers at the same address.
+- A grace period for checkpoints deleted, expired, or overwritten by name: a load that
+  resolved one just before may lose its files to a sweep in between, and a trainer
+  lost before the next auto checkpoint then cannot replay the load. A sampling session
+  created on such a checkpoint keeps it, and once a sweep deletes the files its
+  samples fail as server errors whenever a sampler does not hold the adapter.
+- An auto checkpoint whose `Checkpoint` call outlasts the 30s call timeout never
+  records: the owner tries again after every later step, holding the model each time,
+  so sweeps never delete its tasks and recovery replays from the one before.
+- When an owner's actors restart under the same generation, a stopped actor's late
+  auto checkpoint record can land after the new actor bound from the one before; once
+  a sweep deletes the tasks between them, that replay waits for them forever.
+- Unnamed sampler saves may set a ttl of up to ten years and never count against the
+  storage limit, so they can get around it. An org at its limit cannot overwrite a
+  checkpoint either.
+- Request ids carry the submitting server's clock, `completed_at` the database's, and
+  expiry is judged by the answering server's: skew between them can turn a 400 for an
+  expired request into a 404 for a while, and a swept forward-backward output into a
+  failed task.
+- `DELETE` of a checkpoint is not idempotent: a retry after a lost 204 gets 404.
+- Abandoned models keep two auto checkpoints each, and models that never reach one
+  keep every task and input; nothing reclaims them, and neither counts as storage.
+- `[sweep]` settings are not validated: `interval = 0` loops without pause,
+  `grace = 0` may delete a task's input before its row commits, and `result_ttl = 0`
+  expires every result at once.
+- Names `.` and `..` are accepted, though the SDK cannot address them in a `DELETE`
+  path.
+- `checkpoints` has no index on `org_id`, so storage checks scan the table.
+- A `Bind` that the engine rejects as invalid fails the dispatched task as a user
+  error, though the cause is the server's.
+- Replay logs at info on every view change while it waits for the tasks to replay.
+- The mock engine does not check that a loaded state fits the model, as MLX does by
+  its tensor shapes; only the owner's check of the checkpoint's base and rank stops a
+  mismatch.
+- A task that fails a worker-side check after the engine ran it, such as a
+  forward-backward whose outputs do not batch or a step with a non-finite metric,
+  keeps its change to the state, while replay skips failed tasks; a rebuilt trainer
+  then diverges. Today's engines cannot fail this way.
+- Other requests refused at submission, for a name's characters, a ttl, the size
+  caps, or a body that does not parse, leave a seq the log never runs past, as a
+  refused load used to. The owner could fail well-formed but rejected tasks instead.
+
+The sections below describe the target architecture.
 
 Local run from the repository root:
 
@@ -132,7 +231,11 @@ creates the `metrl` bucket in the local RustFS. Local Postgres uses trust auth o
 
 `just test` runs the E2E suite: each test clones a migrated template database, uses its
 own prefix in the local RustFS, and starts real server and worker processes. Training
-tests download the `Qwen/Qwen3-0.6B` tokenizer from Hugging Face once.
+tests download the `Qwen/Qwen3-0.6B` tokenizer from Hugging Face once. The recovery
+acceptance kills the trainer at random seqs while two orgs train; every result must
+match runs without kills bit for bit on the mock. On MLX, one org's loss curve must
+match a run without kills within float noise. A seeded test's failure report prints
+`METRL_TEST_SEED`, which repeats the run.
 
 ## Target topology
 
@@ -240,9 +343,14 @@ into an LRU of 8.
 
 A model has one owner server, held by a 10s lease renewed every 3s on Postgres `now()`.
 Takeover increments `models.generation`, the only fencing token: stale owners' binds,
-executes, and commits are rejected. The new owner binds a worker, loads the latest
-checkpoint, and replays later tasks. Recovery is semantically equivalent, not bit-exact.
-Auto checkpoints run every 20 optimizer steps and on worker SIGTERM; the latest 2 are kept.
+executes, and commits are rejected. The new owner binds the recorded worker; when that
+worker is gone, another loads the newest auto checkpoint and replays the applied tasks
+after it. A rebuild that outlasts the call timeout still runs to the end, and the
+repeated `Bind` finds it done. A forward-backward pass whose output the object store
+refuses still counts for replay, since its gradients are pending; its result reads as
+failed. Recovery is semantically equivalent, not bit-exact.
+Auto checkpoints run every 20 optimizer steps; the latest 2 are kept. Workers do not save
+on SIGTERM.
 
 ## Storage
 
@@ -255,8 +363,10 @@ Auto checkpoints run every 20 optimizer steps and on worker SIGTERM; the latest 
 
 Files are written first and `manifest.json` last; a checkpoint exists only when its
 manifest exists and a Postgres row points to it. `tinker://` paths are logical and map to
-objects through the `checkpoints` table. Sweep runs under an advisory lock; task outputs
-expire after 1h and then return 400.
+objects through the `checkpoints` table. Objects no row names, such as the input of an
+insert that lost to a retry, a fenced generation's output, the files of a save whose
+name was taken or that was replaced, and trimmed auto checkpoints, are deleted by sweeps
+once older than the grace period (Retention above).
 
 ## Workers and base models
 
@@ -276,7 +386,8 @@ Tensors cross as `TensorData` through the buffer protocol. An engine package exp
 bases, and the worker's one `ComputeThread`, and returns the loaded `Base` for each
 configured base plus a `Trainer` and a `Sampler`. Their async methods follow Tinker
 names (`create_model`, `forward`, `forward_backward`, `optim_step`,
-`save_weights_for_sampler`, `sample`), carry `model_id`, and run blocking compute on
+`save_weights_for_sampler`, `sample`), plus `save_state` and `load_state` for training
+state in engine-specific tensors. They carry `model_id` and run blocking compute on
 the compute thread with `await compute.run(fn)`, one call at a time. Engines return
 tensors and adapter metadata only; the worker's Rust runtime encodes and stores them.
 Every call is to carry `ctx` (request_id, model_id, seq, trace_id, deadline,
@@ -286,12 +397,14 @@ Every call is to carry `ctx` (request_id, model_id, seq, trace_id, deadline,
 
 The org is the isolation boundary: `org_id` on every tenant row and query,
 `orgs/{org_id}/` on every key, 404 across orgs. Shared cluster rows (`workers`) have no
-`org_id`, and the CDC scan reads every org's key hashes. API keys are stored as sha256
+`org_id`, the CDC scan reads every org's key hashes, and sweeps read and delete every
+org's expired rows and unnamed objects. API keys are stored as sha256
 hashes and cached via CDC. The API key is checked before a body is read. Requests are
 accepted then queued: 413 above 256 MiB for `forward_backward` and 2 MiB elsewhere, 429
-on model, pending, sampling, or storage limits (today: 64 pending tasks per model, except
+on model, pending, or sampling limits (today: 64 pending tasks per model, except
 the seq the model runs next; `parallel_fwdbwd_chunks` is off so a split call's chunks
 arrive in seq order), and 408 `paused_capacity` / `paused_rate_limit` while waiting.
+Over its storage limit, an org's named saves fail as user errors (Storage above).
 Workers are shared and scheduled weighted round-robin per org.
 
 ## Configuration

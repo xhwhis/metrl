@@ -23,7 +23,7 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 
 ## Commands
 
-Prerequisites: Rust nightly, Rust 1.99.0 with `cargo-hawk`, `protoc`, `uv`, `just`, `prek`,
+Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `just`, `prek`,
 `taplo`, `typos`, `cargo-shear`, `cargo-nextest`, Docker, `psql`; `samply` for profiling.
 
 `just setup | up | db-reset | dev | worker | key | rl | fmt | lint | test | test-mlx |
