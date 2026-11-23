@@ -91,6 +91,7 @@ pub(crate) async fn serve(
                 identity,
                 config.grpc_addr,
                 &config.object,
+                config.max_engine_calls,
                 sampler,
                 trainer,
                 stop,

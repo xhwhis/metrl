@@ -1,6 +1,7 @@
 """Shared E2E fixtures: real `metrl-server` and `metrl-worker` processes on a
 fresh Postgres database per test."""
 
+import itertools
 import os
 import random
 import socket
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 
 SERVER = Path("target/debug/metrl-server")
 WORKER = Path(sys.executable).with_name("metrl-worker")
+BALANCER = Path(__file__).with_name("balancer.py")
 SQL = Path(__file__).with_name("sql")
 ADMIN_DATABASE = "postgres"
 
@@ -57,10 +59,19 @@ def create_key(env: dict[str, str], org: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Cluster:
+    # The balancer in front of the servers, or the only server.
     url: str
     database: str
+    # The first of `servers`.
     server: subprocess.Popen[bytes]
+    servers: list[subprocess.Popen[bytes]]
+    # Each server's own URL, in the order of `servers`.
+    server_urls: list[str]
+    # Each server's environment, in the order of `servers`; a process started
+    # with one listens where that server did.
+    server_envs: list[dict[str, str]]
     worker: subprocess.Popen[bytes]
+    # The first server's environment.
     env: dict[str, str]
     worker_env: dict[str, str]
     # The object store's root, when it is a local directory.
@@ -85,18 +96,20 @@ class Cluster:
         process.stdin.write((SQL / f"{script}.sql").read_text())
         process.stdin.close()
 
-    def capabilities(self, key: str) -> httpx.Response:
+    def capabilities(self, key: str, url: str | None = None) -> httpx.Response:
         return httpx.get(
-            f"{self.url}/api/v1/get_server_capabilities", headers={"x-api-key": key}, timeout=2
+            f"{url or self.url}/api/v1/get_server_capabilities",
+            headers={"x-api-key": key},
+            timeout=2,
         )
 
     def key(self, org: str) -> str:
-        """Creates an API key for `org` and waits until CDC brings it to the server;
-        the SDK does not retry a 401."""
+        """Creates an API key for `org` and waits until CDC brings it to every
+        server; the SDK does not retry a 401."""
         key = create_key(self.env, org)
         wait_for(
-            lambda: self.capabilities(key).status_code == 200,
-            f"the key for {org} never reached the server",
+            lambda: all(self.capabilities(key, url).status_code == 200 for url in self.server_urls),
+            f"the key for {org} never reached every server",
         )
         return key
 
@@ -114,7 +127,7 @@ def database_url(name: str) -> str:
 
 
 def spawn(
-    stack: ExitStack, command: list[Path], env: dict[str, str], log: BinaryIO
+    stack: ExitStack, command: Sequence[str | Path], env: dict[str, str], log: BinaryIO
 ) -> subprocess.Popen[bytes]:
     """Starts a process that is stopped when `stack` closes, even on failure."""
     process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -176,6 +189,14 @@ def local_objects() -> bool:
 
 
 @pytest.fixture
+def servers() -> int:
+    """How many servers the cluster runs; with more than one, `Cluster.url` is a
+    balancer that sends each request to the next. Override with
+    `pytest.mark.parametrize`."""
+    return 1
+
+
+@pytest.fixture
 def server_env() -> dict[str, str]:
     """Extra environment for the server; override with `pytest.mark.parametrize`."""
     return {}
@@ -210,11 +231,14 @@ def cluster(
     worker_config: Path,
     startup: float,
     local_objects: bool,
+    servers: int,
     server_env: dict[str, str],
     worker_extra_env: dict[str, str],
 ) -> Iterator[Cluster]:
     name = f"metrl_test_{uuid.uuid4().hex[:12]}"
-    http, grpc, system, worker_grpc = free_ports(4)
+    balancer, worker_grpc, *server_ports = free_ports(2 + 3 * servers)
+    # Each server's HTTP, gRPC, and system ports.
+    ports = list(itertools.batched(server_ports, 3, strict=True))
     object_dir = tmp_path / "objects" if local_objects else None
     if object_dir is not None:
         object_dir.mkdir()
@@ -225,7 +249,7 @@ def cluster(
         else object_dir.as_uri(),
         "METRL_OBJECT__SECRET_ACCESS_KEY": "metrl-dev-secret",
     }
-    env = (
+    envs = [
         os.environ
         | objects
         | {
@@ -235,47 +259,68 @@ def cluster(
             "METRL_SYSTEM_ADDR": f"127.0.0.1:{system}",
         }
         | server_env
-    )
+        for http, grpc, system in ports
+    ]
+    urls = [f"http://127.0.0.1:{http}" for http, _, _ in ports]
     worker_env = (
         os.environ
         | objects
         | {
             "METRL_CONFIG": str(worker_config),
             "METRL_GRPC_ADDR": f"127.0.0.1:{worker_grpc}",
-            "METRL_SERVERS": f"http://127.0.0.1:{grpc}",
+            "METRL_SERVERS": ",".join(f"http://127.0.0.1:{grpc}" for _, grpc, _ in ports),
             "METRL_MOCK_FAULT": mock_fault,
         }
         | worker_extra_env
     )
-    server_log, worker_log = tmp_path / "server.log", tmp_path / "worker.log"
+    worker_log = tmp_path / "worker.log"
     psql("clone_database", ADMIN_DATABASE, name=name, template=template)
     with ExitStack() as stack:
         stack.callback(psql, "drop_database", ADMIN_DATABASE, name=name)
         # A stopped server's walsender exits on its own time, and its active slot
         # makes the drop fail even with FORCE; runs after the server stops.
         stack.callback(psql, "terminate_walsender", name)
-        # Created before the server starts, so only its startup scan can load it.
-        probe = create_key(env, "probe")
-        server = spawn(stack, [SERVER], env, stack.enter_context(server_log.open("wb")))
+        # Created before the servers start, so only their startup scans can load it.
+        probe = create_key(envs[0], "probe")
+        logs = [tmp_path / f"server{index}.log" for index in range(servers)]
+        processes = [
+            spawn(stack, [SERVER], env, stack.enter_context(log.open("wb")))
+            for env, log in zip(envs, logs, strict=True)
+        ]
         worker = spawn(stack, [WORKER], worker_env, stack.enter_context(worker_log.open("wb")))
+        logs.append(worker_log)
+        processes.append(worker)
+        url = urls[0]
+        if servers > 1:
+            url = f"http://127.0.0.1:{balancer}"
+            command = [sys.executable, BALANCER, str(balancer), *urls]
+            log = tmp_path / "balancer.log"
+            processes.append(spawn(stack, command, envs[0], stack.enter_context(log.open("wb"))))
+            logs.append(log)
         cluster = Cluster(
-            url=f"http://127.0.0.1:{http}",
+            url=url,
             database=name,
-            server=server,
+            server=processes[0],
+            servers=processes[:servers],
+            server_urls=urls,
+            server_envs=envs,
             worker=worker,
-            env=env,
+            env=envs[0],
             worker_env=worker_env,
             object_dir=object_dir,
         )
 
         def registered() -> bool:
-            for process, log in ((server, server_log), (worker, worker_log)):
+            for process, log in zip(processes, logs, strict=True):
                 assert process.poll() is None, log.read_text()
             try:
-                response = cluster.capabilities(probe)
+                responses = [cluster.capabilities(probe, url) for url in {*urls, url}]
             except httpx.TransportError:
                 return False
-            return response.status_code == 200 and bool(response.json()["supported_models"])
+            return all(
+                response.status_code == 200 and bool(response.json()["supported_models"])
+                for response in responses
+            )
 
         wait_for(registered, "the worker never appeared in get_server_capabilities", startup)
         yield cluster

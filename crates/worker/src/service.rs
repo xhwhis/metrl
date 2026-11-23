@@ -9,15 +9,17 @@ use metrl_proto::worker::{
 use metrl_types::WorkerId;
 use tonic::{Request, Response, Status};
 
+use crate::gate::{self, Gate};
 use crate::training::Training;
 use crate::{Adapter, Sampler, Trainer, WorkerError};
 
 pub(crate) struct Worker<S, T> {
     pub(crate) id: WorkerId,
     pub(crate) bases: Vec<worker::Base>,
-    pub(crate) sampler: S,
+    pub(crate) sampler: Arc<S>,
     pub(crate) training: Arc<Training<T>>,
     pub(crate) object: metrl_object::Store,
+    pub(crate) gate: Arc<Gate>,
 }
 
 impl<S, T> Worker<S, T> {
@@ -48,6 +50,7 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
     async fn sample(
         &self, request: Request<SampleRequest>,
     ) -> Result<Response<SampleResponse>, Status> {
+        use tracing::Instrument;
         let request = request.into_inner();
         self.addressed(&request.worker_id)?;
         let num_samples = request.num_samples as usize;
@@ -63,11 +66,25 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
                 object: self.object.clone(),
             }
         });
-        let response = self
-            .sampler
-            .sample(request, adapter)
-            .await
-            .map_err(|report| status(&report))?;
+        let tenant = gate::tenant(request.tenant.as_ref()).map_err(|report| status(&report))?;
+        // Taken here, so a call the server gives up on while it waits gives up
+        // its turn.
+        let place = self.gate.enter(tenant).await;
+        let span = tracing::info_span!("sample", model_id = %request.model_id);
+        let sampler = Arc::clone(&self.sampler);
+        // The engine runs a call to the end even if the server gives up, so
+        // the call keeps its place until the engine returns.
+        let response = tokio::spawn(
+            async move {
+                let response = sampler.sample(request, adapter).await;
+                drop(place);
+                response
+            }
+            .instrument(span),
+        )
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(|report| status(&report))?;
         if response.sequences.len() != num_samples
             || response
                 .sequences

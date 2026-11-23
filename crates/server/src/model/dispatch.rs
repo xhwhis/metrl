@@ -161,6 +161,7 @@ async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> b
         generation: lease.generation.0,
         seq: task.seq.0,
         prefix: prefix.clone(),
+        tenant: Some(tenant(owner)),
     };
     if let Err(status) = live.client.checkpoint(request).await {
         tracing::warn!(%status, "cannot save an auto checkpoint");
@@ -341,6 +342,7 @@ async fn record(owner: &Owner, task: &Task, outcome: &Outcome) -> Result<bool, R
         (
             TaskInput::SaveWeightsForSampler {
                 name,
+                inflight,
                 ttl_seconds,
                 user_metadata,
                 ..
@@ -351,6 +353,7 @@ async fn record(owner: &Owner, task: &Task, outcome: &Outcome) -> Result<bool, R
                 id: task.request,
                 kind: CheckpointKind::Sampler,
                 name: name.as_deref(),
+                inflight: *inflight,
                 overwrite: false,
                 prefix,
                 size_bytes: *size_bytes,
@@ -375,6 +378,7 @@ async fn record(owner: &Owner, task: &Task, outcome: &Outcome) -> Result<bool, R
                 id: task.request,
                 kind: CheckpointKind::Training,
                 name: Some(name),
+                inflight: false,
                 overwrite: *overwrite,
                 prefix,
                 size_bytes: *size_bytes,
@@ -484,8 +488,19 @@ async fn attempt(owner: &Owner, task: &Task, sent: &mut Sent, binding: &mut Bind
         seq: task.seq.0,
         task: resolved,
         replay: false,
+        tenant: Some(tenant(owner)),
     };
     run(&mut live, request, binding).await
+}
+
+/// The model's org at its current weight, which the trainer shares its
+/// engine by.
+fn tenant(owner: &Owner) -> worker::Tenant {
+    let org = owner.lease.org();
+    worker::Tenant {
+        org_id: org.0.clone(),
+        weight: owner.view.quotas(org).weight,
+    }
 }
 
 /// Binds the model on the trainer and records it as the model's trainer.
@@ -533,6 +548,7 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
         source,
         source_seq: checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.seq.0),
         rebuild: binding.recorded != Some(live.id),
+        tenant: Some(tenant(owner)),
     };
     let at = match live.client.bind(request).await {
         Ok(response) => Seq(response.into_inner().at),
@@ -594,6 +610,7 @@ async fn replay(
             seq: task.seq.0,
             task: Some(sent),
             replay: true,
+            tenant: Some(tenant(owner)),
         };
         match run(live, request, binding).await {
             Attempt::Done(Outcome::Failed { message, .. }) => {

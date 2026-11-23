@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
-use error_stack::Report;
-use metrl_meta::{Checkpoint, Store, View};
-use metrl_proto::worker::{SampleRequest, SampleResponse};
+use error_stack::{Report, ResultExt};
+use metrl_meta::{Checkpoint, SampledCheckpoint, Sampler, Store, View};
+use metrl_proto::worker::{self, SampleRequest, SampleResponse};
 use metrl_types::{
     Base, CheckpointKind, ErrorCategory, KeyHash, OrgId, RequestId, Role, SamplerId, SessionId,
 };
 use parking_lot::Mutex;
-use tokio::sync::Notify;
-use tokio::sync::futures::Notified;
+use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::error::DATABASE;
+use crate::peer::Peers;
 use crate::registry::Live;
-use crate::{ServerError, Workers, checkpoint};
+use crate::{ServerError, Sessions, Workers, checkpoint};
 
 /// Samples one org may hold, so one org cannot take every slot.
 const MAX_SAMPLES_PER_ORG: usize = 1024;
@@ -22,18 +24,9 @@ const MAX_SAMPLES_PER_ORG: usize = 1024;
 /// Samples and expired-sample records this server holds across orgs.
 const MAX_SAMPLES: usize = 16 * 1024;
 
-/// Sessions one org may hold, so one org cannot take every slot.
-const MAX_SESSIONS_PER_ORG: usize = 1024;
-
-/// Sessions this server holds across orgs.
-const MAX_SESSIONS: usize = 16 * 1024;
-
-/// Sampling sessions one org may hold. One session can create any number,
-/// so the session cap alone does not stop one org from taking every slot.
-const MAX_SAMPLERS_PER_ORG: usize = 1024;
-
-/// Sampling sessions this server holds across orgs.
-const MAX_SAMPLERS: usize = 16 * 1024;
+/// Sampling sessions on live sessions one org may hold. One session can
+/// create any number, so the session limit alone does not bound them.
+const MAX_SAMPLERS_PER_ORG: u32 = 1024;
 
 /// How long a sample stays unread before it expires.
 const SAMPLE_TTL: Duration = Duration::from_secs(3600);
@@ -52,26 +45,64 @@ pub enum SampleResult {
     },
 }
 
-struct Session {
-    org: OrgId,
-    expires: Instant,
-}
-
-struct SamplingSession {
-    parent: SessionId,
-    seq: u64,
-    base: String,
-    revision: String,
-    /// The saved adapter it samples, or `None` for the bare base.
-    checkpoint: Option<Checkpoint>,
+impl SampleResult {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
 }
 
 /// What a sampling session samples.
 struct Target {
     base: String,
     revision: String,
-    /// The saved adapter it applies, or `None` for the bare base.
-    checkpoint: Option<Checkpoint>,
+    /// `None` for the bare base.
+    adapter: Option<Adapter>,
+}
+
+/// A saved adapter a sampling session applies.
+struct Adapter {
+    /// The checkpoint that holds it, so samples of one adapter go to the
+    /// worker that has it loaded.
+    checkpoint: RequestId,
+    /// Object prefix of its files.
+    prefix: String,
+    /// The `tinker://` path of a named save.
+    path: Option<String>,
+}
+
+impl Target {
+    fn of_checkpoint(checkpoint: Checkpoint) -> Self {
+        let path = checkpoint
+            .name
+            .map(|name| checkpoint::format(checkpoint.model, checkpoint.kind, &name));
+        Self {
+            base: checkpoint.base,
+            revision: checkpoint.base_revision,
+            adapter: Some(Adapter {
+                checkpoint: checkpoint.id,
+                prefix: checkpoint.prefix,
+                path,
+            }),
+        }
+    }
+
+    fn of_sampler(sampler: Sampler) -> Self {
+        Self {
+            base: sampler.base,
+            revision: sampler.base_revision,
+            adapter: sampler.checkpoint.map(|checkpoint| {
+                Adapter {
+                    checkpoint: checkpoint.id,
+                    path: Some(checkpoint::format(
+                        checkpoint.model,
+                        CheckpointKind::Sampler,
+                        &checkpoint.name,
+                    )),
+                    prefix: checkpoint.prefix,
+                }
+            }),
+        }
+    }
 }
 
 /// Tinker's record of a sampler, as `GET /samplers/{id}` answers.
@@ -86,7 +117,8 @@ struct Sample {
     sampler: SamplerId,
     seq: u64,
     request: SampleRequest,
-    result: SampleResult,
+    /// Changes once, when the sample finishes, which wakes its waiters.
+    result: watch::Receiver<SampleResult>,
     expires: Instant,
 }
 
@@ -97,8 +129,6 @@ struct ExpiredSample {
 
 #[derive(Default)]
 struct State {
-    sessions: HashMap<SessionId, Session>,
-    samplers: HashMap<SamplerId, SamplingSession>,
     samples: HashMap<RequestId, Sample>,
     expired_samples: HashMap<RequestId, ExpiredSample>,
 }
@@ -106,9 +136,6 @@ struct State {
 impl State {
     fn expire(&mut self) {
         let now = Instant::now();
-        self.sessions.retain(|_, session| session.expires > now);
-        self.samplers
-            .retain(|_, sampler| self.sessions.contains_key(&sampler.parent));
         let expired = self
             .samples
             .extract_if(|_, sample| sample.expires <= now)
@@ -141,24 +168,27 @@ pub struct Sampling {
     view: View,
     workers: Workers,
     store: Store,
+    sessions: Sessions,
+    peers: Peers,
+    /// What this server's sample ids carry, so other servers ask it for them.
+    tag: u32,
+    /// Tells apart the sample ids this process issues.
+    issued: Arc<AtomicU64>,
     state: Arc<Mutex<State>>,
-    finished: Arc<Notify>,
 }
 
 impl Sampling {
-    pub fn new(view: View, workers: Workers, store: Store) -> Self {
+    pub fn new(view: View, workers: Workers, store: Store, sessions: Sessions, tag: u32) -> Self {
         Self {
+            peers: Peers::new(view.clone()),
             view,
             workers,
             store,
+            sessions,
+            tag,
+            issued: Arc::default(),
             state: Arc::new(Mutex::new(State::default())),
-            finished: Arc::new(Notify::new()),
         }
-    }
-
-    /// Resolves once any sample finishes after this call.
-    pub fn finished(&self) -> Notified<'_> {
-        self.finished.notified()
     }
 
     pub fn bases(&self) -> Vec<Base> {
@@ -167,7 +197,6 @@ impl Sampling {
 
     /// Fails while the control state may be missing revocations.
     pub fn ensure_fresh(&self) -> Result<(), Report<ServerError>> {
-        use error_stack::ResultExt;
         self.view
             .ensure_fresh()
             .change_context(ServerError::Unavailable("control state is stale"))
@@ -180,83 +209,33 @@ impl Sampling {
             .ok_or_else(|| Report::new(ServerError::Unauthorized))
     }
 
-    pub fn create_session(&self, org: OrgId) -> Result<SessionId, Report<ServerError>> {
-        let mut state = self.state.lock();
-        state.expire();
-        let held = state.sessions.values().filter(|s| s.org == org).count();
-        if held >= MAX_SESSIONS_PER_ORG || state.sessions.len() >= MAX_SESSIONS {
-            return Err(Report::new(ServerError::Capacity));
-        }
-        let id = SessionId(Uuid::now_v7());
-        state.sessions.insert(
-            id,
-            Session {
-                org,
-                expires: Instant::now() + Duration::from_secs(3600),
-            },
-        );
-        drop(state);
-        Ok(id)
-    }
-
-    pub fn heartbeat(&self, org: &OrgId, session: SessionId) -> Result<(), Report<ServerError>> {
-        let mut state = self.state.lock();
-        state.expire();
-        let entry = state
-            .sessions
-            .get_mut(&session)
-            .filter(|s| &s.org == org)
-            .ok_or_else(|| Report::new(ServerError::NotFound))?;
-        entry.expires = Instant::now() + Duration::from_secs(3600);
-        drop(state);
-        Ok(())
-    }
-
-    pub fn create_sampler(
+    pub async fn create_sampler(
         &self, org: &OrgId, session: SessionId, seq: u64, base: &str,
     ) -> Result<SamplerId, Report<ServerError>> {
-        self.heartbeat(org, session)?;
-        let mut state = self.state.lock();
+        let new = self.workers.base(base, Role::Sampler).map(|known| {
+            Sampler {
+                id: SamplerId(Uuid::now_v7()),
+                org: org.clone(),
+                session,
+                seq,
+                base: known.name,
+                base_revision: known.revision,
+                checkpoint: None,
+            }
+        });
         // A retry returns the existing sampler even if its worker has left
         // since.
-        if let Some((id, sampler)) = state
-            .samplers
-            .iter()
-            .find(|(_, s)| s.parent == session && s.seq == seq)
-        {
-            if sampler.base != base || sampler.checkpoint.is_some() {
-                return Err(Report::new(ServerError::Invalid(
-                    "sampling session retry changed the model",
-                )));
-            }
-            return Ok(*id);
-        }
-        let known = self.workers.base(base, Role::Sampler).ok_or_else(|| {
+        let sampler = self.created(org, session, seq, new).await?.ok_or_else(|| {
             Report::new(ServerError::Invalid(
                 "base model is not served by a registered worker",
             ))
         })?;
-        let held = state
-            .samplers
-            .values()
-            .filter(|s| state.sessions.get(&s.parent).is_some_and(|s| &s.org == org))
-            .count();
-        if held >= MAX_SAMPLERS_PER_ORG || state.samplers.len() >= MAX_SAMPLERS {
-            return Err(Report::new(ServerError::Capacity));
+        if sampler.base != base || sampler.checkpoint.is_some() {
+            return Err(Report::new(ServerError::Invalid(
+                "sampling session retry changed the model",
+            )));
         }
-        let id = SamplerId(Uuid::now_v7());
-        state.samplers.insert(
-            id,
-            SamplingSession {
-                parent: session,
-                seq,
-                base: known.name,
-                revision: known.revision,
-                checkpoint: None,
-            },
-        );
-        drop(state);
-        Ok(id)
+        Ok(sampler.id)
     }
 
     /// A sampling session on the checkpoint a named save answered with as
@@ -271,82 +250,114 @@ impl Sampling {
                     "model_path must be tinker://<model_id>/sampler_weights/<name>",
                 ))
             })?;
-        self.heartbeat(org, session)?;
         let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &path).await?;
-        let mut state = self.state.lock();
-        if let Some((id, sampler)) = state
-            .samplers
-            .iter()
-            .find(|(_, s)| s.parent == session && s.seq == seq)
-        {
-            // By path: the checkpoint the session holds may have been deleted
-            // or replaced by name since, and the session still samples it.
-            let unchanged = sampler.checkpoint.as_ref().is_some_and(|held| {
-                (held.model, held.kind, held.name.as_deref())
-                    == (path.model, path.kind, Some(path.name))
-            });
-            if !unchanged {
-                return Err(Report::new(ServerError::Invalid(
-                    "sampling session retry changed the model",
-                )));
-            }
-            return Ok(*id);
-        }
-        let checkpoint = checkpoint.ok_or_else(|| Report::new(ServerError::NotFound))?;
-        let held = state
-            .samplers
-            .values()
-            .filter(|s| state.sessions.get(&s.parent).is_some_and(|s| &s.org == org))
-            .count();
-        if held >= MAX_SAMPLERS_PER_ORG || state.samplers.len() >= MAX_SAMPLERS {
-            return Err(Report::new(ServerError::Capacity));
-        }
-        let id = SamplerId(Uuid::now_v7());
-        state.samplers.insert(
-            id,
-            SamplingSession {
-                parent: session,
+        let new = checkpoint.map(|checkpoint| {
+            Sampler {
+                id: SamplerId(Uuid::now_v7()),
+                org: org.clone(),
+                session,
                 seq,
-                base: checkpoint.base.clone(),
-                revision: checkpoint.base_revision.clone(),
-                checkpoint: Some(checkpoint),
-            },
-        );
-        drop(state);
-        Ok(id)
+                base: checkpoint.base,
+                base_revision: checkpoint.base_revision,
+                checkpoint: Some(SampledCheckpoint {
+                    id: checkpoint.id,
+                    model: path.model,
+                    name: path.name.to_owned(),
+                    prefix: checkpoint.prefix,
+                }),
+            }
+        });
+        let sampler = self
+            .created(org, session, seq, new)
+            .await?
+            .ok_or_else(|| Report::new(ServerError::NotFound))?;
+        // By path: the checkpoint the session holds may have been deleted or
+        // replaced by name since, and the session still samples it.
+        let unchanged = sampler
+            .checkpoint
+            .is_some_and(|held| (held.model, held.name.as_str()) == (path.model, path.name));
+        if !unchanged {
+            return Err(Report::new(ServerError::Invalid(
+                "sampling session retry changed the model",
+            )));
+        }
+        Ok(sampler.id)
+    }
+
+    /// The sampling session the session created at `seq`: the one an earlier
+    /// call created, else `new`. `None` when there is neither.
+    async fn created(
+        &self, org: &OrgId, session: SessionId, seq: u64, new: Option<Sampler>,
+    ) -> Result<Option<Sampler>, Report<ServerError>> {
+        // Seqs are stored as bigint.
+        if i64::try_from(seq).is_err() {
+            return Err(Report::new(ServerError::Invalid(
+                "sampling_session_seq_id must be below 2^63",
+            )));
+        }
+        self.sessions.heartbeat(org, session).await?;
+        let attach = || format!("session {}, seq {seq}", session.0);
+        if let Some(new) = &new {
+            self.store
+                .create_sampler(new, MAX_SAMPLERS_PER_ORG)
+                .await
+                .change_context(DATABASE)
+                .attach_with(attach)?;
+        }
+        let sampler = self
+            .store
+            .sampler_at(org, session, seq)
+            .await
+            .change_context(DATABASE)
+            .attach_with(attach)?;
+        match (sampler, new) {
+            // The org holds its limit.
+            (None, Some(_)) => {
+                Err(Report::new(ServerError::Capacity(
+                    "the org holds its limit of sampling sessions",
+                )))
+            }
+            (sampler, _) => Ok(sampler),
+        }
     }
 
     /// What the sampling session `sampler` samples.
     async fn target(&self, org: &OrgId, sampler: SamplerId) -> Result<Target, Report<ServerError>> {
-        let session = {
-            let mut state = self.state.lock();
-            state.expire();
-            state
-                .samplers
-                .get(&sampler)
-                .filter(|s| state.sessions.get(&s.parent).is_some_and(|s| &s.org == org))
-                .map(|s| {
-                    Target {
-                        base: s.base.clone(),
-                        revision: s.revision.clone(),
-                        checkpoint: s.checkpoint.clone(),
-                    }
-                })
-        };
-        if let Some(target) = session {
-            return Ok(target);
-        }
         // An unnamed save answers with its checkpoint's id as the sampling
-        // session.
-        let checkpoint = checkpoint::by_id(&self.view, &self.store, org, RequestId(sampler.0))
+        // session; RL loops sample one each step, so the view answers first.
+        let unnamed = RequestId(sampler.0);
+        let saved = |checkpoint: &Checkpoint| checkpoint.kind == CheckpointKind::Sampler;
+        if let Some(checkpoint) = self.view.checkpoint(org, unnamed).filter(saved) {
+            return Ok(Target::of_checkpoint(self.newest(org, checkpoint)));
+        }
+        let created = self
+            .store
+            .sampler(org, sampler)
+            .await
+            .change_context(DATABASE)
+            .attach_with(|| format!("sampler {}", sampler.0))?;
+        if let Some(created) = created {
+            return Ok(Target::of_sampler(created));
+        }
+        checkpoint::by_id(&self.view, &self.store, org, unnamed)
             .await?
-            .filter(|checkpoint| checkpoint.kind == CheckpointKind::Sampler)
-            .ok_or_else(|| Report::new(ServerError::NotFound))?;
-        Ok(Target {
-            base: checkpoint.base.clone(),
-            revision: checkpoint.base_revision.clone(),
-            checkpoint: Some(checkpoint),
-        })
+            .filter(saved)
+            .map(|checkpoint| Target::of_checkpoint(self.newest(org, checkpoint)))
+            .ok_or_else(|| Report::new(ServerError::NotFound))
+    }
+
+    /// The weights an unnamed save's sampling session samples now: an
+    /// inflight save's own, or a later inflight save of its model that this
+    /// server's view holds. A view behind another server's only delays the
+    /// move, so a session never samples weights older than its own.
+    fn newest(&self, org: &OrgId, checkpoint: Checkpoint) -> Checkpoint {
+        if !checkpoint.inflight {
+            return checkpoint;
+        }
+        self.view
+            .newest_inflight(org, checkpoint.model)
+            .filter(|newest| newest.seq > checkpoint.seq)
+            .unwrap_or(checkpoint)
     }
 
     /// The SDK reads it to learn the base of a sampler it created from a path
@@ -355,14 +366,9 @@ impl Sampling {
         &self, org: &OrgId, sampler: SamplerId,
     ) -> Result<SamplerRecord, Report<ServerError>> {
         let target = self.target(org, sampler).await?;
-        let model_path = target.checkpoint.and_then(|checkpoint| {
-            checkpoint
-                .name
-                .map(|name| checkpoint::format(checkpoint.model, checkpoint.kind, &name))
-        });
         Ok(SamplerRecord {
             base: target.base,
-            model_path,
+            model_path: target.adapter.and_then(|adapter| adapter.path),
         })
     }
 
@@ -370,18 +376,25 @@ impl Sampling {
         &self, org: &OrgId, sampler: SamplerId, seq: u64, mut request: SampleRequest,
     ) -> Result<RequestId, Report<ServerError>> {
         use tracing::Instrument;
-        let id = RequestId(Uuid::now_v7());
+        let id = RequestId::sample(
+            SystemTime::now(),
+            self.tag,
+            self.issued.fetch_add(1, Ordering::Relaxed),
+        );
         let Target {
             base,
             revision,
-            checkpoint,
+            adapter,
         } = self.target(org, sampler).await?;
         request.model_id = sampler.0.to_string();
         request.base_model = base.clone();
-        request.adapter = checkpoint
-            .as_ref()
-            .map_or_default(|checkpoint| checkpoint.prefix.clone());
+        let quotas = self.view.quotas(org);
+        // Each live server runs its share of the org's samples at once.
+        let share = quotas
+            .max_sampling_inflight
+            .map(|max| (max as usize).div_ceil(self.view.live_servers().max(1)));
         let mut state = self.state.lock();
+        state.expire();
         if let Some((id, sample)) = state
             .samples
             .iter()
@@ -396,8 +409,22 @@ impl Sampling {
         }
         let held = state.samples.values().filter(|s| &s.org == org).count();
         if held >= MAX_SAMPLES_PER_ORG || state.samples.len() >= MAX_SAMPLES {
-            return Err(Report::new(ServerError::Capacity));
+            return Err(Report::new(ServerError::Capacity(
+                "this server holds its limit of sample results",
+            )));
         }
+        let running = state
+            .samples
+            .values()
+            .filter(|s| &s.org == org && s.result.borrow().pending())
+            .count();
+        if share.is_some_and(|share| running >= share) {
+            return Err(Report::new(ServerError::Capacity(
+                "the org runs its max_sampling_inflight samples",
+            ))
+            .attach(format!("{running} on this server, its share")));
+        }
+        let (finish, result) = watch::channel(SampleResult::Pending);
         state.samples.insert(
             id,
             Sample {
@@ -405,39 +432,98 @@ impl Sampling {
                 sampler,
                 seq,
                 request: request.clone(),
-                result: SampleResult::Pending,
+                result,
                 expires: Instant::now() + SAMPLE_TTL,
             },
         );
         drop(state);
+        // Left out of the retry check above: an inflight session's adapter
+        // moves with each inflight save, and the weight may change.
+        request.adapter = adapter
+            .as_ref()
+            .map_or_default(|adapter| adapter.prefix.clone());
+        request.tenant = Some(worker::Tenant {
+            org_id: org.0.clone(),
+            weight: quotas.weight,
+        });
         // Samples of one adapter go to the worker that has it loaded; those
         // of a bare base stay with their session's worker.
-        let affinity = checkpoint.map_or(sampler.0, |checkpoint| checkpoint.id.0);
+        let affinity = adapter.map_or(sampler.0, |adapter| adapter.checkpoint.0);
         let worker = self
             .workers
             .pick(&base, &revision, Role::Sampler, affinity.as_bytes());
-        let service = self.clone();
         tokio::spawn(
-            async move {
-                let result = run(worker, request).await;
-                let mut state = service.state.lock();
-                if let Some(sample) = state.samples.get_mut(&id) {
-                    sample.result = result;
-                }
-                drop(state);
-                service.finished.notify_waiters();
-            }
-            .instrument(tracing::info_span!("sample", request_id = %id.0)),
+            async move { finish.send_replace(run(worker, request).await) }
+                .instrument(tracing::info_span!("sample", request_id = %id.0)),
         );
         Ok(id)
     }
 
-    /// Looks up one sample and leaves the rest to the write paths' sweep:
-    /// every held `retrieve_future` calls this whenever any sample finishes,
-    /// so sweeping here would cost held polls times held state.
-    pub fn retrieve(
-        &self, org: &OrgId, id: RequestId,
+    /// The sample's result once it finishes or `wait` passes, whichever is
+    /// first: from this server's memory, or from the server whose tag the id
+    /// carries. A sample whose server is gone is gone too (410), and the SDK
+    /// resubmits it.
+    pub async fn retrieve(
+        &self, org: &OrgId, id: RequestId, wait: Duration,
     ) -> Result<SampleResult, Report<ServerError>> {
+        match id.sample_tag() {
+            None => Err(Report::new(ServerError::NotFound)),
+            Some(tag) if tag == self.tag => self.local(org, id, wait).await,
+            Some(tag) => {
+                // A holder that joined after this view last caught up has
+                // its row in Postgres already.
+                let holder = match self.view.server_by_tag(tag) {
+                    Some(holder) => Some(holder),
+                    None => {
+                        self.store
+                            .server_by_tag(tag)
+                            .await
+                            .change_context(DATABASE)
+                            .attach_with(|| format!("server tag {tag}"))?
+                    }
+                };
+                // A holder that is gone answers no org, so 410 tells no org
+                // whether another one's sample existed.
+                let Some(holder) = holder else {
+                    return Err(Report::new(ServerError::Gone));
+                };
+                self.peers.sample_result(&holder, org, id, wait).await
+            }
+        }
+    }
+
+    /// A sample this server holds, once it finishes or `wait` passes.
+    pub(crate) async fn local(
+        &self, org: &OrgId, id: RequestId, wait: Duration,
+    ) -> Result<SampleResult, Report<ServerError>> {
+        // Asked by another server for an id this process did not issue: the
+        // process that did listened at this address before, so it is gone,
+        // and its samples with it.
+        if id.sample_tag() != Some(self.tag) {
+            return Err(Report::new(ServerError::Gone));
+        }
+        let mut result = self.held(org, id)?;
+        match tokio::time::timeout(wait, result.wait_for(|result| !result.pending())).await {
+            // A sample that finishes while this waits is read, so it gets the
+            // grace period too.
+            Ok(Ok(_)) => self.held(org, id).map(|result| result.borrow().clone()),
+            // Its task ended without a result, as on a panic. Answered as
+            // pending, every poll would return at once.
+            Ok(Err(_)) => {
+                Ok(SampleResult::Failed {
+                    category: ErrorCategory::Server,
+                    message: "the sample ended without a result".to_owned(),
+                })
+            }
+            Err(_) => Ok(SampleResult::Pending),
+        }
+    }
+
+    /// Looks up one sample and leaves the rest to [`Self::sample`]'s sweep:
+    /// every held `retrieve_future` reads its sample whenever it finishes.
+    fn held(
+        &self, org: &OrgId, id: RequestId,
+    ) -> Result<watch::Receiver<SampleResult>, Report<ServerError>> {
         let now = Instant::now();
         let mut guard = self.state.lock();
         let state = &mut *guard;
@@ -445,7 +531,7 @@ impl Sampling {
             Some(sample) if sample.org != *org => Err(Report::new(ServerError::NotFound)),
             Some(sample) if sample.expires <= now => Err(Report::new(ServerError::Gone)),
             Some(sample) => {
-                if !matches!(sample.result, SampleResult::Pending) {
+                if !sample.result.borrow().pending() {
                     sample.expires = sample.expires.min(now + READ_SAMPLE_TTL);
                 }
                 Ok(sample.result.clone())
@@ -506,8 +592,14 @@ mod tests {
         // Never connects: the pool opens connections on first use.
         let store = metrl_meta::connect("postgres://metrl@127.0.0.1/unused")
             .expect("the database url is valid");
-        let service = Sampling::new(view.clone(), Workers::new(view), store);
-        let id = RequestId(Uuid::now_v7());
+        let service = Sampling::new(
+            view.clone(),
+            Workers::new(view),
+            store.clone(),
+            Sessions::new(store),
+            7,
+        );
+        let id = RequestId::sample(SystemTime::now(), 7, 0);
         service.state.lock().samples.insert(
             id,
             Sample {
@@ -515,14 +607,16 @@ mod tests {
                 sampler: SamplerId(Uuid::now_v7()),
                 seq: 0,
                 request: SampleRequest::default(),
-                result: SampleResult::Pending,
+                result: watch::channel(SampleResult::Pending).1,
                 expires: Instant::now()
                     .checked_sub(Duration::from_secs(1))
                     .expect("the test clock is after one second of uptime"),
             },
         );
 
-        let owner = service.retrieve(&OrgId("alpha".to_owned()), id);
+        let owner = service
+            .retrieve(&OrgId("alpha".to_owned()), id, Duration::ZERO)
+            .await;
         assert!(
             matches!(
                 owner,
@@ -530,7 +624,9 @@ mod tests {
             ),
             "the owner must be told that the sampling result expired"
         );
-        let other = service.retrieve(&OrgId("beta".to_owned()), id);
+        let other = service
+            .retrieve(&OrgId("beta".to_owned()), id, Duration::ZERO)
+            .await;
         assert!(
             matches!(
                 other,

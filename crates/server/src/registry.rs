@@ -88,6 +88,15 @@ impl Workers {
             .find(|base| base.name == name && base.roles.contains(&role))
     }
 
+    /// Whether a registered worker serves this revision of `base` for `role`.
+    pub(crate) fn serves(&self, base: &str, revision: &str, role: Role) -> bool {
+        self.view.workers().iter().any(|worker| {
+            worker.bases.iter().any(|known| {
+                known.name == base && known.revision == revision && known.roles.contains(&role)
+            })
+        })
+    }
+
     /// The registered worker with this id, if it is still registered.
     pub(crate) fn get(&self, id: WorkerId) -> Option<Live> {
         self.live().into_iter().find(|live| live.id == id)
@@ -263,7 +272,7 @@ fn status(report: &Report<ServerError>) -> Status {
         ServerError::Invalid(_) | ServerError::Expired => Status::invalid_argument(message),
         ServerError::NotFound | ServerError::Gone => Status::not_found(message),
         ServerError::Unauthorized => Status::unauthenticated(message),
-        ServerError::Capacity => Status::resource_exhausted(message),
+        ServerError::Capacity(_) => Status::resource_exhausted(message),
         ServerError::Unavailable(_) => Status::unavailable(message),
         ServerError::Internal(_) => Status::internal(message),
     }

@@ -2,17 +2,41 @@ syntax = "proto3";
 
 package metrl.peer;
 
-// Served by every server. Sample results live in the memory of the server
-// that ran the request; other servers fetch them here.
+import "worker.proto";
+
+// Served by every server on its gRPC port. Sample results live in the memory
+// of the server that took the sample; other servers fetch them here.
 service PeerService {
+  // Waits up to `wait_ms` for the sample to finish. NOT_FOUND when this server
+  // issued no such sample for the org; `gone` when the sample expired or its
+  // holder is gone, as when this process did not issue the id (after a
+  // restart) or, for an unfinished sample, has started shutting down.
   rpc GetSampleResult(GetSampleResultRequest) returns (GetSampleResultResponse);
 }
 
 message GetSampleResultRequest {
   string org_id = 1;
   string request_id = 2;
+  uint32 wait_ms = 3;
 }
 
 message GetSampleResultResponse {
-  bytes result = 1;
+  oneof result {
+    // Still running after `wait_ms`.
+    Pending pending = 1;
+    metrl.worker.SampleResponse complete = 2;
+    Failed failed = 3;
+    // Expired, read and kept past its grace period, or lost with the process
+    // that held it.
+    Gone gone = 4;
+  }
 }
+
+message Pending {}
+
+message Failed {
+  bool user_error = 1;
+  string message = 2;
+}
+
+message Gone {}

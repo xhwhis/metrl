@@ -8,7 +8,8 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 
 - `crates/common/{config,error,proto,telemetry,types,utils}`: crates shared across the project.
   `utils` holds project-internal functions that don't fit business logic.
-- `crates/scheduler`: pure decisions only (`model/`, `cluster/`). No I/O, no clock reads.
+- `crates/scheduler`: pure task-log decisions only (`model/`). No I/O, no clock reads.
+  Per-org fairness is the worker gate (`crates/worker/src/gate.rs`).
 - `crates/meta`: Postgres access, schema, and CDC. All server SQL lives in `crates/meta/sql/`.
 - `crates/object`: object store keys, checkpoints, and sweep.
 - `crates/api`: Tinker HTTP API.
@@ -26,8 +27,8 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `just`, `prek`,
 `taplo`, `typos`, `cargo-shear`, `cargo-nextest`, Docker, `psql`; `samply` for profiling.
 
-`just setup | up | db-reset | dev | worker | key | rl | fmt | lint | test | test-mlx |
-check | tinker-proto | profile`
+`just setup | up | db-reset | dev | worker | cluster | key | rl | fmt | lint | test |
+test-mlx | check | tinker-proto | profile`
 
 `just check` runs everything CI runs except the stable-toolchain build and the macOS job,
 which `just test-mlx` runs.

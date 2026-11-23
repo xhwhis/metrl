@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use error_stack::Report;
-use metrl_types::{RequestId, Seq, ServerId, WorkerId};
+use metrl_types::{OrgId, RequestId, Seq, ServerId, WorkerId};
 use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
 use tokio::sync::watch;
 use tokio_postgres::config::Host;
@@ -240,12 +240,20 @@ async fn scan(store: &Store, snapshot: &str, state: &mut State) -> Result<(), Re
         ))
         .await
         .change_context(MetaError::Query)?;
+    let orgs = transaction
+        .query(include_str!("../sql/select_orgs.sql"), &[])
+        .await
+        .change_context(MetaError::Query)?;
     let keys = transaction
         .query(include_str!("../sql/select_api_keys.sql"), &[])
         .await
         .change_context(MetaError::Query)?;
     let workers = transaction
         .query(include_str!("../sql/select_workers.sql"), &[])
+        .await
+        .change_context(MetaError::Query)?;
+    let servers = transaction
+        .query(include_str!("../sql/select_servers.sql"), &[])
         .await
         .change_context(MetaError::Query)?;
     let tasks = transaction
@@ -260,11 +268,17 @@ async fn scan(store: &Store, snapshot: &str, state: &mut State) -> Result<(), Re
         .commit()
         .await
         .change_context(MetaError::Query)?;
+    for row in &orgs {
+        state.apply(view::org(row)?);
+    }
     for row in &keys {
         state.apply(view::api_key(row)?);
     }
     for row in &workers {
         state.apply(view::worker(row)?);
+    }
+    for row in &servers {
+        state.apply(Change::PutServer(view::server(row)?));
     }
     for row in &tasks {
         state.apply(Change::PutTask(view::task(row)?));
@@ -308,8 +322,10 @@ fn decode(
         Message::Truncate { relations: ids } => {
             for id in ids {
                 pending.push(match relation(id)?.table.as_str() {
+                    "orgs" => Change::ClearOrgs,
                     "api_keys" => Change::ClearKeys,
                     "workers" => Change::ClearWorkers,
+                    "servers" => Change::ClearServers,
                     "tasks" => Change::ClearTasks,
                     "checkpoints" => Change::ClearCheckpoints,
                     table => return Err(unpublished(table)),
@@ -328,8 +344,10 @@ fn put(relation: &Relation, row: &[Value]) -> Result<Change, Report<MetaError>> 
         values: row,
     };
     match relation.table.as_str() {
+        "orgs" => view::org(&row),
         "api_keys" => view::api_key(&row),
         "workers" => view::worker(&row),
+        "servers" => view::server(&row).map(Change::PutServer),
         "tasks" => view::task(&row).map(Change::PutTask),
         "checkpoints" => view::checkpoint(&row).map(Change::PutCheckpoint),
         table => Err(unpublished(table)),
@@ -344,6 +362,11 @@ fn delete(relation: &Relation, key: &[Value]) -> Result<Change, Report<MetaError
         values: key,
     };
     match relation.table.as_str() {
+        "orgs" => {
+            Ok(Change::DeleteOrg {
+                id: OrgId(row.get("id")?),
+            })
+        }
         "api_keys" => {
             Ok(Change::DeleteKey {
                 hash: view::key_hash(&row)?,
@@ -352,6 +375,11 @@ fn delete(relation: &Relation, key: &[Value]) -> Result<Change, Report<MetaError
         "workers" => {
             Ok(Change::DeleteWorker {
                 id: WorkerId(row.get("id")?),
+            })
+        }
+        "servers" => {
+            Ok(Change::DeleteServer {
+                id: ServerId(row.get("id")?),
             })
         }
         "tasks" => {

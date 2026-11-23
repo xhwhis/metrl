@@ -12,9 +12,9 @@ the real Tinker SDK: HTTP → Rust server → task log in Postgres → model act
 worker → PyO3 → async Python engine → protobuf or JSON future result.
 
 - Control plane: Postgres holds orgs, API keys (sha256 only), workers, models, and
-  tasks. Each server follows keys, workers, and tasks through CDC into an in-memory
-  view, so changes apply without restarts. All server SQL is in `crates/meta/sql/`;
-  test SQL is in `tests/sql/`.
+  tasks. Each server follows org quotas, keys, workers, and tasks through CDC into an
+  in-memory view, so changes apply without restarts. All server SQL is in
+  `crates/meta/sql/`; test SQL is in `tests/sql/`.
 - Workers: a worker registers with the first reachable server in `servers`; the server
   confirms the worker answers `Describe` at its address before recording it. Every
   server dials that address from its own host, so servers reject wildcard addresses
@@ -29,12 +29,32 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   rejects it. The worker gives the engine an `Adapter` whose `key` is the checkpoint's
   immutable prefix and whose `load()` downloads and decodes it in Rust; engines cache
   loaded adapters by key.
-- Sampling state: sessions, sampling sessions, and results are in the receiving
-  server's memory, isolated by org. Retrying the same sampling session and sequence
-  returns the same request; changed inputs return 400. Results expire one hour after
-  submission, or 60s after a finished result is first read; then they are gone (410)
-  and the SDK resubmits. Each org holds at most 1024 sessions, sampling sessions,
-  and samples per server.
+- Sessions: sessions and sampling sessions are in Postgres (`sessions`, `samplers`,
+  not published), so any server answers for them. A session expires an hour after its
+  last heartbeat. A server extends a session when it answers a heartbeat for one it
+  does not hold in memory, then holds it there until 5 minutes pass without a heartbeat
+  and extends it every 30s while heartbeats come. A heartbeat is answered from memory
+  only while this server extended the session within 55 minutes, so when extensions
+  keep failing it extends the session itself or fails. Holding a session for 5 minutes
+  keeps the extensions batched behind a balancer that spreads a client's heartbeats
+  over many servers. A sampling session is keyed by its session and
+  `sampling_session_seq_id`, so a retry on any server gets the one the first call
+  created. One on a named checkpoint keeps the files the path named then, even after
+  the name is deleted or replaced, and sweeps keep them while it lives. Each org holds
+  at most 1024 live sessions and 1024 sampling sessions on them.
+- Sample results are in the memory of the server that took the sample, isolated by
+  org. A sample's request id is a version 8 UUID that carries the millisecond and
+  that server's tag, so any server knows whom to ask: it waits on the holder through
+  peer `GetSampleResult`, which holds the call until the sample finishes or the poll
+  ends. Each server records its tag and peer address in `servers`, published, renews
+  the row every 10s for 30s, and deletes it on shutdown. A holder is gone when it has
+  no live row, or when its address refuses connections or is answered by a process
+  that did not issue the id, as after a crash and restart; its samples then answer 410
+  and the SDK samples again. Another org gets 404.
+  Retrying the same sampling session and sequence on the same server returns the same
+  request; changed inputs return 400. Results expire one hour after submission, or 60s
+  after a finished result is first read; then they are gone (410). Each org holds at
+  most 1024 samples per server.
 - Sampling options: `max_tokens` (1–256), `num_samples` (1–16), `seed`, `temperature`
   (≥ 0), `top_k` (-1 or ≥ 1), `top_p` (0, 1], `stop` (at most 64 strings or token ids),
   and `prompt_logprobs`, with prompts of 1–4096 nonnegative token IDs. Other values
@@ -49,18 +69,25 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   token, so only token-id stops end a sequence early, and prompt logprobs need prompt
   IDs below 256. It keeps the 8 most recently used adapters, and requests that arrive
   while one loads wait for that load.
-- Task log: every server renews its model leases every 3s, takes over every model whose
-  lease is free or expired, and runs one actor per owned model; it stops all of them
-  when no renewal was sent for 7s. A server whose view is stale (30s without a
-  heartbeat) renews nothing, so its models move to a server whose stream works. Every
-  fenced write and trainer record is bounded by 5s. An actor runs `scheduler::model`
-  over the tasks CDC delivers. It binds a trainer that serves the base, records it in
-  `models.worker_id`, sends `Execute` for `applied + 1`, and commits the outcome and
-  `applied` fenced by generation. Workers keep each model's last response, so an
-  owner that repeats a seq after a takeover gets the earlier result instead of a
-  second step; the owner binds before it resolves the task, so a load or save the
-  trainer already ran keeps its outcome even if its checkpoint or storage changed.
-  After every 20th optimizer step since the last one, the owner has the
+- Task log: every server renews its model leases every 3s and runs one actor per owned
+  model; it stops all of them when no renewal was sent for 7s. A model belongs to the
+  live server in `servers` it ranks first for (rendezvous hashing, computed in the
+  renewal). A server takes a free or expired lease only when it ranks first among the
+  servers other than the lease's last owner, which counts only when it is the server
+  renewing, or when the lease has been free for one TTL, as when the server it ranks
+  first stopped with its row still live. An owner hands a model that ranks another live
+  server first to that server, and runs it until that server takes it; the trainer
+  keeps the model's state, so the new owner binds without replay. On shutdown a server
+  releases its leases, so its models move within one renewal. A server whose view is
+  stale (30s without a heartbeat) renews nothing, so its models move to a server whose
+  stream works. Every fenced write and trainer record is bounded by 5s. An actor runs
+  `scheduler::model` over the tasks CDC delivers. It binds a trainer that serves the
+  base, records it in `models.worker_id`, sends `Execute` for `applied + 1`, and
+  commits the outcome and `applied` fenced by generation. Workers keep each model's
+  last response, so an owner that repeats a seq after a takeover gets the earlier
+  result instead of a second step; the owner binds before it resolves the task, so a
+  load or save the trainer already ran keeps its outcome even if its checkpoint or
+  storage changed. After every 20th optimizer step since the last one, the owner has the
   trainer write an auto checkpoint (`Checkpoint`, outside the log) and records it in
   `auto_checkpoints`, keeping the newest 2. When the recorded trainer is no longer
   registered, the owner binds another one with the newest auto checkpoint, or the
@@ -108,8 +135,16 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   find a checkpoint in the view, or in Postgres when the view lags a save that
   `retrieve_future` already answered from Postgres. `GET /samplers/{id}` answers
   with the session's base model and, for a named save, its `tinker://` path; the SDK
-  calls it when it creates a sampling client from a path. Only `snapshot` saves are
-  supported.
+  calls it when it creates a sampling client from a path.
+- Inflight saves: an unnamed save with `kind: "inflight"` is a checkpoint like any
+  other, marked `inflight`. Its sampling session samples the newest inflight save of
+  the model that the receiving server's view holds, if newer than its own, so a session
+  never samples weights older than the ones it was created on, and each server moves
+  it once its view applies the save. Every save's session is new, and engines keep no
+  KV cache across samples, so sessions share no cached state. A sample keeps the
+  adapter it started on, and its retry returns its request even after the session
+  moved. Snapshot sessions never move. A session lives as long as its own save, 24h by
+  default; files of superseded saves stay until then.
 - Training saves: `save_weights` is a task. The trainer writes `weights.safetensors`,
   `optimizer.safetensors`, then `manifest.json` under
   `orgs/{org}/models/{model}/weights/{request}/g{generation}/`, and the owner records a
@@ -142,14 +177,16 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
 - Retention: a task's result stays readable for `sweep.result_ttl` (1h) after its
   outcome is recorded (`tasks.completed_at`); then `retrieve_future` and retries of the
   seq answer 400. Every server tries to sweep every `sweep.interval` (10 min) under a
-  Postgres advisory lock, and the one that takes it deletes, across every org: expired
-  tasks that the model's newest auto checkpoint covers; every object under `orgs/`
-  unchanged for `sweep.grace` (1h) that no row names; then checkpoints past
+  Postgres advisory lock, and the one that takes it deletes, across every org:
+  `servers` rows dead for 10 minutes; expired tasks that the model's newest auto
+  checkpoint covers; every object under `orgs/` unchanged for `sweep.grace` (1h) that no
+  row names; then expired sessions with their sampling sessions, and checkpoints past
   `expires_at`, even when deleting objects failed, whose files go in the next sweep.
   An expired checkpoint reads as deleted before then: lookups, storage usage, and a
   new save of its name ignore it. Rows name task inputs, unexpired
   forward-backward outputs, checkpoint and auto checkpoint files, the source of a model
-  with no auto checkpoint yet, and the files of loads a trainer may replay. Deletes
+  with no auto checkpoint yet, the files of loads a trainer may replay, and the
+  checkpoints sampling sessions were created on. Deletes
   reach every view through CDC. A request for a deleted task answers 400 once its
   UUIDv7 is older than the TTL, and a submit at or below `applied` appends nothing, so
   a retry cannot leave a task no owner runs. Binding a trainer reads the newest auto
@@ -160,17 +197,17 @@ Not implemented yet:
 
 - Loss functions other than `cross_entropy` and `importance_sampling`,
   `loss_fn_config`, optimizers other than AdamW, and zstd request bodies.
-- Lease release on shutdown, so a restarted server's models wait up to 10s; placement
-  by load; peer routing; revision conflict checks; TLS to Postgres; authenticated
-  worker registration; and the 408 `paused_capacity` / `paused_rate_limit` queue
-  states (408 always reports `active`). A server restart loses sampling state.
+- Model placement by load; revision conflict checks; TLS to Postgres; and authenticated
+  worker registration. A server restart loses the samples it holds.
+- An org's `max_sampling_inflight` is split evenly over the live servers, so a balancer
+  that spreads its samples unevenly can get it 429 below the limit.
+- A sample retried on another server than the one that took it runs again under a new
+  request id, since only the holder knows its seqs.
 - Dead-worker detection for workers that exit without unregistering: their models
   recover only once a worker registers at the same address.
 - A grace period for checkpoints deleted, expired, or overwritten by name: a load that
   resolved one just before may lose its files to a sweep in between, and a trainer
-  lost before the next auto checkpoint then cannot replay the load. A sampling session
-  created on such a checkpoint keeps it, and once a sweep deletes the files its
-  samples fail as server errors whenever a sampler does not hold the adapter.
+  lost before the next auto checkpoint then cannot replay the load.
 - An auto checkpoint whose `Checkpoint` call outlasts the 30s call timeout never
   records: the owner tries again after every later step, holding the model each time,
   so sweeps never delete its tasks and recovery replays from the one before.
@@ -206,6 +243,37 @@ Not implemented yet:
 - Other requests refused at submission, for a name's characters, a ttl, the size
   caps, or a body that does not parse, leave a seq the log never runs past, as a
   refused load used to. The owner could fail well-formed but rejected tasks instead.
+- A training request refused with 429 by `max_pending_per_model` for over 5 minutes,
+  as while its model's trainer is gone (`paused_capacity`), leaves a seq the log never
+  runs past: the SDK gives up on it and sends the next seqs anyway. The owner could
+  fail a seq that stays missing while later ones wait.
+- Sessions, sampling sessions, and models created at the same moment can pass their
+  limits together, since each insert counts the rows committed before it.
+- `max_models` counts models whose session is live, but training a model does not
+  check its session, so a client that heartbeats only its newest session keeps
+  training older models without them counting.
+- Server liveness compares the database's `alive_until` with the local clock, so
+  skew of 20s or more makes `max_sampling_inflight` shares and peer reads treat live
+  servers as dead or dead ones as live; so does a view 20s or more behind. Judging
+  liveness by when each row change arrived would avoid both.
+- A sample read from a holder that is briefly unavailable waits for the next view
+  change, up to 5s, instead of retrying the holder after 1s.
+- A `peer_addr` on loopback is accepted, so servers on other hosts would dial
+  themselves and answer 410 for every sample held elsewhere.
+- Lease renewal rewrites and re-ranks every model a server owns, about 300ms for 30k
+  models on one server, of which scanning all of `models` is about 60ms; far more
+  models per server, or in total for the scan, would outlast the 2s renewal timeout.
+- The worker gate has no shuttle test: its state changes under one mutex, and its one
+  cross-thread race rests on tokio oneshot's close and send contract. A one-off stress
+  run of 90k cancellations, not kept in the repository, found no leaked place and no
+  call over the limit.
+- An org with one call outstanding at a time, as each training model has, gets less
+  than its weighted share against an org with many queued calls, since calls already
+  let in run first.
+- A sample holds its place in the worker gate while its engine downloads an adapter it
+  has not cached, and so do samples of that adapter waiting for the same download, so
+  one download can take every place and stall every org's calls. The download could
+  run before the place is taken.
 
 The sections below describe the target architecture.
 
@@ -218,6 +286,7 @@ just dev                # server on 7580 (HTTP) and 7581 (gRPC)
 just worker             # mock worker from config/worker.toml
 just worker config/worker-mlx.toml   # or MLX on Qwen3-0.6B, on Apple silicon
 just key local          # prints a new tml-… key for org "local"
+just cluster            # instead of dev and worker: 3 servers and a mock worker in Docker
 ```
 
 Connect with `tinker.ServiceClient(base_url="http://127.0.0.1:7580", api_key=<key>)`
@@ -229,13 +298,29 @@ problems rises by 0.1. `just up`
 creates the `metrl` bucket in the local RustFS. Local Postgres uses trust auth on
 127.0.0.1; deployments pass credentials in `METRL_DATABASE_URL`.
 
+`just cluster` builds the `server` and `worker` targets of the `Dockerfile` from the
+checkout and starts the compose `cluster` profile: `metrl-server migrate`, three
+servers, one mock worker, and Caddy on 127.0.0.1:7580, which sends requests to the
+servers in turn and skips one whose `/api/v1/healthz` fails. It uses the Postgres and
+bucket of `just up`, so `just key` works for it, and it takes the port `just dev` serves
+on. `migrate` creates the schema only in a database without it, under an advisory lock,
+so every start of every replica runs it. It stamps the sha256 of `schema.sql` on the
+`orgs` table it created, so it needs no ownership of schema `public`; a database
+stamped with another digest or none, as after the schema was edited, fails `migrate`
+until `just db-reset`. `docker compose --profile cluster down` stops the cluster with
+Postgres and RustFS and keeps their data. The images are minimal: they run as root
+with the default configs, built for the host's architecture.
+
 `just test` runs the E2E suite: each test clones a migrated template database, uses its
 own prefix in the local RustFS, and starts real server and worker processes. Training
 tests download the `Qwen/Qwen3-0.6B` tokenizer from Hugging Face once. The recovery
 acceptance kills the trainer at random seqs while two orgs train; every result must
-match runs without kills bit for bit on the mock. On MLX, one org's loss curve must
-match a run without kills within float noise. A seeded test's failure report prints
-`METRL_TEST_SEED`, which repeats the run.
+match runs without kills bit for bit on the mock, and on MLX one org's loss curve must
+match a run without kills within float noise. The multi-server acceptance runs two orgs
+training and sampling through three servers and kills the server that owns one of
+their models at random moments, starting another process at its address; every
+result, samples included, must match runs without kills bit for bit. A seeded test's
+failure report prints `METRL_TEST_SEED`, which repeats the run.
 
 ## Target topology
 
@@ -259,7 +344,8 @@ match a run without kills within float noise. A seeded test's failure report pri
   effects; all I/O lives in the actor.
 - worker: a Rust runtime (gRPC 7590, system 7591, object I/O, safetensors, fencing)
   hosting a Python engine. Engines only compute on tensors in memory.
-- Postgres: control state (orgs, keys, models, tasks, checkpoints, workers, sessions).
+- Postgres: control state (orgs, keys, models, tasks, checkpoints, workers, servers,
+  sessions).
   Servers keep an in-memory view fed by CDC.
 - object store: task inputs and outputs, checkpoints. Write-once; Postgres is the index.
 
@@ -303,9 +389,6 @@ connections set Postgres timeouts so that a lost link never holds a slot or wals
 for long, and every setup step and pool checkout is bounded. The intervals and timeouts
 are in decision 0002.
 
-Target design: Tinker session heartbeats stay in memory and are flushed every 30s;
-`sessions` is not published.
-
 ## Training path
 
 1. The SDK assigns `seq_id` per model. Any server accepts the request, writes
@@ -322,9 +405,10 @@ Target design: Tinker session heartbeats stay in memory and are flushed every 30
    Small results go in `tasks.outcome jsonb`; fwd/bwd outputs stay in `output.pb`.
 6. `retrieve_future` is answered from any server's view, falling back to Postgres for
    a task the view has not caught up with. The SDK retries 408 and 5xx at once, so the
-   server holds a pending or unavailable request for up to 25s, retrying on each view
-   change and finished sample, before answering 408 with `queue_state` or the error.
-   Shutdown answers held requests at once, so the HTTP drain does not wait for them.
+   server holds a pending or unavailable request for up to 25s before answering 408
+   with `queue_state` or the error: a training request is retried on each view change,
+   and a sample waits on the server that holds it. Shutdown answers held requests at
+   once, so the HTTP drain does not wait for them.
 
 A missing seq that blocks later tasks for 10 minutes fails them with 400, but is never
 skipped itself. A failed task is a no-op in the log: `applied` advances and replay skips
@@ -334,14 +418,20 @@ it events and carries out its effects.
 ## Sampling path
 
 Sampling skips the task log. The receiving server picks a sampler by adapter affinity,
-then session stickiness, then load, and keeps the result in memory (1h TTL, byte cap). Other
-servers fetch it with peer `GetSampleResult`; if the holder is gone they return 410 and
-the SDK resubmits. Bases stay resident; LoRA adapters load lazily from immutable paths
-into an LRU of 8.
+then session stickiness, and keeps the result in memory (1h TTL, at most 16384 results
+and 1024 per org on each server). The sample's request id names the server, so other
+servers wait on it with peer `GetSampleResult`, looking the holder up in Postgres when
+their view does not have it; if the holder is gone they return 410 and the SDK
+resubmits. A holder that starts shutting down tells other servers at once that its
+unfinished samples are gone, and they answer 410. A sample whose task ends without a
+result fails. Bases stay resident; LoRA adapters load lazily from immutable paths into
+an LRU of 8.
 
 ## Ownership and recovery
 
-A model has one owner server, held by a 10s lease renewed every 3s on Postgres `now()`.
+A model has one owner server, held by a 10s lease renewed every 3s on Postgres `now()`:
+the live server it ranks first for, which takes it over from a server that stops,
+crashes, or ranks lower after a join.
 Takeover increments `models.generation`, the only fencing token: stale owners' binds,
 executes, and commits are rejected. The new owner binds the recorded worker; when that
 worker is gone, another loads the newest auto checkpoint and replays the applied tasks
@@ -400,12 +490,39 @@ The org is the isolation boundary: `org_id` on every tenant row and query,
 `org_id`, the CDC scan reads every org's key hashes, and sweeps read and delete every
 org's expired rows and unnamed objects. API keys are stored as sha256
 hashes and cached via CDC. The API key is checked before a body is read. Requests are
-accepted then queued: 413 above 256 MiB for `forward_backward` and 2 MiB elsewhere, 429
-on model, pending, or sampling limits (today: 64 pending tasks per model, except
-the seq the model runs next; `parallel_fwdbwd_chunks` is off so a split call's chunks
-arrive in seq order), and 408 `paused_capacity` / `paused_rate_limit` while waiting.
-Over its storage limit, an org's named saves fail as user errors (Storage above).
-Workers are shared and scheduled weighted round-robin per org.
+accepted then queued; 413 above 256 MiB for `forward_backward` and 2 MiB elsewhere.
+
+Quotas are columns of `orgs`, which every view follows, set with `metrl-server org
+set-quotas --org <org> [--weight <n>] [--max-models <n>] [--max-pending-per-model <n>]
+[--max-sampling-inflight <n>]`; an omitted flag takes its default. A request over a
+quota fails early with 429 instead of queueing, as Tinker does:
+
+- `max_models` (no limit by default): models whose session is live. `create_model`
+  checks it in its insert, and a retry of an existing model passes.
+- `max_pending_per_model` (64): pending tasks of a model, except the seq it runs next.
+  `parallel_fwdbwd_chunks` is off so a split call's chunks arrive in seq order.
+- `max_sampling_inflight` (no limit): the org's unfinished samples, of which each live
+  server runs its share, rounded up.
+
+A pending training request answers 408 `paused_capacity` with a reason while no
+registered worker trains its model's base revision, and `active` otherwise, also when
+the reason cannot be looked up; `paused_rate_limit` is never sent. Over its storage
+limit, an org's named saves fail as user errors (Storage above).
+
+Workers are shared. Each runs at most `max_engine_calls` engine calls at once; the
+others wait in one queue per org, and each place that frees goes to the next org by
+smooth weighted round robin over `orgs.weight`, which servers send with every call.
+The order is kept at the worker because every server sends calls to every worker and
+only the worker sees them all; past `max_engine_calls`, the engine's compute thread
+would serve them in arrival order. A sample cancelled while it waits gives up its
+turn, and one cancelled once in the engine keeps its place until the engine returns,
+since the engine runs it to the end; a training call runs to the end either way. A
+training call holds a place only around each engine call, not while the worker reads
+its input or writes outputs and checkpoints; a sample holds its place for its whole
+engine call, which downloads an adapter the engine has not cached. Credit is bounded
+by twice the total weight waiting, so an org owed by a heavy one that left does not
+hold off an org that arrives, and an org that rejoins with one call at a time, its
+debt forgotten each time, still gets no more than its share.
 
 ## Configuration
 
@@ -416,8 +533,9 @@ selects the engine package, which gets its `[engine.<name>]` table as is and val
 it.
 Ports: server 7580 HTTP, 7581 gRPC, 7582 system; worker 7590 gRPC, 7591 system. System
 ports are cluster-internal and unauthenticated. The server gRPC port (worker
-registration) is also cluster-internal and unauthenticated, and binds loopback by
-default.
+registration and peers) is also cluster-internal and unauthenticated, and binds
+loopback by default; other servers dial it at `peer_addr`, which defaults to
+`grpc_addr` and is required when that is a wildcard address.
 
 ## Observability
 

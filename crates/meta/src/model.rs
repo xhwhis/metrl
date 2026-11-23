@@ -9,8 +9,9 @@ use crate::{MetaError, Store};
 
 impl Store {
     /// Creates the model unless a call with the same id already did, and
-    /// returns the model that holds the id, or `None` when another org's
-    /// does.
+    /// returns the model that holds the id. `None` when another org's does,
+    /// or when none does and the org's models with a live session reach its
+    /// `max_models`.
     pub async fn create_model(&self, model: &Model) -> Result<Option<Model>, Report<MetaError>> {
         let client = self.client().await?;
         let id = model.id.to_string();
@@ -21,6 +22,7 @@ impl Store {
                 &[
                     &id,
                     &model.org.0,
+                    &model.id.session.0,
                     &model.request.0,
                     &model.base,
                     &model.base_revision,

@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use error_stack::{Report, ResultExt};
-use metrl_server::{NewModel, Sampling, ServerError, Training, TrainingResult, WeightsInfo};
+use metrl_server::{NewModel, ServerError, Sessions, Training, TrainingResult, WeightsInfo};
 use metrl_types::{AdamParams, ModelId, Seq, SessionId, TaskInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ struct OptimizerConfig {
 }
 
 pub(crate) async fn create_model(
-    Org(org): Org, State(sampling): State<Sampling>, State(training): State<Training>,
+    Org(org): Org, State(sessions): State<Sessions>, State(training): State<Training>,
     ApiJson(request): ApiJson<CreateModel>,
 ) -> Result<Json<Value>, ApiError> {
     let lora = request.lora_config.ok_or_else(|| {
@@ -72,7 +72,7 @@ pub(crate) async fn create_model(
         lora_rank: lora.rank,
         seed: lora.seed,
     };
-    let model = training.create_model(&org, &sampling, id, new).await?;
+    let model = training.create_model(&org, &sessions, id, new).await?;
     // The model is created before this returns, so its future is done.
     Ok(Json(
         json!({"request_id": model.request, "model_id": model.id}),
@@ -187,9 +187,18 @@ pub(crate) async fn save_weights_for_sampler(
     Org(org): Org, State(training): State<Training>,
     ApiJson(request): ApiJson<SaveWeightsForSampler>,
 ) -> Result<Json<Value>, ApiError> {
-    if request.kind.is_some_and(|kind| kind != "snapshot") {
+    let inflight = match request.kind.as_deref() {
+        None | Some("snapshot") => false,
+        Some("inflight") => true,
+        Some(_) => {
+            return Err(
+                Report::new(ServerError::Invalid("kind must be snapshot or inflight")).into(),
+            );
+        }
+    };
+    if inflight && request.path.is_some() {
         return Err(Report::new(ServerError::Invalid(
-            "only snapshot sampling clients are supported",
+            "inflight saves are unnamed; set sampling_session_seq_id instead of path",
         ))
         .into());
     }
@@ -215,6 +224,7 @@ pub(crate) async fn save_weights_for_sampler(
     let input = TaskInput::SaveWeightsForSampler {
         name: request.path,
         sampling_session_seq_id: request.sampling_session_seq_id,
+        inflight,
         ttl_seconds,
         user_metadata,
     };
@@ -335,7 +345,7 @@ pub(crate) struct LoadWeights {
 /// `model_seq_id`, it creates the model `{session_id}:train:{model_seq_id}`
 /// from the checkpoint, on its base and rank.
 pub(crate) async fn load_weights(
-    Org(org): Org, State(sampling): State<Sampling>, State(training): State<Training>,
+    Org(org): Org, State(sessions): State<Sessions>, State(training): State<Training>,
     ApiJson(request): ApiJson<LoadWeights>,
 ) -> Result<Json<Value>, ApiError> {
     if request.weights_access_token.is_some() {
@@ -381,7 +391,7 @@ pub(crate) async fn load_weights(
                 base: request.base_model,
             };
             let id = ModelId { session, index };
-            let model = training.create_model(&org, &sampling, id, new).await?;
+            let model = training.create_model(&org, &sessions, id, new).await?;
             // The model is created before this returns, so its future is done.
             (model.request, model.id)
         }

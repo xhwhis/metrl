@@ -16,13 +16,7 @@ use metrl_types::{
 use uuid::Uuid;
 
 use crate::error::DATABASE;
-use crate::{Sampling, ServerError, Workers, checkpoint};
-
-/// A model takes no new task while this many wait, except the one it runs
-/// next: seq 1, or a seq whose predecessor has an outcome.
-/// `parallel_fwdbwd_chunks` is false, so the SDK sends chunks in seq order.
-/// Each exempt task is pending itself, so the next seq is not exempt.
-const MAX_PENDING: usize = 64;
+use crate::{ServerError, Sessions, Workers, checkpoint};
 
 /// An object store failure as the API reports it: one a retry may get past
 /// is 503; a missing or forbidden object is 500 and logged as an error,
@@ -154,9 +148,9 @@ impl Training {
 
     /// Creates the model `id` on a base that a registered trainer serves. A
     /// retry returns the model the first call created, even if it reaches
-    /// another server, whose memory lacks the session, or the trainer left.
+    /// another server or the trainer left.
     pub async fn create_model(
-        &self, org: &OrgId, sessions: &Sampling, id: ModelId, request: NewModel,
+        &self, org: &OrgId, sessions: &Sessions, id: ModelId, request: NewModel,
     ) -> Result<Model, Report<ServerError>> {
         let changed = || {
             Report::new(ServerError::Invalid(
@@ -172,7 +166,7 @@ impl Training {
         if let Some(model) = existing {
             return request.created(&model).then_some(model).ok_or_else(changed);
         }
-        sessions.heartbeat(org, id.session)?;
+        sessions.heartbeat(org, id.session).await?;
         let (base, lora_rank, source) = match &request {
             NewModel::Created {
                 base, lora_rank, ..
@@ -240,14 +234,20 @@ impl Training {
             source,
         };
         // Another server may have created it for a concurrent retry. Only the
-        // session's org gets past the heartbeat, so no other org holds the id.
+        // session's org gets past the heartbeat, so no other org holds the id,
+        // and no model holding it means the org is at its model limit.
         let model = self
             .store
             .create_model(&model)
             .await
             .change_context(DATABASE)
             .attach(format!("model {id}"))?
-            .ok_or_else(|| Report::new(ServerError::NotFound))?;
+            .ok_or_else(|| {
+                Report::new(ServerError::Capacity(
+                    "the org holds its max_models models with a live session",
+                ))
+                .attach(format!("org {}", org.0))
+            })?;
         request.created(&model).then_some(model).ok_or_else(changed)
     }
 
@@ -348,10 +348,17 @@ impl Training {
             return self.retried(org, task, &input, body.as_ref()).await;
         }
         self.model(org, model).await?;
-        if self.view.pending_tasks(model) >= MAX_PENDING && !self.runs_next(org, model, seq).await?
-        {
-            return Err(Report::new(ServerError::Capacity)
-                .attach(format!("model {model} has {MAX_PENDING} pending tasks")));
+        // A model takes no new task while its org's `max_pending_per_model`
+        // wait, except the one it runs next: seq 1, or a seq whose predecessor
+        // has an outcome. `parallel_fwdbwd_chunks` is false, so the SDK sends
+        // chunks in seq order. Each exempt task is pending itself, so the next
+        // seq is not exempt.
+        let max = self.view.quotas(org).max_pending_per_model as usize;
+        if self.view.pending_tasks(model) >= max && !self.runs_next(org, model, seq).await? {
+            return Err(Report::new(ServerError::Capacity(
+                "the model holds its max_pending_per_model pending tasks",
+            ))
+            .attach(format!("model {model}, {max} pending")));
         }
         let request = RequestId(Uuid::now_v7());
         if let Some(body) = &body {
@@ -487,11 +494,8 @@ impl Training {
         };
         let Some(task) = task.filter(|task| task.org == *org) else {
             // Sweeps delete a task only once its result expired, so a request
-            // issued longer ago may have been one. Request ids are UUIDv7s.
-            let issued = request.0.get_timestamp().map(|issued| {
-                let (secs, nanos) = issued.to_unix();
-                SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
-            });
+            // issued longer ago may have been one.
+            let issued = request.issued();
             return Err(Report::new(
                 if issued.is_some_and(|issued| self.expired(issued)) {
                     ServerError::Expired
@@ -505,6 +509,26 @@ impl Training {
                 .attach(format!("model {}, seq {}", task.model, task.seq.0)));
         }
         self.result(task).await
+    }
+
+    /// Why a pending training request waits, when it waits for capacity: no
+    /// registered worker trains its model's base revision. `None` while one
+    /// does, or when the view does not hold the task yet.
+    pub async fn paused(
+        &self, org: &OrgId, request: RequestId,
+    ) -> Result<Option<&'static str>, Report<ServerError>> {
+        let Some(task) = self
+            .view
+            .task_by_request(request)
+            .filter(|task| task.org == *org && task.outcome.is_none())
+        else {
+            return Ok(None);
+        };
+        let model = self.model(org, task.model).await?;
+        Ok((!self
+            .workers
+            .serves(&model.base, &model.base_revision, Role::Trainer))
+        .then_some("no registered worker trains this revision of the model's base"))
     }
 
     /// What a task of the caller's org answers with while its result is

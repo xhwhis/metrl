@@ -25,6 +25,9 @@ pub enum TaskInput {
         name: Option<String>,
         /// Set for an unnamed save, which answers with a sampling session.
         sampling_session_seq_id: Option<u64>,
+        /// An unnamed save whose sampling session moves to each later
+        /// inflight save of the model.
+        inflight: bool,
         /// `None` never expires.
         ttl_seconds: Option<u64>,
         user_metadata: BTreeMap<String, String>,

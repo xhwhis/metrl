@@ -4,19 +4,32 @@ use std::time::{Duration, Instant, SystemTime};
 
 use error_stack::Report;
 use metrl_types::{
-    Base, CheckpointKind, KeyHash, ModelId, OrgId, Outcome, RequestId, Seq, TaskInput, WorkerId,
+    Base, CheckpointKind, KeyHash, ModelId, OrgId, Outcome, RequestId, Seq, ServerId, TaskInput,
+    WorkerId,
 };
 use tokio::sync::watch;
 use tokio_postgres::types::{FromSql, Json, Type};
 
-use crate::MetaError;
 use crate::pgoutput::{Relation, Value};
+use crate::{MetaError, Quotas};
 
 #[derive(Clone, Debug)]
 pub struct Worker {
     pub id: WorkerId,
     pub addr: String,
     pub bases: Vec<Base>,
+}
+
+/// A running server, as it recorded itself.
+#[derive(Clone, Debug)]
+pub struct Server {
+    pub id: ServerId,
+    /// What its sample request ids carry.
+    tag: u32,
+    /// Where other servers reach its peer service.
+    pub peer_addr: String,
+    /// By the database's clock; past it, the server is gone.
+    pub alive_until: SystemTime,
 }
 
 /// A task in its model's log.
@@ -43,9 +56,14 @@ pub struct Checkpoint {
     pub id: RequestId,
     org: OrgId,
     pub model: ModelId,
+    /// The seq of the save that wrote it.
+    pub seq: Seq,
     pub kind: CheckpointKind,
     /// `None` for an unnamed save.
     pub name: Option<String>,
+    /// An unnamed sampler save that the model's later inflight saves
+    /// supersede for its sampling session.
+    pub inflight: bool,
     /// Object prefix of the checkpoint's files, ending in `/`.
     pub prefix: String,
     pub base: String,
@@ -84,8 +102,10 @@ struct CheckpointName {
 /// The replicated control state, as of the last applied transaction.
 #[derive(Default)]
 pub(crate) struct State {
+    orgs: HashMap<OrgId, Quotas>,
     keys: HashMap<KeyHash, OrgId>,
     workers: HashMap<WorkerId, Worker>,
+    servers: HashMap<ServerId, Server>,
     tasks: HashMap<ModelId, BTreeMap<Seq, Task>>,
     requests: HashMap<RequestId, TaskKey>,
     /// How many of each model's tasks have no outcome, so admission does not
@@ -93,6 +113,9 @@ pub(crate) struct State {
     pending: HashMap<ModelId, usize>,
     checkpoints: HashMap<RequestId, Checkpoint>,
     checkpoint_names: HashMap<CheckpointName, RequestId>,
+    /// Each model's inflight saves by seq, so a sample finds the newest
+    /// without scanning every checkpoint.
+    inflight: HashMap<ModelId, BTreeMap<Seq, RequestId>>,
     /// Every commit made before this instant has been applied; set by scans
     /// and heartbeats.
     pub(crate) fresh_at: Option<Instant>,
@@ -100,16 +123,22 @@ pub(crate) struct State {
 
 /// One row change, decoded from a scan or the change stream.
 pub(crate) enum Change {
+    PutOrg { id: OrgId, quotas: Quotas },
+    DeleteOrg { id: OrgId },
     PutKey { hash: KeyHash, org: OrgId },
     DeleteKey { hash: KeyHash },
     PutWorker(Worker),
     DeleteWorker { id: WorkerId },
+    PutServer(Server),
+    DeleteServer { id: ServerId },
     PutTask(Task),
     DeleteTask { model: ModelId, seq: Seq },
     PutCheckpoint(Checkpoint),
     DeleteCheckpoint { id: RequestId },
+    ClearOrgs,
     ClearKeys,
     ClearWorkers,
+    ClearServers,
     ClearTasks,
     ClearCheckpoints,
 }
@@ -117,6 +146,12 @@ pub(crate) enum Change {
 impl State {
     pub(crate) fn apply(&mut self, change: Change) {
         match change {
+            Change::PutOrg { id, quotas } => {
+                self.orgs.insert(id, quotas);
+            }
+            Change::DeleteOrg { id } => {
+                self.orgs.remove(&id);
+            }
             Change::PutKey { hash, org } => {
                 self.keys.insert(hash, org);
             }
@@ -128,6 +163,12 @@ impl State {
             }
             Change::DeleteWorker { id } => {
                 self.workers.remove(&id);
+            }
+            Change::PutServer(server) => {
+                self.servers.insert(server.id, server);
+            }
+            Change::DeleteServer { id } => {
+                self.servers.remove(&id);
             }
             Change::PutTask(task) => {
                 let model = task.model;
@@ -170,11 +211,19 @@ impl State {
                     };
                     self.checkpoint_names.insert(key, checkpoint.id);
                 }
+                if checkpoint.inflight {
+                    self.inflight
+                        .entry(checkpoint.model)
+                        .or_default()
+                        .insert(checkpoint.seq, checkpoint.id);
+                }
                 self.checkpoints.insert(checkpoint.id, checkpoint);
             }
             Change::DeleteCheckpoint { id } => self.remove_checkpoint(id),
+            Change::ClearOrgs => self.orgs.clear(),
             Change::ClearKeys => self.keys.clear(),
             Change::ClearWorkers => self.workers.clear(),
+            Change::ClearServers => self.servers.clear(),
             Change::ClearTasks => {
                 self.tasks.clear();
                 self.requests.clear();
@@ -183,20 +232,29 @@ impl State {
             Change::ClearCheckpoints => {
                 self.checkpoints.clear();
                 self.checkpoint_names.clear();
+                self.inflight.clear();
             }
         }
     }
 
     fn remove_checkpoint(&mut self, id: RequestId) {
-        if let Some(Checkpoint {
-            model,
-            kind,
-            name: Some(name),
-            ..
-        }) = self.checkpoints.remove(&id)
+        let Some(checkpoint) = self.checkpoints.remove(&id) else {
+            return;
+        };
+        if let Some(name) = checkpoint.name {
+            self.checkpoint_names.remove(&CheckpointName {
+                model: checkpoint.model,
+                kind: checkpoint.kind,
+                name,
+            });
+        }
+        if checkpoint.inflight
+            && let Some(saves) = self.inflight.get_mut(&checkpoint.model)
         {
-            self.checkpoint_names
-                .remove(&CheckpointName { model, kind, name });
+            saves.remove(&checkpoint.seq);
+            if saves.is_empty() {
+                self.inflight.remove(&checkpoint.model);
+            }
         }
     }
 }
@@ -239,8 +297,38 @@ impl View {
         self.0.borrow().keys.get(key).cloned()
     }
 
+    /// The org's quotas; the schema's defaults until its row reaches the view.
+    pub fn quotas(&self, org: &OrgId) -> Quotas {
+        self.0.borrow().orgs.get(org).copied().unwrap_or_default()
+    }
+
+    /// How many servers' rows say they are alive.
+    pub fn live_servers(&self) -> usize {
+        let now = SystemTime::now();
+        self.0
+            .borrow()
+            .servers
+            .values()
+            .filter(|server| server.alive_until > now)
+            .count()
+    }
+
     pub fn workers(&self) -> Vec<Worker> {
         self.0.borrow().workers.values().cloned().collect()
+    }
+
+    pub fn servers(&self) -> Vec<Server> {
+        self.0.borrow().servers.values().cloned().collect()
+    }
+
+    /// The server whose sample request ids carry `tag`, if one recorded it.
+    pub fn server_by_tag(&self, tag: u32) -> Option<Server> {
+        self.0
+            .borrow()
+            .servers
+            .values()
+            .find(|server| server.tag == tag)
+            .cloned()
     }
 
     /// The model's tasks after `seq`, in seq order.
@@ -293,6 +381,19 @@ impl View {
             .checkpoints
             .get(state.checkpoint_names.get(&key)?)
             .filter(|checkpoint| checkpoint.org == *org && checkpoint.live())
+            .cloned()
+    }
+
+    /// The model's newest live inflight save.
+    pub fn newest_inflight(&self, org: &OrgId, model: ModelId) -> Option<Checkpoint> {
+        let state = self.0.borrow();
+        state
+            .inflight
+            .get(&model)?
+            .values()
+            .rev()
+            .filter_map(|id| state.checkpoints.get(id))
+            .find(|checkpoint| checkpoint.org == *org && checkpoint.live())
             .cloned()
     }
 
@@ -404,8 +505,10 @@ pub(crate) fn checkpoint(row: &impl Columns) -> Result<Checkpoint, Report<MetaEr
         id: RequestId(row.get("id")?),
         org: OrgId(row.get("org_id")?),
         model: model_id(row, "model_id")?,
+        seq: Seq(row.get::<i64>("seq")? as u64),
         kind,
         name: row.get("name")?,
+        inflight: row.get("inflight")?,
         prefix: row.get("prefix")?,
         base: row.get("base")?,
         base_revision: row.get("base_revision")?,
@@ -420,6 +523,30 @@ pub(crate) fn kind_text(kind: CheckpointKind) -> &'static str {
         CheckpointKind::Training => "training",
         CheckpointKind::Sampler => "sampler",
     }
+}
+
+// Quotas are stored as integers the table checks to be positive.
+pub(crate) fn org(row: &impl Columns) -> Result<Change, Report<MetaError>> {
+    let quota = |value: i32| value as u32;
+    Ok(Change::PutOrg {
+        id: OrgId(row.get("id")?),
+        quotas: Quotas {
+            weight: quota(row.get("weight")?),
+            max_models: row.get::<Option<i32>>("max_models")?.map(quota),
+            max_pending_per_model: quota(row.get("max_pending_per_model")?),
+            max_sampling_inflight: row.get::<Option<i32>>("max_sampling_inflight")?.map(quota),
+        },
+    })
+}
+
+// Tags are stored as a bigint the table checks to fit 32 bits.
+pub(crate) fn server(row: &impl Columns) -> Result<Server, Report<MetaError>> {
+    Ok(Server {
+        id: ServerId(row.get("id")?),
+        tag: row.get::<i64>("tag")? as u32,
+        peer_addr: row.get("peer_addr")?,
+        alive_until: row.get("alive_until")?,
+    })
 }
 
 pub(crate) fn worker(row: &impl Columns) -> Result<Change, Report<MetaError>> {

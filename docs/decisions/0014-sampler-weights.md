@@ -19,6 +19,10 @@ bases are gigabytes and must not be reloaded per adapter.
   picks the same worker without coordinating, and a worker joining or leaving moves only
   the keys it ranks first for. Load-aware placement comes later.
 - One worker may hold both roles over a shared base, or roles may run separately.
+- Inflight sampling clients (Tinker's `kind: "inflight"`) are resolved by the server,
+  not the engine: each inflight save writes its own immutable checkpoint, and a
+  session created on one samples the model's newest inflight checkpoint in the view.
+  Samplers see only new adapter keys, so their cache and affinity work unchanged.
 
 ## Alternatives
 
@@ -31,6 +35,9 @@ bases are gigabytes and must not be reloaded per adapter.
   hit.
 - A cache in Rust: the engine still holds the weights it applies, so the memory would
   count twice.
+- One mutable adapter per model that inflight saves overwrite in place: a sample that
+  loads it mid-write sees a mix, every sampler must learn to reload it, and replay
+  cannot tell which version a session started on.
 
 ## Consequences
 

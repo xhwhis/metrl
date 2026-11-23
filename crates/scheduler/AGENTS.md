@@ -7,9 +7,10 @@ recovery depends on this.
   `next_deadline(&State)` and come back as `Event::Tick`.
 - Depends only on `common/*`. Never on `meta`, `object`, `server`, or tokio I/O.
 - `model/`: per-model task log, seq ordering and dedupe, gap timeout, replay.
-  `cluster/`: worker placement, adapter affinity, load, per-org fairness.
+  Placement and per-org fairness are not here: model owners are chosen in
+  `renew_leases.sql`, workers in the server's registry, and fairness in the worker gate.
 - Seq rules: execute in `seq` order and never skip one. A failed task is a no-op that
   advances `applied`; replay skips it. Replay never fires timeouts.
 - New behavior is a new `Event` or `Effect` variant, not a side channel.
-- Unit tests are welcome here for ordering, gaps, replay, and fairness, which are hard
+- Unit tests are welcome here for ordering, gaps, and replay, which are hard
   to reach end to end. Test through `on_event`, not internal functions.

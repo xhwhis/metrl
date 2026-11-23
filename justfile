@@ -17,7 +17,7 @@ up:
 
 # Delete all local data and recreate the schema
 db-reset:
-    docker compose down --volumes
+    docker compose --profile cluster down --volumes
     docker compose up -d --wait
     docker compose run --rm rustfs-init
     cargo run -p metrl-bin --bin metrl-server -- migrate
@@ -29,6 +29,10 @@ dev: up
 # Run a worker against the local object store; config/worker-mlx.toml runs MLX on Qwen3-0.6B
 worker config="config/worker.toml":
     METRL_OBJECT__SECRET_ACCESS_KEY=metrl-dev-secret uv run --no-sync metrl-worker --config {{config}}
+
+# Three servers behind a load balancer on 7580 and a mock worker, built from this checkout
+cluster: up
+    docker compose --profile cluster up -d --build --wait
 
 # Create an API key for an org and print it
 key org:

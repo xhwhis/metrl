@@ -16,6 +16,7 @@ use metrl_proto::worker::{
 use metrl_types::{AdamParams, Generation, ModelId, Seq};
 use parking_lot::Mutex;
 
+use crate::gate::{self, Gate};
 use crate::{Trainer, WorkerError, adapter, state, tinker};
 
 /// The server's worker client gives up after 30 seconds. A call that waits
@@ -28,6 +29,9 @@ const SLOT_WAIT: Duration = Duration::from_secs(25);
 pub(crate) struct Training<T> {
     trainer: T,
     object: metrl_object::Store,
+    /// Taken around each engine call while the slot is held, so a call never
+    /// holds a place while it waits for a slot or for the object store.
+    gate: Arc<Gate>,
     /// The outer lock only finds a model's slot; the slot's own lock is held
     /// across engine calls.
     models: Mutex<HashMap<ModelId, Arc<tokio::sync::Mutex<Option<Bound>>>>>,
@@ -68,10 +72,11 @@ struct Output {
 }
 
 impl<T: Trainer> Training<T> {
-    pub(crate) fn new(trainer: T, object: metrl_object::Store) -> Self {
+    pub(crate) fn new(trainer: T, object: metrl_object::Store, gate: Arc<Gate>) -> Self {
         Self {
             trainer,
             object,
+            gate,
             models: Mutex::new(HashMap::new()),
         }
     }
@@ -84,6 +89,7 @@ impl<T: Trainer> Training<T> {
     /// Returns the last seq the model's state reflects.
     pub(crate) async fn bind(&self, request: BindRequest) -> Result<Seq, Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
+        let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
         let slot = self.slot(model);
         let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
@@ -108,11 +114,14 @@ impl<T: Trainer> Training<T> {
                 // Dropped first, so a failure below leaves no state that a
                 // later Bind would trust.
                 *guard = None;
-                self.trainer
-                    .create_model(model, &request.base, request.lora_rank, request.seed)
-                    .await?;
+                {
+                    let _place = self.gate.enter(tenant).await;
+                    self.trainer
+                        .create_model(model, &request.base, request.lora_rank, request.seed)
+                        .await?;
+                }
                 if let Some(source) = &request.source {
-                    self.load_state(model, source).await?;
+                    self.load_state(model, tenant, source).await?;
                 }
                 let start = Seq(request.source_seq);
                 *guard = Some(Bound {
@@ -132,6 +141,7 @@ impl<T: Trainer> Training<T> {
         &self, request: ExecuteRequest,
     ) -> Result<ExecuteResponse, Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
+        let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
         let seq = Seq(request.seq);
         let slot = self.slot(model);
@@ -146,7 +156,7 @@ impl<T: Trainer> Training<T> {
                 let task = request.task.ok_or_else(|| {
                     Report::new(WorkerError::Failed).attach("execute request has no task")
                 })?;
-                let mut ran = self.run(model, seq, &bound.base, task).await?;
+                let mut ran = self.run(model, seq, &bound.base, tenant, task).await?;
                 if request.replay {
                     ran.unwritten.clear();
                     if matches!(
@@ -207,6 +217,7 @@ impl<T: Trainer> Training<T> {
         &self, request: CheckpointRequest,
     ) -> Result<(), Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
+        let tenant = gate::tenant(request.tenant.as_ref())?;
         let slot = self.slot(model);
         let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
             .await
@@ -219,7 +230,8 @@ impl<T: Trainer> Training<T> {
                 request.seq
             )));
         }
-        let outputs = outputs(&request.prefix, self.save_state(model, &bound.base).await?);
+        let files = self.save_state(model, tenant, &bound.base).await?;
+        let outputs = outputs(&request.prefix, files);
         // In order, so the manifest lands after the files.
         for output in &outputs {
             self.object
@@ -241,13 +253,14 @@ impl<T: Trainer> Training<T> {
     /// Runs the task on the engine. Fails, keeping nothing, only on an object
     /// store failure that a retry may get past; every other outcome is kept.
     async fn run(
-        &self, model: ModelId, seq: Seq, base: &str, task: execute_request::Task,
+        &self, model: ModelId, seq: Seq, base: &str, tenant: &worker::Tenant,
+        task: execute_request::Task,
     ) -> Result<Ran, Report<WorkerError>> {
         let (outcome, unwritten) = match task {
             execute_request::Task::ForwardBackward(task) => {
                 match self.object.get(&task.input_key).await {
                     Ok(input) => {
-                        match self.forward_backward(model, &input).await {
+                        match self.forward_backward(model, tenant, &input).await {
                             Ok(body) => {
                                 let done = execute_response::Outcome::ForwardBackward(
                                     ForwardBackwardDone {
@@ -283,7 +296,7 @@ impl<T: Trainer> Training<T> {
                     weight_decay: params.weight_decay,
                     grad_clip_norm: params.grad_clip_norm,
                 };
-                let outcome = self.optim_step(model, params).await.map_or_else(
+                let outcome = self.optim_step(model, tenant, params).await.map_or_else(
                     |report| failed(seq, &report),
                     |metrics| {
                         execute_response::Outcome::OptimStep(OptimStepDone {
@@ -294,7 +307,7 @@ impl<T: Trainer> Training<T> {
                 (outcome, Vec::new())
             }
             execute_request::Task::SaveWeightsForSampler(task) => {
-                match self.save_weights_for_sampler(model, base).await {
+                match self.save_weights_for_sampler(model, tenant, base).await {
                     Ok(files) => {
                         let outputs = outputs(&task.prefix, files);
                         let done = execute_response::Outcome::SaveWeightsForSampler(
@@ -309,7 +322,7 @@ impl<T: Trainer> Training<T> {
                 }
             }
             execute_request::Task::SaveState(task) => {
-                match self.save_state(model, base).await {
+                match self.save_state(model, tenant, base).await {
                     Ok(files) => {
                         let outputs = outputs(&task.prefix, files);
                         let done = execute_response::Outcome::SaveState(SaveStateDone {
@@ -322,7 +335,7 @@ impl<T: Trainer> Training<T> {
                 }
             }
             execute_request::Task::LoadState(task) => {
-                let outcome = match self.load_state(model, &task).await {
+                let outcome = match self.load_state(model, tenant, &task).await {
                     Ok(()) => {
                         execute_response::Outcome::LoadState(LoadStateDone {
                             prefix: task.prefix,
@@ -347,11 +360,14 @@ impl<T: Trainer> Training<T> {
 
     /// The encoded output of a forward-backward pass.
     async fn forward_backward(
-        &self, model: ModelId, input: &[u8],
+        &self, model: ModelId, tenant: &worker::Tenant, input: &[u8],
     ) -> Result<Bytes, Report<WorkerError>> {
         let request = tinker::decode(input)?;
         let data = request.data.len();
-        let output = self.trainer.forward_backward(model, request).await?;
+        let output = {
+            let _place = self.gate.enter(tenant).await;
+            self.trainer.forward_backward(model, request).await?
+        };
         if output.loss_fn_outputs.len() != data {
             return Err(Report::new(WorkerError::Failed).attach(format!(
                 "engine returned {} outputs for {data} datums",
@@ -362,9 +378,12 @@ impl<T: Trainer> Training<T> {
     }
 
     async fn optim_step(
-        &self, model: ModelId, params: AdamParams,
+        &self, model: ModelId, tenant: &worker::Tenant, params: AdamParams,
     ) -> Result<BTreeMap<String, f64>, Report<WorkerError>> {
-        let metrics = self.trainer.optim_step(model, params).await?;
+        let metrics = {
+            let _place = self.gate.enter(tenant).await;
+            self.trainer.optim_step(model, params).await?
+        };
         if let Some((key, value)) = metrics.iter().find(|(_, value)| !value.is_finite()) {
             return Err(Report::new(WorkerError::Failed)
                 .attach(format!("engine returned metric {key} = {value}")));
@@ -374,17 +393,23 @@ impl<T: Trainer> Training<T> {
 
     /// The files of the model's current adapter, in write order.
     async fn save_weights_for_sampler(
-        &self, model: ModelId, base: &str,
+        &self, model: ModelId, tenant: &worker::Tenant, base: &str,
     ) -> Result<Vec<adapter::File>, Report<WorkerError>> {
-        let weights = self.trainer.save_weights_for_sampler(model).await?;
+        let weights = {
+            let _place = self.gate.enter(tenant).await;
+            self.trainer.save_weights_for_sampler(model).await?
+        };
         adapter::files(&weights, base)
     }
 
     /// The files of the model's current training state, in write order.
     async fn save_state(
-        &self, model: ModelId, base: &str,
+        &self, model: ModelId, tenant: &worker::Tenant, base: &str,
     ) -> Result<Vec<adapter::File>, Report<WorkerError>> {
-        let state = self.trainer.save_state(model).await?;
+        let state = {
+            let _place = self.gate.enter(tenant).await;
+            self.trainer.save_state(model).await?
+        };
         state::files(&state, base)
     }
 
@@ -400,9 +425,10 @@ impl<T: Trainer> Training<T> {
 
     /// Loads the state saved under `source.prefix` into the model.
     async fn load_state(
-        &self, model: ModelId, source: &worker::LoadState,
+        &self, model: ModelId, tenant: &worker::Tenant, source: &worker::LoadState,
     ) -> Result<(), Report<WorkerError>> {
         let loaded = state::load(&self.object, &source.prefix, source.optimizer).await?;
+        let _place = self.gate.enter(tenant).await;
         self.trainer.load_state(model, loaded).await
     }
 }

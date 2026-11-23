@@ -27,9 +27,10 @@ pub(crate) struct Retrieve {
 }
 
 /// Waits until the request is done, [`POLL`] passes, or the server starts
-/// shutting down, whose drain would otherwise wait for every poll. A pending
-/// request and an unavailable view, database, or object store are retried on
-/// every finished sample and view change.
+/// shutting down, whose drain would otherwise wait for every poll. A sample
+/// waits on the server that holds it. A pending training request and an
+/// unavailable view, database, object store, or peer are retried on every
+/// view change.
 ///
 /// A rejected key answers before the body is read. While the view is stale
 /// the key cannot be judged, so it is checked again on each try; answering
@@ -49,21 +50,35 @@ pub(crate) async fn retrieve(
     };
     let deadline = time::Instant::now() + POLL;
     loop {
-        // Created before reading, so a sample that finishes in between wakes
-        // it.
-        let finished = service.finished();
-        let answer = poll(&service, &training, &headers, request.request_id).await;
+        let answer = tokio::select! {
+            answer = poll(&service, &training, &headers, request.request_id, deadline) => answer,
+            () = shutdown.cancelled() => Ok(None),
+        };
         let waiting = match &answer {
-            Ok(response) => response.is_none(),
+            // A pending sample was already waited for until the deadline, on
+            // the server that holds it.
+            Ok(response) => response.is_none() && request.request_id.sample_tag().is_none(),
             Err(report) => matches!(report.current_context(), ServerError::Unavailable(_)),
         };
         if !waiting || time::Instant::now() >= deadline || shutdown.is_cancelled() {
-            return answer
-                .map(|response| response.unwrap_or_else(|| try_again(request.request_id)))
-                .map_err(ApiError::from);
+            let response = match answer? {
+                Some(response) => response,
+                None if shutdown.is_cancelled() => try_again(request.request_id, None),
+                None => {
+                    // The request is still queued; failing to tell why only
+                    // leaves out the reason.
+                    let paused = paused(&service, &training, &headers, request.request_id)
+                        .await
+                        .unwrap_or_else(|report| {
+                            tracing::warn!(error = ?report, "cannot tell why a request waits");
+                            None
+                        });
+                    try_again(request.request_id, paused)
+                }
+            };
+            return Ok(response);
         }
         tokio::select! {
-            () = finished => {}
             () = training.changed() => {}
             () = shutdown.cancelled() => {}
             () = time::sleep_until(deadline) => {}
@@ -71,27 +86,49 @@ pub(crate) async fn retrieve(
     }
 }
 
-/// The answer for a finished request, or `None` while it is pending.
-/// Sampling results live in the memory of the server that took them;
-/// training results in the task log.
+/// The answer for a finished request, or `None` while it is pending. A
+/// sample's id tells which server holds it, which waits for it until
+/// `deadline`; training results are in the task log.
 async fn poll(
     service: &Sampling, training: &Training, headers: &HeaderMap, request: RequestId,
+    deadline: time::Instant,
 ) -> Result<Option<Response>, Report<ServerError>> {
     let org = extract::org(service, headers)?;
-    match service.retrieve(&org, request) {
-        Ok(result) => Ok(sampling::response(result)),
-        Err(report) if matches!(report.current_context(), ServerError::NotFound) => {
-            Ok(training::response(training.retrieve(&org, request).await?))
-        }
-        Err(report) => Err(report),
+    if request.sample_tag().is_some() {
+        let wait = deadline.saturating_duration_since(time::Instant::now());
+        return Ok(sampling::response(
+            service.retrieve(&org, request, wait).await?,
+        ));
     }
+    Ok(training::response(training.retrieve(&org, request).await?))
 }
 
-/// Tinker's answer for a request that is still queued; the SDK polls again.
-fn try_again(request: RequestId) -> Response {
-    (
-        StatusCode::REQUEST_TIMEOUT,
-        Json(json!({"type": "try_again", "request_id": request, "queue_state": "active"})),
-    )
-        .into_response()
+/// Why a pending request waits for capacity, if it does. Only training waits
+/// for one: a sample with no worker for its base fails at once.
+async fn paused(
+    service: &Sampling, training: &Training, headers: &HeaderMap, request: RequestId,
+) -> Result<Option<&'static str>, Report<ServerError>> {
+    if request.sample_tag().is_some() {
+        return Ok(None);
+    }
+    training
+        .paused(&extract::org(service, headers)?, request)
+        .await
+}
+
+/// Tinker's answer for a request that is still queued, with the reason when it
+/// waits for capacity; the SDK polls again, and logs a pause that lasts.
+fn try_again(request: RequestId, paused: Option<&str>) -> Response {
+    let body = match paused {
+        Some(reason) => {
+            json!({
+                "type": "try_again",
+                "request_id": request,
+                "queue_state": "paused_capacity",
+                "queue_state_reason": reason,
+            })
+        }
+        None => json!({"type": "try_again", "request_id": request, "queue_state": "active"}),
+    };
+    (StatusCode::REQUEST_TIMEOUT, Json(body)).into_response()
 }

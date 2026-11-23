@@ -3,6 +3,7 @@
 mod adapter;
 mod engine;
 mod error;
+mod gate;
 mod runtime;
 mod safetensors;
 mod service;

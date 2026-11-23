@@ -1,5 +1,6 @@
 //! Sweeps: every server tries each interval, and the one that takes the lock
-//! deletes expired tasks and checkpoints and the objects no row names.
+//! deletes the rows of dead servers, expired sessions, tasks, and
+//! checkpoints, and the objects no row names.
 
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +29,12 @@ async fn round(
         return Ok(());
     };
     let ttl = Duration::from_secs(config.result_ttl);
+    // Long past their last renewal, so a server that only paused records
+    // itself again first.
+    let servers = sweep
+        .delete_dead_servers(Duration::from_secs(600))
+        .await
+        .change_context(DATABASE)?;
     let tasks = sweep
         .delete_expired_tasks(ttl)
         .await
@@ -59,15 +66,20 @@ async fn round(
         .sweep(&referenced, before)
         .await
         .change_context(ServerError::Unavailable("object store unavailable"));
-    // After the objects, so that a checkpoint a load or a new model resolved
-    // just before keeps its files until the next round, which sees the row
-    // that names them. Even when deleting objects failed, so that one object
-    // the store keeps refusing cannot keep expired checkpoints forever.
+    // After the objects, so that a checkpoint a load or a new model resolved,
+    // or the save a sample resolved through a sampling session, just before
+    // keeps its files until the next round, which sees the row that names
+    // them. Even when deleting objects failed, so that one object the store
+    // keeps refusing cannot keep expired rows forever.
+    let sessions = sweep
+        .delete_expired_sessions()
+        .await
+        .change_context(DATABASE)?;
     let checkpoints = sweep
         .delete_expired_checkpoints()
         .await
         .change_context(DATABASE)?;
     let objects = objects?;
-    tracing::info!(tasks, checkpoints, objects, "swept");
+    tracing::info!(servers, sessions, tasks, checkpoints, objects, "swept");
     Ok(())
 }

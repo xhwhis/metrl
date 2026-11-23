@@ -1,3 +1,19 @@
+# A `cluster` server; each one adds its own peer address.
+x-server: &server
+  image: metrl-server
+  build: {context: ., target: server}
+  profiles: [cluster]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    rustfs-init:
+      condition: service_completed_successfully
+  environment: &server-env
+    METRL_DATABASE_URL: postgres://metrl@postgres:5432/metrl
+    METRL_GRPC_ADDR: 0.0.0.0:7581
+    METRL_OBJECT__ENDPOINT: http://rustfs:9000
+    METRL_OBJECT__SECRET_ACCESS_KEY: metrl-dev-secret
+
 services:
   postgres:
     image: postgres:18
@@ -27,7 +43,7 @@ services:
 
   rustfs-init:
     image: rustfs/rc:v0.1.36
-    profiles: [init]
+    profiles: [init, cluster]
     depends_on:
       rustfs:
         condition: service_healthy
@@ -36,6 +52,78 @@ services:
       - -c
       - rc alias set local http://rustfs:9000 metrl metrl-dev-secret &&
         rc bucket create local/metrl --ignore-existing
+
+  # The `cluster` profile (`just cluster`) builds this checkout and runs three
+  # servers behind a round-robin load balancer on 7580, with one mock worker,
+  # against the database and bucket above.
+  migrate:
+    <<: *server
+    command: [migrate]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  server-1:
+    <<: *server
+    environment:
+      <<: *server-env
+      METRL_PEER_ADDR: server-1:7581
+
+  server-2:
+    <<: *server
+    environment:
+      <<: *server-env
+      METRL_PEER_ADDR: server-2:7581
+
+  server-3:
+    <<: *server
+    environment:
+      <<: *server-env
+      METRL_PEER_ADDR: server-3:7581
+
+  worker:
+    image: metrl-worker
+    build: {context: ., target: worker}
+    profiles: [cluster]
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+    environment:
+      METRL_GRPC_ADDR: 0.0.0.0:7590
+      METRL_ADVERTISE_ADDR: worker:7590
+      METRL_SERVERS: http://server-1:7581,http://server-2:7581,http://server-3:7581
+      METRL_OBJECT__ENDPOINT: http://rustfs:9000
+      METRL_OBJECT__SECRET_ACCESS_KEY: metrl-dev-secret
+
+  # Tries another server when one refuses the connection, and stops sending to
+  # one whose view is stale.
+  balancer:
+    image: caddy:2.11
+    profiles: [cluster]
+    depends_on: [server-1, server-2, server-3]
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    ports: ["127.0.0.1:7580:7580"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7580/api/v1/healthz"]
+      interval: 2s
+      retries: 30
+
+configs:
+  caddyfile:
+    content: |
+      {
+        admin off
+      }
+      :7580 {
+        reverse_proxy server-1:7580 server-2:7580 server-3:7580 {
+          lb_policy round_robin
+          lb_try_duration 5s
+          health_uri /api/v1/healthz
+          health_interval 2s
+        }
+      }
 
 volumes:
   postgres:

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use config::{Config, Environment, File, FileFormat};
@@ -22,6 +23,10 @@ pub struct ConfigError {
 pub struct ServerConfig {
     pub http_addr: SocketAddr,
     pub grpc_addr: SocketAddr,
+    /// Address other servers dial for this one's peer service, on the gRPC
+    /// port; defaults to `grpc_addr`. Required when `grpc_addr` binds a
+    /// wildcard address such as `0.0.0.0`.
+    pub peer_addr: Option<String>,
     pub system_addr: SocketAddr,
     pub database_url: String,
     pub object: ObjectConfig,
@@ -49,6 +54,7 @@ impl fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("http_addr", &self.http_addr)
             .field("grpc_addr", &self.grpc_addr)
+            .field("peer_addr", &self.peer_addr)
             .field("system_addr", &self.system_addr)
             .field("object", &self.object)
             .field("sweep", &self.sweep)
@@ -65,6 +71,10 @@ pub struct WorkerConfig {
     /// Server gRPC endpoints, tried in order when registering.
     #[serde(deserialize_with = "comma_separated")]
     pub servers: Vec<String>,
+    /// Engine calls that run at once. The engine computes one call at a time,
+    /// so the rest wait here, where they are shared among their orgs by
+    /// weight, instead of in the engine's arrival order.
+    pub max_engine_calls: NonZeroUsize,
     pub engine: EngineConfig,
     pub bases: Vec<BaseConfig>,
     pub object: ObjectConfig,

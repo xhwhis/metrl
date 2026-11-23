@@ -34,6 +34,12 @@ pub struct Lease {
     pub source: Option<Load>,
 }
 
+impl Lease {
+    pub fn org(&self) -> &OrgId {
+        &self.org
+    }
+}
+
 /// A training checkpoint a trainer loads into a model.
 #[derive(Clone, Debug)]
 pub struct Load {
@@ -56,6 +62,8 @@ pub struct NewCheckpoint<'a> {
     pub id: RequestId,
     pub kind: CheckpointKind,
     pub name: Option<&'a str>,
+    /// An unnamed sampler save that inflight sampling sessions move to.
+    pub inflight: bool,
     /// Replaces the model's checkpoint of the same kind and name.
     pub overwrite: bool,
     pub prefix: &'a str,
@@ -65,11 +73,16 @@ pub struct NewCheckpoint<'a> {
 }
 
 impl Store {
-    /// Extends this server's leases by `ttl`, takes over every model whose
-    /// lease is free or expired, and returns every model it now owns.
+    /// Extends this server's leases by `ttl`, takes over the models handed to
+    /// it and the free or expired ones it ranks first for, and hands each
+    /// model it holds to the live server the model ranks first for. Returns
+    /// every model it now owns.
     pub async fn renew_leases(
         &self, server: ServerId, ttl: Duration,
     ) -> Result<Vec<Lease>, Report<MetaError>> {
+        // Chaos tests stand for a server that must never own a model, such as
+        // one whose view drops every commit and so would never see its tasks.
+        fail::fail_point!("lease_skip_renewals", |_| Ok(Vec::new()));
         let rows = self
             .client()
             .await?
@@ -80,6 +93,20 @@ impl Store {
             .await
             .change_context(MetaError::Query)?;
         rows.iter().map(lease).collect()
+    }
+
+    /// Ends this server's leases now, so each model moves at the next renewal
+    /// of the server it ranks first for instead of once its lease lapses.
+    pub async fn release_leases(&self, server: ServerId) -> Result<(), Report<MetaError>> {
+        store::bounded(async {
+            self.client()
+                .await?
+                .execute(include_str!("../sql/release_leases.sql"), &[&server.0])
+                .await
+                .change_context(MetaError::Query)
+                .map(|_| ())
+        })
+        .await
     }
 
     /// The last seq the model applied, or `None` when the model is not in the
@@ -170,6 +197,7 @@ impl Store {
                         &Json(checkpoint.user_metadata),
                         &view::kind_text(checkpoint.kind),
                         &checkpoint.overwrite,
+                        &checkpoint.inflight,
                     ],
                 )
                 .await

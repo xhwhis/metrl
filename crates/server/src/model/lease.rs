@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use metrl_meta::{Lease, Store, View};
 use metrl_types::{Generation, ModelId, ServerId};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::Workers;
 use crate::model::actor;
@@ -28,10 +29,12 @@ struct Actor {
     handle: JoinHandle<()>,
 }
 
-/// Renews this server's leases, takes over every model whose lease is free or
-/// expired, and runs one actor per owned model. Runs for the life of the
-/// process.
-pub async fn own_models(server: ServerId, store: Store, view: View, workers: Workers) {
+/// Renews this server's leases, takes over the models handed to it and the
+/// free or expired ones it ranks first for, and runs one actor per owned
+/// model. On `shutdown` it stops them and releases its leases.
+pub async fn own_models(
+    server: ServerId, store: Store, view: View, workers: Workers, shutdown: CancellationToken,
+) {
     let mut actors: HashMap<ModelId, Actor> = HashMap::new();
     let mut renewed: Option<Instant> = None;
     let mut interval = tokio::time::interval(RENEW_INTERVAL);
@@ -45,6 +48,7 @@ pub async fn own_models(server: ServerId, store: Store, view: View, workers: Wor
                 renewed = None;
                 continue;
             }
+            () = shutdown.cancelled() => break,
             _ = interval.tick() => {}
         }
         // An owner runs tasks only from a fresh view. Without one it lets its
@@ -77,6 +81,14 @@ pub async fn own_models(server: ServerId, store: Store, view: View, workers: Wor
             Ok(Err(report)) => tracing::warn!(error = ?report, "lease renewal failed"),
             Err(_) => tracing::warn!("lease renewal timed out"),
         }
+    }
+    for (_, actor) in actors.drain() {
+        actor.handle.abort();
+    }
+    // A write an actor sent before it stopped is fenced once the next owner
+    // takes over.
+    if let Err(report) = store.release_leases(server).await {
+        tracing::warn!(error = ?report, "cannot release leases; they lapse instead");
     }
 }
 

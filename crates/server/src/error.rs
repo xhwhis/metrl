@@ -12,8 +12,10 @@ pub enum ServerError {
     Expired,
     #[error("invalid API key")]
     Unauthorized,
-    #[error("capacity exhausted")]
-    Capacity,
+    /// A quota or a limit that clears once requests finish; the SDK retries
+    /// it.
+    #[error("capacity exhausted: {0}")]
+    Capacity(&'static str),
     #[error("unavailable: {0}")]
     Unavailable(&'static str),
     /// A failure a retry cannot get past, such as a deployment whose object

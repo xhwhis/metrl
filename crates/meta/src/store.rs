@@ -7,6 +7,7 @@ use tokio_postgres::NoTls;
 use tokio_postgres::types::Json;
 
 use crate::MetaError;
+use crate::view::Columns;
 
 /// Bounds every pool checkout. A link that freezes without a reset leaves
 /// connections that are open but never answer, so each checkout first runs
@@ -99,14 +100,55 @@ impl Store {
             .change_context(MetaError::Unavailable)
     }
 
-    /// Creates the schema in an empty database.
+    /// Creates the schema unless the database has it, so every replica of a
+    /// deployment can run this as it starts, at once. A database whose schema
+    /// is not this binary's, or carries no digest, fails; reset it instead,
+    /// as the schema is edited in place.
     pub async fn migrate(&self) -> Result<(), Report<MetaError>> {
-        self.client()
-            .await?
-            .batch_execute(include_str!("../sql/schema.sql"))
+        const SCHEMA: &str = include_str!("../sql/schema.sql");
+        let mut client = self.client().await?;
+        // One transaction, so a failure leaves the database empty, a schema
+        // always carries its digest, and the lock serializes every migrate.
+        let transaction = client
+            .transaction()
+            .await
+            .change_context(MetaError::Query)?;
+        transaction
+            .execute(include_str!("../sql/lock_migrate.sql"), &[])
+            .await
+            .change_context(MetaError::Query)?;
+        let row = transaction
+            .query_one(include_str!("../sql/select_schema_applied.sql"), &[&SCHEMA])
+            .await
+            .change_context(MetaError::Query)?;
+        match (
+            Columns::get::<bool>(&row, "applied")?,
+            Columns::get::<bool>(&row, "current")?,
+        ) {
+            (true, true) => return Ok(()),
+            (true, false) => {
+                return Err(Report::new(MetaError::Config).attach(
+                    "the database holds another schema; run `just db-reset` to recreate it",
+                ));
+            }
+            (false, _) => {}
+        }
+        // Hex, so it formats into the statement as is.
+        let digest: String = Columns::get(&row, "digest")?;
+        transaction
+            .batch_execute(SCHEMA)
             .await
             .change_context(MetaError::Query)
-            .attach("apply sql/schema.sql")
+            .attach("apply sql/schema.sql")?;
+        transaction
+            .batch_execute(&format!(
+                include_str!("../sql/set_schema_digest.sql"),
+                digest = digest
+            ))
+            .await
+            .change_context(MetaError::Query)
+            .attach("stamp the schema digest")?;
+        transaction.commit().await.change_context(MetaError::Query)
     }
 
     /// Creates the org if needed and stores the key's hash.

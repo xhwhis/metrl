@@ -10,7 +10,20 @@ corrupt state after another server takes over.
 
 - A model has one owner server, held by a 10s lease in Postgres, renewed every 3s and
   timed by Postgres `now()`. Each renewal is one statement that extends the server's
-  leases and takes every free or expired one.
+  leases and takes over the models handed to it and the free or expired ones it ranks
+  first for.
+- Placement is rendezvous hashing of the model id over the live rows in `servers`,
+  computed in that statement, so every server ranks against the same table. A free or
+  expired lease ranks the servers other than its last owner, which released it or
+  stopped renewing it, except that the last owner counts when it is the server
+  renewing: it is running, so a sole server takes its models back at once, and one
+  whose renewal stalled takes back those it ranks first for, unless the runner-up
+  renews first and hands them back. One free for longer than a TTL goes to any server,
+  since a server that crashed keeps a live row for up to 30s.
+- An owner hands a model that ranks another live server first by naming it in
+  `models.handoff_to`, and runs the model until that server's renewal takes the lease.
+  A target that never renews, being dead or stale, leaves the model where it is.
+- A server releases its leases on shutdown, so its models move at the next renewal.
 - A server that has not sent a renewal for 7s stops its model actors. A renewal sent
   before then gives up after 2s, so it lands before the lease it extends lapses.
 - Taking over increments `models.generation`. Generation is the only fencing token.
@@ -22,13 +35,20 @@ corrupt state after another server takes over.
 
 ## Alternatives
 
+- Ranking by each server's view of `servers`: views lag differently, and a crashed
+  server's row stays live long after its leases lapse, so owners would hand it models
+  it never takes.
+- Releasing a lease to hand a model over: the model has no owner until the target
+  renews, or for a whole TTL when the target is gone.
 - Worker-held leases: ownership belongs to the task log, which servers manage.
 - etcd or a consensus library for leader election: a second coordination plane (0002).
 - Lease time alone without fencing: a paused owner can still write after expiry.
 
 ## Consequences
 
-Failover takes up to one lease period. Every write path must carry and check the
-generation, and work rejected for an old generation is dropped silently. A commit that
-Postgres received before the fence can still land after it; the worker's kept response
-makes the new owner's repeat of that seq harmless.
+Failover takes up to one lease period after a crash and one renewal after a shutdown;
+a join moves only the models that rank the new server first, within two renewals. Every
+write path must carry and check the generation, and work rejected for an old generation
+is dropped silently. A commit that Postgres received before the fence can still land
+after it; the worker's kept response makes the new owner's repeat of that seq harmless.
+A handoff is a takeover like any other, so it relies on the same fencing.

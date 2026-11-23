@@ -1,6 +1,6 @@
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::{Json, Router, routing};
-use metrl_server::{Sampling, Training};
+use metrl_server::{Sampling, Sessions, Training};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -13,6 +13,7 @@ const MAX_BODY: usize = 256 << 20;
 #[derive(Clone)]
 struct Services {
     sampling: Sampling,
+    sessions: Sessions,
     training: Training,
     /// Cancelled when the server starts shutting down.
     shutdown: CancellationToken,
@@ -21,6 +22,12 @@ struct Services {
 impl FromRef<Services> for Sampling {
     fn from_ref(services: &Services) -> Self {
         services.sampling.clone()
+    }
+}
+
+impl FromRef<Services> for Sessions {
+    fn from_ref(services: &Services) -> Self {
+        services.sessions.clone()
     }
 }
 
@@ -46,7 +53,9 @@ async fn healthz(State(service): State<Sampling>) -> Result<Json<HealthResponse>
     Ok(Json(HealthResponse { status: "ok" }))
 }
 
-pub fn router(sampling: Sampling, training: Training, shutdown: CancellationToken) -> Router {
+pub fn router(
+    sampling: Sampling, sessions: Sessions, training: Training, shutdown: CancellationToken,
+) -> Router {
     let api = Router::new()
         .route("/healthz", routing::get(healthz))
         .route("/client/config", routing::post(sampling::config))
@@ -87,6 +96,7 @@ pub fn router(sampling: Sampling, training: Training, shutdown: CancellationToke
         .route("/retrieve_future", routing::post(futures::retrieve))
         .with_state(Services {
             sampling,
+            sessions,
             training,
             shutdown,
         });

@@ -28,7 +28,7 @@ impl IntoResponse for ApiError {
             ServerError::NotFound => StatusCode::NOT_FOUND,
             ServerError::Gone => StatusCode::GONE,
             ServerError::Unauthorized => StatusCode::UNAUTHORIZED,
-            ServerError::Capacity => {
+            ServerError::Capacity(_) => {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     [(header::RETRY_AFTER, "1")],

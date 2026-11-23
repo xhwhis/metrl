@@ -3,7 +3,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use error_stack::Report;
 use metrl_proto::worker::{self, SampleRequest};
-use metrl_server::{SampleResult, Sampling, ServerError};
+use metrl_server::{SampleResult, Sampling, ServerError, Sessions};
 use metrl_types::{Role, SamplerId, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,9 +19,9 @@ pub(crate) async fn config(_: Org) -> Json<Value> {
 }
 
 pub(crate) async fn create_session(
-    Org(org): Org, State(service): State<Sampling>,
+    Org(org): Org, State(sessions): State<Sessions>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = service.create_session(org)?;
+    let id = sessions.create(&org).await?;
     Ok(Json(json!({"session_id": id, "type": "create_session"})))
 }
 
@@ -31,9 +31,9 @@ pub(crate) struct Heartbeat {
 }
 
 pub(crate) async fn heartbeat(
-    Org(org): Org, State(service): State<Sampling>, ApiJson(request): ApiJson<Heartbeat>,
+    Org(org): Org, State(sessions): State<Sessions>, ApiJson(request): ApiJson<Heartbeat>,
 ) -> Result<Json<Value>, ApiError> {
-    service.heartbeat(&org, request.session_id)?;
+    sessions.heartbeat(&org, request.session_id).await?;
     Ok(Json(json!({})))
 }
 
@@ -62,12 +62,14 @@ pub(crate) async fn create_sampler(
         let base = request
             .base_model
             .ok_or_else(|| Report::new(ServerError::Invalid("base_model is required")))?;
-        service.create_sampler(
-            &org,
-            request.session_id,
-            request.sampling_session_seq_id,
-            &base,
-        )?
+        service
+            .create_sampler(
+                &org,
+                request.session_id,
+                request.sampling_session_seq_id,
+                &base,
+            )
+            .await?
     };
     Ok(Json(
         json!({"sampling_session_id": id, "type": "create_sampling_session"}),
@@ -258,6 +260,7 @@ pub(crate) async fn sample(
                 top_p: params.top_p,
                 stop,
                 prompt_logprobs: request.prompt_logprobs,
+                tenant: None,
             },
         )
         .await?;

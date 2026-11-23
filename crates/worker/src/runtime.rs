@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic::transport::server::TcpIncoming;
 
+use crate::gate::Gate;
 use crate::service::Worker;
 use crate::training::Training;
 use crate::{Sampler, Trainer, WorkerError};
@@ -47,10 +49,12 @@ pub struct Identity {
 
 /// Serves the worker gRPC API and keeps it registered until `shutdown` is
 /// cancelled. It then unregisters while still serving, so no server routes to
-/// a closed listener, and lets requests in flight finish.
+/// a closed listener, and lets requests in flight finish. At most
+/// `max_engine_calls` engine calls run at once; the rest wait, shared among
+/// their orgs by weight.
 pub async fn serve<S: Sampler, T: Trainer>(
-    identity: Identity, addr: SocketAddr, object: &ObjectConfig, sampler: S, trainer: T,
-    shutdown: CancellationToken,
+    identity: Identity, addr: SocketAddr, object: &ObjectConfig, max_engine_calls: NonZeroUsize,
+    sampler: S, trainer: T, shutdown: CancellationToken,
 ) -> Result<(), Report<WorkerError>> {
     use error_stack::ResultExt;
     use tracing::Instrument;
@@ -97,13 +101,15 @@ pub async fn serve<S: Sampler, T: Trainer>(
         )
         .instrument(tracing::info_span!("register")),
     );
+    let gate = Arc::new(Gate::new(max_engine_calls));
     let listening = tonic::transport::Server::builder()
         .add_service(WorkerServiceServer::new(Worker {
             id: identity.id,
             bases: identity.bases,
-            sampler,
-            training: Arc::new(Training::new(trainer, object.clone())),
+            sampler: Arc::new(sampler),
+            training: Arc::new(Training::new(trainer, object.clone(), Arc::clone(&gate))),
             object,
+            gate,
         }))
         .serve_with_incoming_shutdown(TcpIncoming::from(listener), unregistered.cancelled());
     let served = tokio::select! {

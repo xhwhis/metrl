@@ -73,6 +73,33 @@ impl Sweep {
         .await
     }
 
+    /// Deletes the rows of servers that stopped `after` past their last
+    /// renewal without deleting their own. Returns how many it deleted.
+    pub async fn delete_dead_servers(&self, after: Duration) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../sql/delete_dead_servers.sql"),
+                    &[&after.as_secs_f64()],
+                )
+                .await
+                .change_context(MetaError::Query)
+        })
+        .await
+    }
+
+    /// Deletes the sessions past their expiry, and their sampling sessions
+    /// with them. Returns how many sessions it deleted.
+    pub async fn delete_expired_sessions(&self) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(include_str!("../sql/delete_expired_sessions.sql"), &[])
+                .await
+                .change_context(MetaError::Query)
+        })
+        .await
+    }
+
     /// Deletes the checkpoints past their expiry. Returns how many it
     /// deleted.
     pub async fn delete_expired_checkpoints(&self) -> Result<u64, Report<MetaError>> {

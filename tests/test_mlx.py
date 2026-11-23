@@ -36,6 +36,7 @@ def worker_config(tmp_path: Path) -> Path:
             [
                 'grpc_addr = "127.0.0.1:7590"',
                 "servers = []",
+                "max_engine_calls = 4",
                 "[engine]",
                 'name = "mlx"',
                 "[object]",

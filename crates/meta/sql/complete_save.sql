@@ -12,11 +12,11 @@ WITH owner AS (
 ),
 inserted AS (
     INSERT INTO checkpoints (
-        id, org_id, model_id, seq, kind, name, prefix, base, base_revision,
+        id, org_id, model_id, seq, kind, name, inflight, prefix, base, base_revision,
         lora_rank, size_bytes, ttl_seconds, expires_at, user_metadata
     )
     SELECT
-        $7::uuid, $6::text, $1::text, $3::bigint, $13::text, $8::text, $9::text,
+        $7::uuid, $6::text, $1::text, $3::bigint, $13::text, $8::text, $15::boolean, $9::text,
         base, base_revision, lora_rank, $10::bigint, $11::bigint,
         now() + make_interval(secs => $11::bigint), $12::jsonb
     FROM owner

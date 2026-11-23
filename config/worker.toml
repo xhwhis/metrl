@@ -1,5 +1,6 @@
 grpc_addr = "127.0.0.1:7590"
 servers = ["http://127.0.0.1:7581"]
+max_engine_calls = 4
 
 [engine]
 name = "mock"

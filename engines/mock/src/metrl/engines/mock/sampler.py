@@ -4,6 +4,7 @@ import secrets
 from itertools import accumulate
 
 from metrl.engines.mock import lm
+from metrl.engines.mock.fault import Faults
 from metrl.worker import (
     Adapter,
     AdapterCache,
@@ -22,8 +23,9 @@ class Sampler:
     for a seed and change with the adapter. There is no tokenizer and no
     end-of-sequence token: only token-id stops end a sequence early."""
 
-    def __init__(self, compute: ComputeThread) -> None:
+    def __init__(self, compute: ComputeThread, faults: Faults) -> None:
         self._compute = compute
+        self._faults = faults
         self._adapters = AdapterCache[bytes](ADAPTERS)
 
     async def sample(
@@ -36,6 +38,7 @@ class Sampler:
         sampling_params: SamplingParams,
         include_prompt_logprobs: bool,
     ) -> SampleResponse:
+        await self._faults.before("sample")
         stop = sampling_params.stop or []
         if any(isinstance(token, str) for token in stop):
             raise ValueError("the mock engine has no tokenizer; stop must be token ids")

@@ -12,8 +12,10 @@ I/O for a result the SDK can resubmit.
 - Task inputs and fwd/bwd outputs go to the object store under `orgs/{org}/tasks/...`.
   Each generation writes its own `g{generation}/output.pb`, so a fenced owner's
   worker never overwrites the output the next owner records.
-- Sample results stay in the receiving server's memory with a 1h TTL and a byte cap.
-- Session heartbeats are kept in memory and flushed to Postgres every 30s.
+- Sample results stay in the receiving server's memory with a 1h TTL, at most 16384
+  and 1024 per org on each server; other servers read them through it.
+- Session heartbeats are kept in memory and flushed to Postgres every 30s; one for a
+  session a server does not hold in memory extends it at once.
 - Task results expire 1h after their outcome is recorded (`tasks.completed_at`), so a
   task that waited long is still readable for the full hour; then retrieving it or
   retrying its seq returns 400.

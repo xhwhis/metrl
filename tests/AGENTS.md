@@ -8,6 +8,9 @@ through the Tinker SDK.
   on macOS, and CI runs it on a macOS runner.
 - Each test gets its own Postgres database cloned from a template, and its own
   object store prefix.
+- A test that sets the `servers` fixture above 1 runs that many servers behind
+  `tests/balancer.py`, which sends each request to the next server, so state one
+  server keeps to itself shows up as a failure.
 - Chaos uses `fail` points in Rust (`failpoints` feature) and `METRL_MOCK_FAULT` in the
   mock engine. Assert on recovered results, not on logs. Randomized tests take the
   `seed` fixture; a failure's report prints `METRL_TEST_SEED`, which repeats the run.

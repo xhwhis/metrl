@@ -11,8 +11,10 @@ import string
 import subprocess
 import time
 import uuid
+from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,9 @@ async def train(client: tinker.ServiceClient, targets: list[int]) -> list[Any]:
     return [*trace, forward.loss_fn_outputs[0]["logprobs"].tolist()]
 
 
+# Behind a balancer, each call reaches the next of three servers, so a session
+# or model one server kept to itself would not be found.
+@pytest.mark.parametrize("servers", [3])
 def test_training_sdk_and_isolation(cluster: Cluster) -> None:
     alpha_key, beta_key = cluster.key("alpha"), cluster.key("beta")
     alpha = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
@@ -69,6 +74,83 @@ def test_training_sdk_and_isolation(cluster: Cluster) -> None:
     info = training.get_info()
     assert (info.model_data.model_name, info.model_data.tokenizer_id) == ("mock", "Qwen/Qwen3-0.6B")
     assert info.lora_rank == 4
+
+
+@dataclass(frozen=True, slots=True)
+class Owner:
+    server: str
+    # The gRPC address in that server's environment.
+    addr: str
+
+
+def owners(cluster: Cluster) -> dict[str, Owner]:
+    """Each model whose lease runs, and the server that holds it."""
+    rows = (row.split("|") for row in cluster.psql("model_owners").splitlines())
+    return {model: Owner(server, addr) for model, server, addr in rows}
+
+
+def addrs(owned: dict[str, Owner]) -> set[str]:
+    return {owner.addr for owner in owned.values()}
+
+
+# Every server ranks a model's live servers alike, so models spread over them.
+# A stopping server releases its models instead of letting their leases lapse,
+# and owners hand a joining server the models that rank it first; either way
+# the models keep their trainer state.
+@pytest.mark.parametrize("servers", [3])
+def test_models_spread_over_servers_and_follow_them(cluster: Cluster, tmp_path: Path) -> None:
+    client = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
+    stopped = cluster.env["METRL_GRPC_ADDR"]
+
+    async def step(models: list[tinker.TrainingClient]) -> list[Any]:
+        async def one(training: tinker.TrainingClient) -> list[Any]:
+            backward = training.forward_backward([datum([7, 11, 4, 9])], "cross_entropy")
+            applied = training.optim_step(ADAM)
+            output = await backward
+            return [output.loss_fn_outputs[0]["logprobs"].tolist(), (await applied).metrics]
+
+        traces = await asyncio.gather(*(one(training) for training in models))
+        assert all(trace == traces[0] for trace in traces), "a model that moved lost its state"
+        return traces[0]
+
+    async def run() -> None:
+        # A server ranks first for none of 30 models with chance 3·(2/3)^30.
+        models = await asyncio.gather(
+            *(
+                client.create_lora_training_client(base_model="mock", rank=8, seed=5)
+                for _ in range(30)
+            )
+        )
+        first = await step(models)
+        wait_for(
+            lambda: len(owned := owners(cluster)) == 30 and len(addrs(owned)) == 3,
+            "the models did not spread over the servers",
+        )
+
+        stopping = time.monotonic()
+        cluster.server.send_signal(signal.SIGTERM)
+        wait_for(
+            lambda: len(owned := owners(cluster)) == 30 and stopped not in addrs(owned),
+            "the stopped server's models found no other owner",
+        )
+        # A lease runs 10s past its last renewal, which came at most 3s before
+        # the signal.
+        assert time.monotonic() - stopping < 6, "the stopped server's models waited for its leases"
+        assert cluster.server.wait(timeout=10) == 0
+        second = await step(models)
+        assert second != first, "the second step must see the first step's update"
+
+        with ExitStack() as stack, (tmp_path / "joined.log").open("wb") as log:
+            spawn(stack, [SERVER], cluster.env, log)
+            wait_for(
+                lambda: stopped in addrs(owners(cluster)),
+                "no model moved to the joining server",
+                timeout=20,
+            )
+            third = await step(models)
+            assert third != second, "the third step must see the second step's update"
+
+    asyncio.run(run())
 
 
 def forward_backward(model: str, seq: int, loss_fn: types.LossFnType = "cross_entropy") -> bytes:
@@ -235,6 +317,17 @@ def test_restart_keeps_models_and_ends_long_polls(cluster: Cluster, tmp_path: Pa
             headers=alpha,
             content=forward_backward(created["model_id"], 2),
         ).json()["request_id"]
+        # With a trainer the model waits for its seqs as `active`, which every
+        # 408 that `result` reads checks; without one it waits for capacity.
+        cluster.worker.terminate()
+        assert cluster.worker.wait(timeout=30) == 0, "the trainer must unregister and stop"
+        held = client.post("/api/v1/retrieve_future", headers=alpha, json={"request_id": pending})
+        assert held.json() == {
+            "type": "try_again",
+            "request_id": pending,
+            "queue_state": "paused_capacity",
+            "queue_state_reason": "no registered worker trains this revision of the model's base",
+        }
         with ThreadPoolExecutor(1) as pool:
             held = pool.submit(
                 client.post,
@@ -250,7 +343,8 @@ def test_restart_keeps_models_and_ends_long_polls(cluster: Cluster, tmp_path: Pa
             assert cluster.server.wait(timeout=10) == 0
         assert time.monotonic() - stopping < 5, "shutdown waited for a held retrieve_future"
 
-        # The restarted server never saw the session, so only Postgres knows the model.
+        # The restarted server holds nothing in memory; Postgres answers for the
+        # session and the model.
         with ExitStack() as stack, (tmp_path / "restarted.log").open("wb") as log:
             spawn(stack, [SERVER], cluster.env, log)
 
@@ -434,6 +528,110 @@ def test_random_trainer_kills_leave_every_result_as_without_them(
                 assert outcomes[org] == expected[org][: stretch.stop - 1], (
                     f"{org}'s results diverged after the trainer died at seq {kill}"
                 )
+
+
+# How long the trainer holds every sample and forward-backward pass, so a kill
+# lands while some are in flight.
+HOLD = 0.5
+
+
+@pytest.mark.parametrize("mock_fault", [f"delay:sample:*:{HOLD},delay:forward_backward:*:{HOLD}"])
+@pytest.mark.parametrize("servers", [3])
+def test_random_owner_kills_leave_every_result_as_without_them(
+    cluster: Cluster, tmp_path: Path, seed: int
+) -> None:
+    """While two orgs train and sample through three servers, the server that
+    owns one org's model is killed at a random moment of three random rounds, and
+    another process starts at its address. The next owner gets the trainer's kept
+    results instead of running a pass twice, the SDK samples again for the samples
+    the killed server held, and every result, samples included, matches runs
+    without kills bit for bit."""
+    rng = random.Random(seed)
+    rounds = 5
+    # Different seeds and data, so a task applied to the other org's model would show.
+    orgs = {"alpha": (5, [7, 11, 4, 9]), "beta": (6, [3, 3, 8, 1])}
+    clients = {
+        org: tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key(org)) for org in orgs
+    }
+    chosen = rng.sample([(org, number) for org in orgs for number in range(rounds)], 3)
+    # How long after its round's calls each kill comes.
+    kills = {kill: rng.uniform(0, 2 * HOLD) for kill in chosen}
+    grpc_addrs = [env["METRL_GRPC_ADDR"] for env in cluster.server_envs]
+    servers = list(cluster.servers)
+    replacements = itertools.count()
+    # A killed server's leases run for up to 10s more, and its replacement
+    # listens at its address, so the owner is found by server id. A model can
+    # wait one more lease period when it ranks first for a server killed
+    # earlier, whose row still reads as live.
+    killed: set[str] = set()
+
+    def replace_owner(stack: ExitStack, model: str) -> None:
+        """Kills the server that owns `model` and starts another at its address."""
+        owned: dict[str, Owner] = {}
+
+        def found() -> bool:
+            owned.update(owners(cluster))
+            return model in owned and owned[model].server not in killed
+
+        wait_for(found, f"model {model} has no live owner", timeout=30)
+        killed.add(owned[model].server)
+        index = grpc_addrs.index(owned[model].addr)
+        servers[index].kill()
+        assert servers[index].wait() == -signal.SIGKILL, "the owner exited before the kill"
+        log = tmp_path / f"replacement-{next(replacements)}.log"
+        servers[index] = spawn(
+            stack, [SERVER], cluster.server_envs[index], stack.enter_context(log.open("wb"))
+        )
+
+    async def clocked[T](awaitable: Awaitable[T]) -> tuple[T, float]:
+        """The awaitable's value, and when it arrived."""
+        return await awaitable, time.monotonic()
+
+    async def run(org: str, stack: ExitStack | None, killing: asyncio.Lock) -> list[Any]:
+        """Rounds of save, sample, and train; with `stack`, kills owners as chosen."""
+        model_seed, targets = orgs[org]
+        training = await clients[org].create_lora_training_client(
+            base_model="mock", rank=8, seed=model_seed
+        )
+        prompt = tinker.ModelInput.from_ints(PROMPT)
+        trace: list[Any] = []
+        for number in range(rounds):
+            sampler = await training.save_weights_and_get_sampling_client()
+            begun = time.monotonic()
+            samples = asyncio.gather(
+                *(
+                    sampler.sample(prompt, 1, tinker.SamplingParams(max_tokens=6, seed=n))
+                    for n in range(4)
+                )
+            )
+            backward = training.forward_backward([datum(targets)], "cross_entropy")
+            step = training.optim_step(ADAM)
+            if stack is not None and (after := kills.get((org, number))) is not None:
+                await asyncio.sleep(after)
+                async with killing:
+                    await asyncio.to_thread(replace_owner, stack, training.model_id)
+            (sampled, sampled_at), (output, passed_at) = await asyncio.gather(
+                clocked(samples), clocked(backward)
+            )
+            assert min(sampled_at, passed_at) - begun >= HOLD, "the trainer held no call"
+            trace += [
+                [result.sequences[0].tokens for result in sampled],
+                output.loss_fn_outputs[0]["logprobs"].tolist(),
+                output.metrics,
+                (await step).metrics,
+            ]
+        return trace
+
+    async def main() -> None:
+        killing = asyncio.Lock()
+        expected = {org: await run(org, None, killing) for org in orgs}
+        assert expected["alpha"] != expected["beta"], "the orgs' models must train apart"
+        with ExitStack() as stack:
+            traces = await asyncio.gather(*(run(org, stack, killing) for org in orgs))
+        for org, trace in zip(orgs, traces, strict=True):
+            assert trace == expected[org], f"{org}'s results diverged with owner kills at {kills}"
+
+    asyncio.run(main())
 
 
 def stored(root: Path) -> set[tuple[str, str, str]]:
@@ -768,6 +966,25 @@ def test_sampler_saves_sdk_and_isolation(cluster: Cluster) -> None:
         step_2 = await ours.save_weights_and_get_sampling_client()
         assert await tokens(step_2) != step_1, "a later checkpoint must sample its own weights"
 
+        # Inflight sessions of one model move to its newest inflight save;
+        # other models' saves and snapshots stay as they were.
+        first = await ours.save_weights_and_get_sampling_client(kind="inflight")
+        their_first = await theirs.save_weights_and_get_sampling_client(kind="inflight")
+        assert await tokens(first) == await tokens(step_2), "an inflight save samples its weights"
+        await step(ours)
+        step_3 = await tokens(await ours.save_weights_and_get_sampling_client(kind="inflight"))
+        await step(ours)
+        newest = await tokens(await ours.save_weights_and_get_sampling_client(kind="inflight"))
+        assert newest != step_3, "each step must change what the model samples"
+        deadline = time.monotonic() + 30
+        while await tokens(first) != newest:
+            if time.monotonic() > deadline:
+                pytest.fail("an inflight session never moved to its model's newest save")
+            await asyncio.sleep(0.05)
+        assert await tokens(step_2) != newest, "a snapshot session moved with inflight saves"
+        assert await tokens(unnamed) == step_1, "a snapshot session moved with inflight saves"
+        assert await tokens(their_first) == step_1, "another model's inflight saves moved it"
+
     asyncio.run(run())
 
 
@@ -792,6 +1009,7 @@ def test_sampler_save_routes(cluster: Cluster) -> None:
             # Below the table's check, which would fail the commit forever.
             {"path": "a", "ttl_seconds": 60},
             {"path": "a", "kind": "inflight"},
+            {"sampling_session_seq_id": 0, "kind": "streaming"},
         ):
             assert save(alpha, 3, **invalid).status_code == 400, invalid
         named = {"path": "step-2", "ttl_seconds": 3600, "user_metadata": {"step": "2"}}
@@ -812,6 +1030,21 @@ def test_sampler_save_routes(cluster: Cluster) -> None:
             "sampling_session_id": unnamed,
             "type": "save_weights_for_sampler",
         }
+        # A sample's retry gets its request even once its inflight session has
+        # moved to a later save.
+        inflight = save(alpha, 6, sampling_session_seq_id=1, kind="inflight").json()["request_id"]
+        outcome(client, alpha, inflight)
+        retried = sample(client, alpha, inflight).json()
+        later = save(alpha, 7, sampling_session_seq_id=2, kind="inflight").json()["request_id"]
+        outcome(client, alpha, later)
+        lsn = cluster.psql("wal_insert_lsn")
+        wait_for(
+            lambda: cluster.psql("slot_confirmed", lsn=lsn) == "t",
+            "the server never applied the later inflight save",
+        )
+        assert sample(client, alpha, inflight).json() == retried, (
+            "a sample retried after its session moved must return its request"
+        )
 
         def sampler(headers: dict[str, str], seq: int, model_path: str) -> httpx.Response:
             sampler_session = sessions[headers["x-api-key"]]
@@ -928,6 +1161,7 @@ async def resumed(client: tinker.ServiceClient, seed: int) -> list[float]:
     return hashes
 
 
+@pytest.mark.parametrize("servers", [3])
 def test_training_saves_sdk_and_isolation(cluster: Cluster) -> None:
     alpha = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
     beta = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("beta"))
@@ -1103,6 +1337,105 @@ def test_training_save_routes(cluster: Cluster) -> None:
         assert post("weights_info", beta, tinker_path=path).status_code == 404
         assert post("weights_info", alpha, tinker_path=missing).status_code == 404
         assert post("weights_info", alpha, tinker_path="ckpt").status_code == 400
+
+
+@pytest.mark.parametrize("mock_fault", ["delay:sample:*:1"])
+def test_org_quotas_answer_429_until_usage_drops(cluster: Cluster) -> None:
+    """An org's quotas bound its models with a live session, each model's
+    pending tasks, and its samples in flight. Past one a request answers 429,
+    which the SDK retries, until the usage drops; another org is held only to
+    its own."""
+    quotas = ["--max-models", "2", "--max-pending-per-model", "3", "--max-sampling-inflight", "2"]
+    subprocess.run(
+        [SERVER, "org", "set-quotas", "--org", "alpha", *quotas], env=cluster.env, check=True
+    )
+    # Created after the quotas, so a server that has the key has them too.
+    alpha = {"x-api-key": cluster.key("alpha")}
+    beta = {"x-api-key": cluster.key("beta")}
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+
+        def session(headers: dict[str, str]) -> str:
+            return client.post("/api/v1/create_session", headers=headers).json()["session_id"]
+
+        def model(headers: dict[str, str], session: str, index: int) -> httpx.Response:
+            body = {
+                "session_id": session,
+                "model_seq_id": index,
+                "base_model": "mock",
+                "lora_config": {"rank": 8},
+            }
+            return client.post("/api/v1/create_model", headers=headers, json=body)
+
+        def step(headers: dict[str, str], model: str, seq: int) -> int:
+            body = {"model_id": model, "seq_id": seq, "adam_params": ADAM.model_dump()}
+            return client.post("/api/v1/optim_step", headers=headers, json=body).status_code
+
+        def sampler(headers: dict[str, str], session: str) -> str:
+            body = {"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"}
+            created = client.post("/api/v1/create_sampling_session", headers=headers, json=body)
+            return created.json()["sampling_session_id"]
+
+        def sample(headers: dict[str, str], sampler: str, seq: int) -> httpx.Response:
+            body = {
+                "sampling_session_id": sampler,
+                "seq_id": seq,
+                "num_samples": 1,
+                "prompt": {"chunks": [{"type": "encoded_text", "tokens": [2, 7, 11]}]},
+                "sampling_params": {
+                    "max_tokens": 4,
+                    "seed": 3,
+                    "temperature": 1,
+                    "top_k": -1,
+                    "top_p": 1,
+                },
+            }
+            return client.post("/api/v1/asample", headers=headers, json=body)
+
+        first, theirs = session(alpha), session(beta)
+        ours = [model(alpha, first, index) for index in range(2)]
+        assert [response.status_code for response in ours] == [200, 200]
+        over = model(alpha, first, 2)
+        assert over.status_code == 429, over.text
+        assert over.headers["retry-after"] == "1"
+        assert model(alpha, first, 0).json() == ours[0].json(), (
+            "a retry must not count against max_models"
+        )
+        others = [model(beta, theirs, index) for index in range(3)]
+        assert all(response.status_code == 200 for response in others), (
+            "another org's models counted against its limit"
+        )
+        cluster.psql("expire_session", session=first)
+        assert model(alpha, session(alpha), 0).status_code == 200, (
+            "models whose session expired still counted against max_models"
+        )
+
+        # Seq 1 is missing, so every later task waits for it.
+        waiting = ours[0].json()["model_id"]
+        assert [step(alpha, waiting, seq) for seq in (2, 3, 4)] == [200] * 3
+        # The limit counts the pending tasks in the server's view.
+        lsn = cluster.psql("wal_insert_lsn")
+        wait_for(
+            lambda: cluster.psql("slot_confirmed", lsn=lsn) == "t",
+            "the server never applied the pending tasks",
+        )
+        assert step(alpha, waiting, 5) == 429
+        their_waiting = others[0].json()["model_id"]
+        assert [step(beta, their_waiting, seq) for seq in (2, 3, 4, 5)] == [200] * 4, (
+            "another org's model is held to the default of 64 pending tasks"
+        )
+
+        # Each sample holds the trainer for a second. The other org's sample
+        # runs first, so counting every org's samples would refuse ours.
+        assert sample(beta, sampler(beta, theirs), 0).status_code == 200
+        ours_sampler = sampler(alpha, session(alpha))
+        running = [sample(alpha, ours_sampler, seq) for seq in range(2)]
+        assert [response.status_code for response in running] == [200, 200], running[1].text
+        assert sample(alpha, ours_sampler, 2).status_code == 429
+        for response in running:
+            assert result(client, alpha, response.json()["request_id"]).status_code == 200
+        assert sample(alpha, ours_sampler, 2).status_code == 200, (
+            "finished samples still counted against max_sampling_inflight"
+        )
 
 
 def test_storage_limit_fails_saves_until_checkpoints_are_deleted(cluster: Cluster) -> None:
@@ -1293,14 +1626,14 @@ def test_server_whose_view_lags_answers_from_postgres(cluster: Cluster, tmp_path
         "METRL_HTTP_ADDR": f"127.0.0.1:{http}",
         "METRL_GRPC_ADDR": f"127.0.0.1:{grpc}",
         "METRL_SYSTEM_ADDR": f"127.0.0.1:{system}",
-        "FAILPOINTS": "cdc_skip_commits=return",
+        # It takes no lease, so the model stays with the first server even when
+        # it ranks the lagging one first.
+        "FAILPOINTS": "cdc_skip_commits=return;lease_skip_renewals=return",
     }
     with ExitStack() as stack:
         owner = stack.enter_context(httpx.Client(base_url=cluster.url, timeout=30))
         session = owner.post("/api/v1/create_session", headers=alpha).json()["session_id"]
         model = create(owner, alpha, session, 0)
-        # A finished task means the first server holds the model's lease, so the
-        # lagging server never runs it.
         outcome(owner, alpha, submit(owner, alpha, model, 1))
         spawn(stack, [SERVER], lagging_env, stack.enter_context((tmp_path / "lag.log").open("wb")))
         lagging = stack.enter_context(httpx.Client(base_url=f"http://127.0.0.1:{http}", timeout=30))

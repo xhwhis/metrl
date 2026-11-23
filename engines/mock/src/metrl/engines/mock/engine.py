@@ -27,5 +27,5 @@ async def load(
             for base in bases
         ],
         trainer=Trainer(compute, faults),
-        sampler=Sampler(compute),
+        sampler=Sampler(compute, faults),
     )

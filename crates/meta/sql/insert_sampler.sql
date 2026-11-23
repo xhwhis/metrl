@@ -1,0 +1,16 @@
+-- Creates a sampling session unless its session already has one at the seq,
+-- or the org already holds `$11` on live sessions. Sampling sessions created
+-- at once may pass the limit together.
+INSERT INTO samplers (
+    id, session_id, org_id, seq, base, base_revision,
+    checkpoint_id, checkpoint_model, checkpoint_name, checkpoint_prefix
+)
+SELECT
+    $1::uuid, $2::uuid, $3::text, $4::bigint, $5::text, $6::text,
+    $7::uuid, $8::text, $9::text, $10::text
+WHERE (
+    SELECT count(*) FROM samplers s
+    JOIN sessions p ON p.id = s.session_id
+    WHERE s.org_id = $3 AND p.expires_at > now()
+) < $11::bigint
+ON CONFLICT (session_id, seq) DO NOTHING
