@@ -7,17 +7,25 @@ use metrl_types::{Model, ModelId, OrgId, RequestId, Source};
 use crate::view::{self, Columns};
 use crate::{MetaError, Store};
 
+/// What creating a model came to.
+pub enum Created {
+    /// The model that holds the id: this call's, or an earlier call's.
+    Model(Box<Model>),
+    /// No model of the org holds the id, and the org's models with a live
+    /// session reach its `max_models`.
+    AtLimit,
+    /// No model of the org holds the id, and its session ended.
+    SessionEnded,
+}
+
 impl Store {
-    /// Creates the model unless a call with the same id already did, and
-    /// returns the model that holds the id. `None` when another org's does,
-    /// or when none does and the org's models with a live session reach its
-    /// `max_models`.
-    pub async fn create_model(&self, model: &Model) -> Result<Option<Model>, Report<MetaError>> {
+    /// Creates the model unless a call with the same id already did.
+    pub async fn create_model(&self, model: &Model) -> Result<Created, Report<MetaError>> {
         let client = self.client().await?;
         let id = model.id.to_string();
         let source = model.source.as_ref();
-        client
-            .execute(
+        let row = client
+            .query_one(
                 include_str!("../sql/create_model.sql"),
                 &[
                     &id,
@@ -37,9 +45,10 @@ impl Store {
             )
             .await
             .change_context(MetaError::Query)?;
+        let live: bool = Columns::get(&row, "live")?;
         // A separate statement, so its snapshot includes a concurrent insert
         // that the conflict waited for.
-        client
+        let created = client
             .query_opt(
                 include_str!("../sql/select_model.sql"),
                 &[&id, &model.org.0],
@@ -48,7 +57,12 @@ impl Store {
             .change_context(MetaError::Query)?
             .as_ref()
             .map(self::model)
-            .transpose()
+            .transpose()?;
+        Ok(match created {
+            Some(model) => Created::Model(Box::new(model)),
+            None if live => Created::AtLimit,
+            None => Created::SessionEnded,
+        })
     }
 
     pub async fn model(

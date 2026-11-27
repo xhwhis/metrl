@@ -10,6 +10,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+mod heap;
+
 #[derive(Debug, thiserror::Error)]
 #[error("metrl-server failed")]
 struct ServerError;
@@ -27,6 +30,9 @@ struct Args {
 enum Command {
     /// Serve the API (default).
     Serve,
+    /// Exit nonzero unless this server answers `/healthz` on its system port;
+    /// the image's health check.
+    Health,
     /// Create the schema unless the database already has it; fail if it
     /// holds another.
     Migrate,
@@ -102,6 +108,22 @@ async fn bind(addr: SocketAddr) -> Result<TcpListener, Report<ServerError>> {
         .attach_with(|| format!("bind {addr}"))
 }
 
+/// Checks that other servers can dial this one's peer service: at
+/// `peer_addr` when it is set, or else at `grpc_addr`, which then must not be
+/// a wildcard address, since they dial it from their own hosts.
+fn check_peer_addr(config: &ServerConfig) -> Result<(), Report<ServerError>> {
+    match &config.peer_addr {
+        Some(addr) => dialable(addr),
+        None if config.grpc_addr.ip().is_unspecified() => {
+            Err(Report::new(ServerError).attach(format!(
+                "grpc_addr {} is a wildcard address; set peer_addr",
+                config.grpc_addr
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Checks that other servers can dial `addr` as they do, as the authority of
 /// `http://{addr}`: exactly `host:port`, and a host that is not a wildcard
 /// address, which every host resolves to itself.
@@ -153,6 +175,7 @@ async fn serve_grpc(
     let addr = listener.local_addr().change_context(ServerError)?;
     tracing::info!(%addr, "listening");
     tonic::transport::Server::builder()
+        .trace_fn(metrl_telemetry::trace::grpc_span)
         .add_service(metrl_server::registration(store, addr))
         .add_service(metrl_server::peer_service(sampling, shutdown.clone()))
         .serve_with_incoming_shutdown(
@@ -166,24 +189,16 @@ async fn serve_grpc(
 
 async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Report<ServerError>> {
     use tracing::Instrument;
-    let system = metrl_telemetry::init().change_context(ServerError)?;
+    let server = ServerId(Uuid::now_v7());
+    let telemetry = metrl_telemetry::init("metrl-server", &server.0.to_string(), &config.telemetry)
+        .change_context(ServerError)?;
+    metrl_telemetry::metric::zero_server_counters();
     // Only a `failpoints` build reads `FAILPOINTS`. The configuration lasts
     // as long as the process, so its guard is never dropped.
     if fail::has_failpoints() {
         std::mem::forget(fail::FailScenario::setup());
     }
-    let server = ServerId(Uuid::now_v7());
-    match &config.peer_addr {
-        Some(addr) => dialable(addr)?,
-        // Other servers dial it from their own hosts.
-        None if config.grpc_addr.ip().is_unspecified() => {
-            return Err(Report::new(ServerError).attach(format!(
-                "grpc_addr {} is a wildcard address; set peer_addr",
-                config.grpc_addr
-            )));
-        }
-        None => {}
-    }
+    check_peer_addr(&config)?;
     let mut cdc = metrl_meta::follow(store.clone(), server);
     cdc.ready().await;
     let view = cdc.view();
@@ -239,33 +254,56 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     let tag = metrl_server::join(&store, server, &peer_addr)
         .await
         .change_context(ServerError)?;
-    let sampling = metrl_server::Sampling::new(view, workers, store.clone(), sessions.clone(), tag);
+    let sampling =
+        metrl_server::Sampling::new(view.clone(), workers, store.clone(), sessions.clone(), tag);
+    // Samples the view's CDC lag and the held samples, which no request path
+    // reports on a schedule.
+    tokio::spawn(
+        metrl_server::observe(view, sampling.clone(), shutdown.clone())
+            .instrument(tracing::info_span!("observe", server_id = %server.0)),
+    );
     let router = metrl_api::router(sampling.clone(), sessions, training, shutdown.clone());
-    tokio::try_join!(
+    let system_router = telemetry.router.clone();
+    #[cfg(target_os = "linux")]
+    let system_router = system_router.merge(heap::router());
+    // Stopped only once the rest has drained, so health checks and scrapes
+    // answer while the server shuts down.
+    let system_stop = CancellationToken::new();
+    let (rest, system) = tokio::join!(
         async {
-            metrl_utils::shutdown_signal().await;
-            shutdown.cancel();
-            Ok::<(), Report<ServerError>>(())
+            let rest = tokio::try_join!(
+                async {
+                    metrl_utils::shutdown_signal().await;
+                    shutdown.cancel();
+                    Ok::<(), Report<ServerError>>(())
+                },
+                async {
+                    // Releases this server's leases once shutdown starts, so
+                    // its models move within a renewal instead of once the
+                    // leases lapse.
+                    models.await;
+                    Ok(())
+                },
+                async {
+                    // Deleted once shutdown starts, so other servers answer 410
+                    // for this one's samples instead of waiting for its row to
+                    // lapse.
+                    metrl_server::stay(store.clone(), server, tag, peer_addr, shutdown.clone())
+                        .instrument(tracing::info_span!("membership", server_id = %server.0))
+                        .await;
+                    Ok(())
+                },
+                serve_http(http, router, shutdown.clone()),
+                serve_grpc(grpc, store.clone(), sampling, shutdown.clone()),
+            );
+            system_stop.cancel();
+            rest
         },
-        async {
-            // Releases this server's leases once shutdown starts, so its
-            // models move within a renewal instead of once the leases lapse.
-            models.await;
-            Ok(())
-        },
-        async {
-            // Deleted once shutdown starts, so other servers answer 410 for
-            // this one's samples instead of waiting for its row to lapse.
-            metrl_server::stay(store.clone(), server, tag, peer_addr, shutdown.clone())
-                .instrument(tracing::info_span!("membership", server_id = %server.0))
-                .await;
-            Ok(())
-        },
-        serve_http(http, router, shutdown.clone()),
-        serve_grpc(grpc, store.clone(), sampling, shutdown.clone()),
-        serve_http(system_listener, system, shutdown.clone()),
-    )?;
-    Ok(())
+        serve_http(system_listener, system_router, system_stop.clone()),
+    );
+    telemetry.flush().await;
+    rest?;
+    system
 }
 
 fn new_key() -> Result<String, Report<ServerError>> {
@@ -283,16 +321,22 @@ fn new_key() -> Result<String, Report<ServerError>> {
 async fn main() -> Result<(), Report<ServerError>> {
     let args = Args::parse();
     let config: ServerConfig = metrl_config::load(&args.config).change_context(ServerError)?;
-    let store = metrl_meta::connect(&config.database_url).change_context(ServerError)?;
+    // Not for the health probe, which a database_url it cannot use must not
+    // fail.
+    let store = || metrl_meta::connect(&config.database_url).change_context(ServerError);
     match args.command.unwrap_or(Command::Serve) {
-        Command::Serve => serve(config, store).await,
-        Command::Migrate => store.migrate().await.change_context(ServerError),
+        Command::Serve => {
+            let store = store()?;
+            serve(config, store).await
+        }
+        Command::Health => metrl_telemetry::probe(config.system_addr).change_context(ServerError),
+        Command::Migrate => store()?.migrate().await.change_context(ServerError),
         Command::Key {
             command: KeyCommand::Create { org },
         } => {
             let key = new_key()?;
             let org = OrgId(org);
-            store
+            store()?
                 .create_api_key(&org, KeyHash::of(&key))
                 .await
                 .change_context(ServerError)
@@ -304,7 +348,7 @@ async fn main() -> Result<(), Report<ServerError>> {
             command: OrgCommand::SetStorageLimit { org, max_bytes },
         } => {
             let org = OrgId(org);
-            store
+            store()?
                 .set_storage_limit(&org, max_bytes)
                 .await
                 .change_context(ServerError)
@@ -327,7 +371,7 @@ async fn main() -> Result<(), Report<ServerError>> {
                 max_pending_per_model,
                 max_sampling_inflight,
             };
-            store
+            store()?
                 .set_quotas(&org, quotas)
                 .await
                 .change_context(ServerError)

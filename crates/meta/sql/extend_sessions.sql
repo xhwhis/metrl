@@ -4,5 +4,7 @@
 UPDATE sessions
 SET expires_at = now() + make_interval(secs => $3::double precision)
 WHERE (id, org_id) IN (SELECT * FROM unnest($1::uuid[], $2::text[]))
-    AND expires_at > now()
+    -- The time at the check, not at the statement's start, so an
+    -- extension that waited for a finish on the row sees it ended.
+    AND expires_at > clock_timestamp()
 RETURNING id

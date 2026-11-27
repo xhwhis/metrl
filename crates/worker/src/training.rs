@@ -10,9 +10,10 @@ use error_stack::Report;
 use metrl_object::ObjectError;
 use metrl_proto::worker::{
     self, BindRequest, CheckpointRequest, ExecuteRequest, ExecuteResponse, ForwardBackwardDone,
-    LoadStateDone, OptimStepDone, SaveStateDone, SaveWeightsForSamplerDone, TaskFailed,
-    execute_request, execute_response,
+    LoadStateDone, OptimStepDone, ReleaseRequest, SaveStateDone, SaveWeightsForSamplerDone,
+    TaskFailed, execute_request, execute_response,
 };
+use metrl_telemetry::metric;
 use metrl_types::{AdamParams, Generation, ModelId, Seq};
 use parking_lot::Mutex;
 
@@ -26,6 +27,9 @@ use crate::{Trainer, WorkerError, adapter, state, tinker};
 /// held until it returns and a retry finds its response.
 const SLOT_WAIT: Duration = Duration::from_secs(25);
 
+type Slot = Arc<tokio::sync::Mutex<Option<Bound>>>;
+type Slots = Mutex<HashMap<ModelId, Slot>>;
+
 pub(crate) struct Training<T> {
     trainer: T,
     object: metrl_object::Store,
@@ -33,8 +37,72 @@ pub(crate) struct Training<T> {
     /// holds a place while it waits for a slot or for the object store.
     gate: Arc<Gate>,
     /// The outer lock only finds a model's slot; the slot's own lock is held
-    /// across engine calls.
-    models: Mutex<HashMap<ModelId, Arc<tokio::sync::Mutex<Option<Bound>>>>>,
+    /// across engine calls. A slot stays while it holds state or a call waits
+    /// for it.
+    models: Slots,
+}
+
+/// Drops `slot` under the map lock and removes the model's entry when no other
+/// call holds `slot` and it holds no state. Dropping the caller's handle under
+/// the lock guarantees the last caller to leave sees `strong_count == 1`.
+fn prune(models: &Slots, model: ModelId, slot: Slot) {
+    let mut models = models.lock();
+    let ptr = Arc::as_ptr(&slot);
+    drop(slot);
+    let empty = models.get(&model).is_some_and(|entry| {
+        Arc::as_ptr(entry) == ptr
+            && Arc::strong_count(entry) == 1
+            && entry.try_lock().is_ok_and(|guard| guard.is_none())
+    });
+    if empty {
+        models.remove(&model);
+        metrics::gauge!(metric::TRAINER_MODELS).set(models.len() as f64);
+    }
+}
+
+/// A model's slot, held by one call. Dropping it drops the slot too once it
+/// holds no state and no other call waits for it.
+struct Held<'a> {
+    models: &'a Slots,
+    model: ModelId,
+    /// `Some` until [`Drop`] releases it before checking whether the slot is
+    /// empty and unshared.
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<Bound>>>,
+}
+
+impl Held<'_> {
+    fn state(&mut self) -> &mut Option<Bound> {
+        self.guard.as_mut().expect("held until Drop")
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        // Even a call that leaves state behind prunes: a guard frees the lock
+        // before its handle, so a Release that took the lock in between may
+        // still have counted that handle and left the slot behind.
+        let slot = Arc::clone(tokio::sync::OwnedMutexGuard::mutex(&guard));
+        drop(guard);
+        prune(self.models, self.model, slot);
+    }
+}
+
+/// Removes an empty, unshared slot if `hold` times out or is cancelled.
+struct Waiting<'a> {
+    models: &'a Slots,
+    model: ModelId,
+    slot: Option<Slot>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            prune(self.models, self.model, slot);
+        }
+    }
 }
 
 /// A model whose trainer state lives on this worker.
@@ -73,6 +141,7 @@ struct Output {
 
 impl<T: Trainer> Training<T> {
     pub(crate) fn new(trainer: T, object: metrl_object::Store, gate: Arc<Gate>) -> Self {
+        metrics::gauge!(metric::TRAINER_MODELS).set(0.0);
         Self {
             trainer,
             object,
@@ -81,9 +150,39 @@ impl<T: Trainer> Training<T> {
         }
     }
 
-    fn slot(&self, model: ModelId) -> Arc<tokio::sync::Mutex<Option<Bound>>> {
+    /// The model's slot, added empty if the model has none.
+    fn slot(&self, model: ModelId) -> Slot {
         let mut models = self.models.lock();
-        Arc::clone(models.entry(model).or_default())
+        let slot = Arc::clone(models.entry(model).or_default());
+        metrics::gauge!(metric::TRAINER_MODELS).set(models.len() as f64);
+        slot
+    }
+
+    /// The slot of a model this worker may hold state for. A model without
+    /// one was never bound here, or was released.
+    fn bound_slot(&self, model: ModelId) -> Result<Slot, Report<WorkerError>> {
+        self.models
+            .lock()
+            .get(&model)
+            .cloned()
+            .ok_or_else(|| Report::new(WorkerError::Unbound))
+    }
+
+    async fn hold(&self, model: ModelId, slot: Slot) -> Result<Held<'_>, Report<WorkerError>> {
+        let mut waiting = Waiting {
+            models: &self.models,
+            model,
+            slot: Some(Arc::clone(&slot)),
+        };
+        let guard = tokio::time::timeout(SLOT_WAIT, slot.lock_owned())
+            .await
+            .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
+        waiting.slot = None;
+        Ok(Held {
+            models: &self.models,
+            model,
+            guard: Some(guard),
+        })
     }
 
     /// Returns the last seq the model's state reflects.
@@ -91,11 +190,8 @@ impl<T: Trainer> Training<T> {
         let model = model_id(&request.model_id)?;
         let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
-        let slot = self.slot(model);
-        let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
-            .await
-            .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
-        let at = match guard.as_mut() {
+        let mut held = self.hold(model, self.slot(model)).await?;
+        let at = match held.state().as_mut() {
             Some(bound) if bound.generation > generation => {
                 return Err(Report::new(WorkerError::Superseded));
             }
@@ -113,18 +209,18 @@ impl<T: Trainer> Training<T> {
             _ => {
                 // Dropped first, so a failure below leaves no state that a
                 // later Bind would trust.
-                *guard = None;
-                {
-                    let _place = self.gate.enter(tenant).await;
-                    self.trainer
-                        .create_model(model, &request.base, request.lora_rank, request.seed)
-                        .await?;
-                }
-                if let Some(source) = &request.source {
-                    self.load_state(model, tenant, source).await?;
+                *held.state() = None;
+                if let Err(report) = self.create(model, tenant, &request).await {
+                    // The engine may hold part of the state, which no Release
+                    // reaches once the server binds another trainer.
+                    let place = self.gate.enter(gate::Kind::Train, tenant).await;
+                    if let Err(error) = place.finish(self.trainer.delete_model(model).await) {
+                        tracing::warn!(?error, "cannot drop a model that failed to bind");
+                    }
+                    return Err(report);
                 }
                 let start = Seq(request.source_seq);
-                *guard = Some(Bound {
+                *held.state() = Some(Bound {
                     generation,
                     base: request.base,
                     start,
@@ -133,8 +229,25 @@ impl<T: Trainer> Training<T> {
                 start
             }
         };
-        drop(guard);
+        drop(held);
         Ok(at)
+    }
+
+    /// Creates the model's state on the engine, from `request.source` when
+    /// it names one.
+    async fn create(
+        &self, model: ModelId, tenant: &worker::Tenant, request: &BindRequest,
+    ) -> Result<(), Report<WorkerError>> {
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        place.finish(
+            self.trainer
+                .create_model(model, &request.base, request.lora_rank, request.seed)
+                .await,
+        )?;
+        match &request.source {
+            Some(source) => self.load_state(model, tenant, source).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) async fn execute(
@@ -144,11 +257,8 @@ impl<T: Trainer> Training<T> {
         let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
         let seq = Seq(request.seq);
-        let slot = self.slot(model);
-        let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
-            .await
-            .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
-        let bound = owned(&mut guard, generation)?;
+        let mut held = self.hold(model, self.bound_slot(model)?).await?;
+        let bound = owned(held.state(), generation)?;
         match &bound.last {
             Some(last) if last.seq == seq => {}
             _ if seq <= bound.at() => return Err(Report::new(WorkerError::Superseded)),
@@ -166,8 +276,8 @@ impl<T: Trainer> Training<T> {
                         // It failed after the engine ran it, as on a worker
                         // check, so the state may hold it; the next Bind
                         // rebuilds instead of trusting it.
-                        *guard = None;
-                        drop(guard);
+                        *held.state() = None;
+                        drop(held);
                         return Ok(ran.response);
                     }
                 }
@@ -207,7 +317,7 @@ impl<T: Trainer> Training<T> {
             }
         }
         let response = last.response.clone();
-        drop(guard);
+        drop(held);
         Ok(response)
     }
 
@@ -218,11 +328,8 @@ impl<T: Trainer> Training<T> {
     ) -> Result<(), Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
         let tenant = gate::tenant(request.tenant.as_ref())?;
-        let slot = self.slot(model);
-        let mut guard = tokio::time::timeout(SLOT_WAIT, slot.lock())
-            .await
-            .map_err(|error| Report::new(WorkerError::Unavailable).attach(error))?;
-        let bound = owned(&mut guard, Generation(request.generation))?;
+        let mut held = self.hold(model, self.bound_slot(model)?).await?;
+        let bound = owned(held.state(), Generation(request.generation))?;
         if bound.at() != Seq(request.seq) {
             return Err(Report::new(WorkerError::Failed).attach(format!(
                 "the state reflects seq {}, not {}",
@@ -246,7 +353,22 @@ impl<T: Trainer> Training<T> {
                     })
                 })?;
         }
-        drop(guard);
+        drop(held);
+        Ok(())
+    }
+
+    /// Drops the model's state for good, as its session ended. The engine
+    /// drops it even without a bound state here, since a Bind or replay that
+    /// failed may have left part of one.
+    pub(crate) async fn release(&self, request: ReleaseRequest) -> Result<(), Report<WorkerError>> {
+        let model = model_id(&request.model_id)?;
+        let tenant = gate::tenant(request.tenant.as_ref())?;
+        let mut held = self.hold(model, self.slot(model)).await?;
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        place.finish(self.trainer.delete_model(model).await)?;
+        // A call still waiting for the slot finds no state.
+        *held.state() = None;
+        drop(held);
         Ok(())
     }
 
@@ -364,10 +486,8 @@ impl<T: Trainer> Training<T> {
     ) -> Result<Bytes, Report<WorkerError>> {
         let request = tinker::decode(input)?;
         let data = request.data.len();
-        let output = {
-            let _place = self.gate.enter(tenant).await;
-            self.trainer.forward_backward(model, request).await?
-        };
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        let output = place.finish(self.trainer.forward_backward(model, request).await)?;
         if output.loss_fn_outputs.len() != data {
             return Err(Report::new(WorkerError::Failed).attach(format!(
                 "engine returned {} outputs for {data} datums",
@@ -380,10 +500,8 @@ impl<T: Trainer> Training<T> {
     async fn optim_step(
         &self, model: ModelId, tenant: &worker::Tenant, params: AdamParams,
     ) -> Result<BTreeMap<String, f64>, Report<WorkerError>> {
-        let metrics = {
-            let _place = self.gate.enter(tenant).await;
-            self.trainer.optim_step(model, params).await?
-        };
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        let metrics = place.finish(self.trainer.optim_step(model, params).await)?;
         if let Some((key, value)) = metrics.iter().find(|(_, value)| !value.is_finite()) {
             return Err(Report::new(WorkerError::Failed)
                 .attach(format!("engine returned metric {key} = {value}")));
@@ -395,10 +513,8 @@ impl<T: Trainer> Training<T> {
     async fn save_weights_for_sampler(
         &self, model: ModelId, tenant: &worker::Tenant, base: &str,
     ) -> Result<Vec<adapter::File>, Report<WorkerError>> {
-        let weights = {
-            let _place = self.gate.enter(tenant).await;
-            self.trainer.save_weights_for_sampler(model).await?
-        };
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        let weights = place.finish(self.trainer.save_weights_for_sampler(model).await)?;
         adapter::files(&weights, base)
     }
 
@@ -406,10 +522,8 @@ impl<T: Trainer> Training<T> {
     async fn save_state(
         &self, model: ModelId, tenant: &worker::Tenant, base: &str,
     ) -> Result<Vec<adapter::File>, Report<WorkerError>> {
-        let state = {
-            let _place = self.gate.enter(tenant).await;
-            self.trainer.save_state(model).await?
-        };
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        let state = place.finish(self.trainer.save_state(model).await)?;
         state::files(&state, base)
     }
 
@@ -428,8 +542,8 @@ impl<T: Trainer> Training<T> {
         &self, model: ModelId, tenant: &worker::Tenant, source: &worker::LoadState,
     ) -> Result<(), Report<WorkerError>> {
         let loaded = state::load(&self.object, &source.prefix, source.optimizer).await?;
-        let _place = self.gate.enter(tenant).await;
-        self.trainer.load_state(model, loaded).await
+        let place = self.gate.enter(gate::Kind::Train, tenant).await;
+        place.finish(self.trainer.load_state(model, loaded).await)
     }
 }
 

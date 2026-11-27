@@ -9,8 +9,11 @@ selected by `[engine] name` in `worker.toml`.
 - Implement the `Trainer` and `Sampler` Protocols from `metrl.worker`. Methods are
   `async`; blocking compute goes through `ComputeThread`. Samplers cache loaded
   adapters with `AdapterCache`.
-- Every call carries `model_id`. Adapters from different orgs may share one process, so
-  keep no global mutable state and never let one model's state leak into another.
+- Every call carries a `Context` first and `model_id`. Each call is a span; mark its
+  phases worth telling apart, such as loading an adapter and computing, with
+  `with ctx.span(name):`, once per `Phase`. Adapters from different orgs may share
+  one process, so keep no global mutable state and never let one model's state leak
+  into another.
 - Report a real `revision` for each base; servers reject mismatched revisions for the
   same name.
 - `mock` has no dependencies and must match the observable semantics of real engines.

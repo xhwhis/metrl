@@ -32,6 +32,13 @@ corrupt state after another server takes over.
   serializes with takeovers but not with task inserts.
 - A worker keeps each model's last task response. When a new owner repeats that seq,
   the worker returns the response instead of running the task again.
+- A model ends with its session. Its owner stops starting tasks for it, lets any `Bind`
+  in flight record its trainer, then, fenced by generation, marks it ended and fails its
+  pending tasks under a row lock that task inserts wait on, has the trainer that lock
+  read drop its state, and clears `worker_id` if it still names that trainer. Commits
+  are rejected once the model is marked. Renewals take an ended model only until
+  `worker_id` is clear, so a crash midway leaves the rest to the next owner, and a
+  trainer recorded late is released at the next renewal.
 
 ## Alternatives
 

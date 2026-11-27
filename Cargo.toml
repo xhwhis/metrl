@@ -98,6 +98,7 @@ metrl-worker = { path = "crates/worker" }
 
 # crates.io
 axum = "0.8"
+backtrace = "0.3"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 config = { version = "0.15", default-features = false, features = ["toml"] }
@@ -107,10 +108,24 @@ fail = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 insta = "1"
+jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
+metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 object_store = { version = "0.14", default-features = false, features = [
   "aws",
   "fs",
+] }
+opentelemetry = { version = "0.33", default-features = false, features = [
+  "trace",
+] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+  "grpc-tonic",
+  "internal-logs",
+  "trace",
+] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = [
+  "internal-logs",
+  "trace",
 ] }
 parking_lot = "0.13"
 pgwire-replication = { version = "0.5", default-features = false, features = [
@@ -124,6 +139,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 thiserror = "2"
+tikv-jemallocator = { version = "0.7", features = [
+  "profiling",
+  "unprefixed_malloc_on_supported_platforms",
+] }
 tokio = { version = "1", features = [
   "macros",
   "net",
@@ -141,6 +160,7 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v7", "v8"] }

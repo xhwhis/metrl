@@ -9,6 +9,7 @@ from metrl.worker import (
     Adapter,
     AdapterCache,
     ComputeThread,
+    Context,
     SampledSequence,
     SampleResponse,
     SamplingParams,
@@ -30,6 +31,7 @@ class Sampler:
 
     async def sample(
         self,
+        ctx: Context,
         model_id: str,
         base_model: str,
         adapter: Adapter | None,
@@ -45,24 +47,27 @@ class Sampler:
         stop_tokens = frozenset(token for token in stop if isinstance(token, int))
         if include_prompt_logprobs and max(prompt) >= lm.VOCAB:
             raise ValueError(f"the mock engine scores token ids below {lm.VOCAB} only")
-        weights = await self._weights(base_model, adapter)
+        # A digest of the weights the request samples.
+        weights = lm.base(base_model)
+        if adapter is not None:
+            with ctx.span("load_adapter"):
+                weights = await self._adapted(base_model, adapter)
         seed = secrets.randbits(64) if sampling_params.seed is None else sampling_params.seed
-        return await self._compute.run(
-            lambda: _sample(
-                weights,
-                prompt,
-                num_samples,
-                sampling_params,
-                stop_tokens,
-                seed,
-                include_prompt_logprobs=include_prompt_logprobs,
+        with ctx.span("compute"):
+            return await self._compute.run(
+                lambda: _sample(
+                    weights,
+                    prompt,
+                    num_samples,
+                    sampling_params,
+                    stop_tokens,
+                    seed,
+                    include_prompt_logprobs=include_prompt_logprobs,
+                )
             )
-        )
 
-    async def _weights(self, base_model: str, adapter: Adapter | None) -> bytes:
-        """A digest of the weights the request samples."""
-        if adapter is None:
-            return lm.base(base_model)
+    async def _adapted(self, base_model: str, adapter: Adapter) -> bytes:
+        """A digest of `base_model`'s weights with `adapter` applied."""
 
         async def load() -> bytes:
             loaded = await adapter.load()

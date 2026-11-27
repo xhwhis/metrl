@@ -36,6 +36,17 @@ pub struct SampledCheckpoint {
     pub prefix: String,
 }
 
+/// A session as a heartbeat finds it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionState {
+    /// Live, and extended by the heartbeat.
+    Live,
+    /// Expired or finished, until a sweep deletes it.
+    Ended,
+    /// Not the org's, or deleted.
+    Unknown,
+}
+
 impl Store {
     /// Creates a session that expires `ttl` from now. False when the org
     /// already holds `max` live sessions.
@@ -53,17 +64,38 @@ impl Store {
             .map(|inserted| inserted > 0)
     }
 
-    /// Extends the session to expire `ttl` from now. False unless it is the
-    /// org's and has not expired.
+    /// Extends the session to expire `ttl` from now if it is the org's and
+    /// live.
     pub async fn extend_live_session(
         &self, org: &OrgId, id: SessionId, ttl: Duration,
-    ) -> Result<bool, Report<MetaError>> {
-        self.client()
+    ) -> Result<SessionState, Report<MetaError>> {
+        let row = self
+            .client()
             .await?
             .query_opt(
                 include_str!("../sql/extend_live_session.sql"),
                 &[&id.0, &org.0, &ttl.as_secs_f64()],
             )
+            .await
+            .change_context(MetaError::Query)?;
+        let Some(row) = row else {
+            return Ok(SessionState::Unknown);
+        };
+        Ok(if Columns::get(&row, "live")? {
+            SessionState::Live
+        } else {
+            SessionState::Ended
+        })
+    }
+
+    /// Ends the session now if it is the org's. False when the org has no
+    /// such session; a session that had ended already is the org's too.
+    pub async fn finish_session(
+        &self, org: &OrgId, id: SessionId,
+    ) -> Result<bool, Report<MetaError>> {
+        self.client()
+            .await?
+            .query_opt(include_str!("../sql/finish_session.sql"), &[&id.0, &org.0])
             .await
             .change_context(MetaError::Query)
             .map(|row| row.is_some())
@@ -96,14 +128,16 @@ impl Store {
     }
 
     /// Creates the sampling session unless its session already has one at
-    /// its seq, or the org already holds `max` on live sessions.
+    /// its seq, the session ended, or the org already holds `max` on live
+    /// sessions. Returns whether the session is the org's and live.
     pub async fn create_sampler(
         &self, sampler: &Sampler, max: u32,
-    ) -> Result<(), Report<MetaError>> {
+    ) -> Result<bool, Report<MetaError>> {
         let checkpoint = sampler.checkpoint.as_ref();
-        self.client()
+        let row = self
+            .client()
             .await?
-            .execute(
+            .query_one(
                 include_str!("../sql/insert_sampler.sql"),
                 &[
                     &sampler.id.0,
@@ -120,8 +154,8 @@ impl Store {
                 ],
             )
             .await
-            .change_context(MetaError::Query)
-            .map(|_| ())
+            .change_context(MetaError::Query)?;
+        Columns::get(&row, "live")
     }
 
     /// The sampling session the session created at `seq`, which is below

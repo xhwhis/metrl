@@ -9,6 +9,7 @@ from metrl.worker import (
     AdamParams,
     AdapterWeights,
     ComputeThread,
+    Context,
     Datum,
     ForwardBackwardOutput,
     TensorData,
@@ -57,7 +58,9 @@ class Trainer:
         self._bases = bases
         self._models: dict[str, _Model] = {}
 
-    async def create_model(self, model_id: str, base_model: str, rank: int, seed: int) -> None:
+    async def create_model(
+        self, ctx: Context, model_id: str, base_model: str, rank: int, seed: int
+    ) -> None:
         base = self._bases.get(base_model)
         if base is None:
             raise ValueError(f"this worker does not train {base_model}")
@@ -84,16 +87,18 @@ class Trainer:
         await self._compute.run(run)
 
     async def forward(
-        self, model_id: str, data: list[Datum], loss_fn: str
+        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=False))
 
     async def forward_backward(
-        self, model_id: str, data: list[Datum], loss_fn: str
+        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=True))
 
-    async def optim_step(self, model_id: str, adam_params: AdamParams) -> dict[str, float]:
+    async def optim_step(
+        self, ctx: Context, model_id: str, adam_params: AdamParams
+    ) -> dict[str, float]:
         def run() -> dict[str, float]:
             model = self._models[model_id]
             if model.pending is None:
@@ -113,14 +118,14 @@ class Trainer:
 
         return await self._compute.run(run)
 
-    async def save_weights_for_sampler(self, model_id: str) -> AdapterWeights:
+    async def save_weights_for_sampler(self, ctx: Context, model_id: str) -> AdapterWeights:
         def run() -> AdapterWeights:
             model = self._models[model_id]
             return lora.to_weights(_deltas(model, model.weights), model.rank)
 
         return await self._compute.run(run)
 
-    async def save_state(self, model_id: str) -> TrainingState:
+    async def save_state(self, ctx: Context, model_id: str) -> TrainingState:
         """Weights as `{path}.a` and `{path}.b`; the optimizer as `step` and,
         once a step has run, `{path}.{a|b}.m` and `.v`."""
 
@@ -144,7 +149,7 @@ class Trainer:
 
         return await self._compute.run(run)
 
-    async def load_state(self, model_id: str, state: TrainingState) -> None:
+    async def load_state(self, ctx: Context, model_id: str, state: TrainingState) -> None:
         def run() -> None:
             model = self._models[model_id]
             shapes = {
@@ -171,6 +176,20 @@ class Trainer:
                 optimizer.state = _optimizer_state(moments, shapes)
             mx.eval(weights, optimizer.state)
             model.weights, model.optimizer, model.pending = weights, optimizer, None
+
+        await self._compute.run(run)
+
+    async def delete_model(self, ctx: Context, model_id: str) -> None:
+        def run() -> None:
+            # Its arrays are freed on the compute thread once nothing holds
+            # them: the popped model goes when this returns, and the base's
+            # layers drop the deltas the last call installed, which may be
+            # this model's; every call installs its own first. MLX keeps the
+            # buffers in its cache, where the next model's arrays of the same
+            # shapes reuse them.
+            model = self._models.pop(model_id, None)
+            if model is not None:
+                lora.install(model.base.layers, {})
 
         await self._compute.run(run)
 

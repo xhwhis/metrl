@@ -84,8 +84,12 @@ CREATE TABLE models (
     handoff_to uuid,
     -- Every task up to this seq has run or failed.
     applied bigint NOT NULL DEFAULT 0,
-    -- The trainer that holds the model's state.
+    -- The trainer that holds the model's state. Cleared once the model ended
+    -- and that trainer dropped it.
     worker_id uuid,
+    -- When its owner ended the model, after its session ended. It takes no
+    -- more tasks, and no server takes it once its trainer dropped its state.
+    ended_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -100,6 +104,9 @@ CREATE TABLE tasks (
     created_at timestamptz NOT NULL DEFAULT now(),
     -- When the outcome was recorded; the result expires a while after.
     completed_at timestamptz,
+    -- The W3C traceparent of the request that submitted the task, so its
+    -- owner continues that trace; NULL when traces are not exported.
+    trace_ctx text,
     CHECK ((outcome IS NULL) = (completed_at IS NULL)),
     PRIMARY KEY (model_id, seq),
     FOREIGN KEY (model_id, org_id) REFERENCES models (id, org_id)

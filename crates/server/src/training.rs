@@ -7,8 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
-use metrl_meta::{StorageUsage, Store, Task, View};
+use metrl_meta::{Append, Checkpoint, Created, StorageUsage, Store, Task, View};
 use metrl_object::ObjectError;
+use metrl_telemetry::metric;
 use metrl_types::{
     CheckpointKind, ErrorCategory, Model, ModelId, OrgId, Outcome, RequestId, Role, Seq, Source,
     TaskInput,
@@ -176,22 +177,7 @@ impl Training {
                 optimizer,
                 base,
             } => {
-                let parsed = checkpoint::parse(path)
-                    .filter(|parsed| parsed.kind == CheckpointKind::Training)
-                    .ok_or_else(|| {
-                        Report::new(ServerError::Invalid(
-                            "path must be tinker://<model_id>/weights/<name>",
-                        ))
-                    })?;
-                let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &parsed)
-                    .await?
-                    .ok_or_else(|| Report::new(ServerError::NotFound))?;
-                if base.as_ref().is_some_and(|base| *base != checkpoint.base) {
-                    return Err(Report::new(ServerError::Invalid(
-                        "base_model must be the checkpoint's base model",
-                    ))
-                    .attach(format!("checkpoint base {}", checkpoint.base)));
-                }
+                let checkpoint = self.loaded(org, path, base.as_deref()).await?;
                 let source = Source {
                     path: path.clone(),
                     prefix: checkpoint.prefix,
@@ -234,21 +220,55 @@ impl Training {
             source,
         };
         // Another server may have created it for a concurrent retry. Only the
-        // session's org gets past the heartbeat, so no other org holds the id,
-        // and no model holding it means the org is at its model limit.
-        let model = self
+        // session's org gets past the heartbeat, so no other org holds the id.
+        // The session may have ended since, on another server.
+        let created = self
             .store
             .create_model(&model)
             .await
             .change_context(DATABASE)
-            .attach(format!("model {id}"))?
-            .ok_or_else(|| {
-                Report::new(ServerError::Capacity(
+            .attach(format!("model {id}"))?;
+        match created {
+            Created::Model(model) => {
+                request
+                    .created(&model)
+                    .then_some(*model)
+                    .ok_or_else(changed)
+            }
+            Created::AtLimit => {
+                metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_models")
+                    .increment(1);
+                Err(Report::new(ServerError::Capacity(
                     "the org holds its max_models models with a live session",
                 ))
-                .attach(format!("org {}", org.0))
+                .attach(format!("org {}", org.0)))
+            }
+            Created::SessionEnded => Err(Report::new(ServerError::SessionEnded)),
+        }
+    }
+
+    /// The training checkpoint `path` names for a `load_weights` call, which
+    /// must be on `base` when it names one.
+    async fn loaded(
+        &self, org: &OrgId, path: &str, base: Option<&str>,
+    ) -> Result<Checkpoint, Report<ServerError>> {
+        let parsed = checkpoint::parse(path)
+            .filter(|parsed| parsed.kind == CheckpointKind::Training)
+            .ok_or_else(|| {
+                Report::new(ServerError::Invalid(
+                    "path must be tinker://<model_id>/weights/<name>",
+                ))
             })?;
-        request.created(&model).then_some(model).ok_or_else(changed)
+        let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &parsed)
+            .await?
+            .ok_or_else(|| Report::new(ServerError::NotFound))?;
+        if base.is_some_and(|base| base != checkpoint.base) {
+            return Err(Report::new(ServerError::Invalid(
+                "base_model must be the checkpoint's base model",
+            ))
+            .attach(format!("checkpoint base {}", checkpoint.base)));
+        }
+        Ok(checkpoint)
     }
 
     pub async fn model(&self, org: &OrgId, id: ModelId) -> Result<Model, Report<ServerError>> {
@@ -355,6 +375,8 @@ impl Training {
         // seq is not exempt.
         let max = self.view.quotas(org).max_pending_per_model as usize;
         if self.view.pending_tasks(model) >= max && !self.runs_next(org, model, seq).await? {
+            metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_pending_per_model")
+                .increment(1);
             return Err(Report::new(ServerError::Capacity(
                 "the model holds its max_pending_per_model pending tasks",
             ))
@@ -378,28 +400,38 @@ impl Training {
             outcome: None,
             created_at: SystemTime::now(),
             completed_at: None,
+            trace_ctx: metrl_telemetry::trace::traceparent(),
         };
-        if self
+        let appended = self
             .store
             .insert_task(&task)
             .await
             .change_context(DATABASE)
-            .attach(format!("model {}, seq {}", model, seq.0))?
-        {
+            .attach(format!("model {}, seq {}", model, seq.0))?;
+        if appended == Append::Appended {
+            metrics::counter!(metric::TASKS_SUBMITTED_TOTAL, "kind" => metric::task_kind(&task.input))
+                .increment(1);
             return Ok(request);
         }
         // The seq was taken after the view was read, or before it caught up;
-        // or the model applied it, and a sweep deleted the task.
+        // or the model applied it, and a sweep deleted the task. A retry of a
+        // task taken before the model ended still finds it.
         let taken = self
             .store
             .task(org, model, seq)
             .await
             .change_context(DATABASE)
-            .attach(format!("model {}, seq {}", model, seq.0))?
-            .ok_or_else(|| {
-                Report::new(ServerError::Expired).attach(format!("model {}, seq {}", model, seq.0))
-            })?;
-        self.retried(org, taken, &task.input, body.as_ref()).await
+            .attach(format!("model {}, seq {}", model, seq.0))?;
+        match (taken, appended) {
+            (Some(taken), _) => self.retried(org, taken, &task.input, body.as_ref()).await,
+            (None, Append::Ended) => {
+                Err(Report::new(ServerError::SessionEnded).attach(format!("model {model}")))
+            }
+            (None, _) => {
+                Err(Report::new(ServerError::Expired)
+                    .attach(format!("model {}, seq {}", model, seq.0)))
+            }
+        }
     }
 
     /// Whether the model runs `seq` next: it is seq 1, or its predecessor has
@@ -431,6 +463,10 @@ impl Training {
     ) -> Result<RequestId, Report<ServerError>> {
         if existing.org != *org {
             return Err(Report::new(ServerError::NotFound));
+        }
+        // Ties this request's trace to the one that submitted the task.
+        if let Some(traceparent) = &existing.trace_ctx {
+            metrl_telemetry::trace::link(&tracing::Span::current(), traceparent);
         }
         if existing.completed_at.is_some_and(|at| self.expired(at)) {
             return Err(Report::new(ServerError::Expired)

@@ -32,6 +32,28 @@ pub struct Lease {
     /// the model has an auto checkpoint, a trainer that builds its state
     /// loads this one and replays every applied task.
     pub source: Option<Load>,
+    /// The model's session ended, so its owner ends it and runs no task.
+    pub ended: bool,
+}
+
+/// What recording a task's outcome came to.
+pub struct TaskRecord {
+    /// False once a newer generation owns the model or its owner ended it.
+    pub owned: bool,
+    /// True when this call recorded the outcome; false when an earlier owner
+    /// had already recorded it.
+    pub recorded: bool,
+}
+
+/// What recording a save came to.
+pub struct SaveRecord {
+    /// False once a newer generation owns the model or its owner ended it.
+    pub owned: bool,
+    /// True when this call recorded the outcome; false when an earlier owner
+    /// had already recorded it.
+    pub recorded: bool,
+    /// The name-taken outcome was recorded instead of the save.
+    pub name_taken: bool,
 }
 
 impl Lease {
@@ -53,6 +75,16 @@ pub struct AutoCheckpoint {
     /// The last seq the state reflects.
     pub seq: Seq,
     pub prefix: String,
+}
+
+/// A model its owner ended, as the owner locked it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ended {
+    /// The trainer that holds the model's state; `None` once none does.
+    pub worker: Option<WorkerId>,
+    /// True when this call marked the model ended; false when it had ended
+    /// already.
+    pub marked: bool,
 }
 
 /// The checkpoint a save task wrote. Its base, revision, and rank are the
@@ -153,28 +185,41 @@ impl Store {
     }
 
     /// Records the outcome of a task that ran and advances `applied` to it.
-    /// False once a newer generation owns the model.
     pub async fn complete_task(
         &self, lease: &Lease, seq: Seq, outcome: &Outcome,
-    ) -> Result<bool, Report<MetaError>> {
-        self.fenced_write(
-            include_str!("../sql/complete_task.sql"),
-            lease,
-            seq,
-            outcome,
-        )
+    ) -> Result<TaskRecord, Report<MetaError>> {
+        store::bounded(async {
+            let row = self
+                .client()
+                .await?
+                .query_one(
+                    include_str!("../sql/complete_task.sql"),
+                    &[
+                        &lease.model.to_string(),
+                        &(lease.generation.0 as i64),
+                        &(seq.0 as i64),
+                        &Json(outcome),
+                        &lease.org.0,
+                    ],
+                )
+                .await
+                .change_context(MetaError::Query)?;
+            Ok(TaskRecord {
+                owned: Columns::get(&row, "owned")?,
+                recorded: Columns::get(&row, "recorded")?,
+            })
+        })
         .await
     }
 
     /// Records a finished save with the checkpoint it wrote and advances
     /// `applied` to it. When another of the model's checkpoints of the same
     /// kind holds the name and the save does not overwrite it, records
-    /// `name_taken` instead and no checkpoint. False once a newer generation
-    /// owns the model.
+    /// `name_taken` instead and no checkpoint.
     pub async fn complete_save(
         &self, lease: &Lease, seq: Seq, saved: &Outcome, name_taken: &Outcome,
         checkpoint: &NewCheckpoint<'_>,
-    ) -> Result<bool, Report<MetaError>> {
+    ) -> Result<SaveRecord, Report<MetaError>> {
         // Sizes and ttls are stored as bigint; the casts round-trip.
         store::bounded(async {
             let row = self
@@ -202,7 +247,11 @@ impl Store {
                 )
                 .await
                 .change_context(MetaError::Query)?;
-            Columns::get(&row, "owned")
+            Ok(SaveRecord {
+                owned: Columns::get(&row, "owned")?,
+                recorded: Columns::get(&row, "recorded")?,
+                name_taken: Columns::get(&row, "name_taken")?,
+            })
         })
         .await
     }
@@ -257,24 +306,88 @@ impl Store {
         .await
     }
 
-    /// Records a pending task as failed without running it. False once a
-    /// newer generation owns the model.
-    pub async fn fail_task(
-        &self, lease: &Lease, seq: Seq, outcome: &Outcome,
-    ) -> Result<bool, Report<MetaError>> {
-        self.fenced_write(include_str!("../sql/fail_task.sql"), lease, seq, outcome)
-            .await
+    /// Ends the model, so it takes no more tasks, and records `outcome` for
+    /// each of its tasks still pending; a model that ended already is left as
+    /// it is. `None` once a newer generation owns the model.
+    pub async fn end_model(
+        &self, lease: &Lease, outcome: &Outcome,
+    ) -> Result<Option<Ended>, Report<MetaError>> {
+        let model = lease.model.to_string();
+        store::bounded(async {
+            let mut client = self.client().await?;
+            let transaction = client
+                .transaction()
+                .await
+                .change_context(MetaError::Query)?;
+            let Some(row) = transaction
+                .query_opt(
+                    include_str!("../sql/lock_model_to_end.sql"),
+                    &[&model, &(lease.generation.0 as i64), &lease.org.0],
+                )
+                .await
+                .change_context(MetaError::Query)?
+            else {
+                return Ok(None);
+            };
+            let marked = !Columns::get::<bool>(&row, "ended")?;
+            let ended = Ended {
+                worker: Columns::get::<Option<_>>(&row, "worker_id")?.map(WorkerId),
+                marked,
+            };
+            if marked {
+                transaction
+                    .execute(
+                        include_str!("../sql/end_model.sql"),
+                        &[&model, &lease.org.0, &Json(outcome)],
+                    )
+                    .await
+                    .change_context(MetaError::Query)?;
+            }
+            transaction
+                .commit()
+                .await
+                .change_context(MetaError::Query)?;
+            Ok(Some(ended))
+        })
+        .await
     }
 
-    async fn fenced_write(
-        &self, statement: &str, lease: &Lease, seq: Seq, outcome: &Outcome,
+    /// Records that `worker`, the ended model's trainer, dropped its state, so
+    /// no server takes the model again. False once a newer generation owns the
+    /// model or another trainer was recorded since.
+    pub async fn record_released(
+        &self, lease: &Lease, worker: WorkerId,
+    ) -> Result<bool, Report<MetaError>> {
+        store::bounded(async {
+            self.client()
+                .await?
+                .execute(
+                    include_str!("../sql/record_released.sql"),
+                    &[
+                        &lease.model.to_string(),
+                        &(lease.generation.0 as i64),
+                        &lease.org.0,
+                        &worker.0,
+                    ],
+                )
+                .await
+                .change_context(MetaError::Query)
+                .map(|updated| updated > 0)
+        })
+        .await
+    }
+
+    /// Records a pending task as failed without running it. False once a
+    /// newer generation owns the model or its owner ended it.
+    pub async fn fail_task(
+        &self, lease: &Lease, seq: Seq, outcome: &Outcome,
     ) -> Result<bool, Report<MetaError>> {
         store::bounded(async {
             let row = self
                 .client()
                 .await?
                 .query_one(
-                    statement,
+                    include_str!("../sql/fail_task.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -307,5 +420,6 @@ fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
             (Some(prefix), Some(optimizer)) => Some(Load { prefix, optimizer }),
             _ => None,
         },
+        ended: row.get("ended")?,
     })
 }

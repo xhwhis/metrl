@@ -10,8 +10,9 @@ cross from Rust to Python.
 - Server, worker, and peer RPCs are gRPC with protobuf. All `.proto` files live flat in
   `proto/`; each consuming crate compiles them with `tonic-prost-build` and the system
   `protoc`. Generated code is not committed.
-- Every call carries `ctx`: `request_id`, `model_id`, `seq`, `trace_id`, `deadline`,
-  and cancellation.
+- Every call carries `model_id`, and a task's call its `generation` and `seq`. The
+  server's gRPC timeout is the call's deadline, and its trace context travels as W3C
+  `traceparent` metadata.
 - Large payloads travel through the object store by key; RPCs carry keys, not tensors.
   Forward-backward inputs and outputs keep the Tinker protobuf format, so the server
   stores request bodies as sent and serves outputs as written.

@@ -16,6 +16,8 @@ bytes = { workspace = true }
 deadpool-postgres = { workspace = true }
 error-stack = { workspace = true }
 fail = { workspace = true }
+metrics = { workspace = true }
+metrl-telemetry = { workspace = true }
 metrl-types = { workspace = true }
 pgwire-replication = { workspace = true }
 thiserror = { workspace = true }

@@ -23,6 +23,10 @@ service WorkerService {
   // task log. ABORTED when a newer generation has bound; FAILED_PRECONDITION
   // as Execute; INTERNAL when the state is not at `seq`.
   rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
+  // Drops the model's trainer state for good, as its session ended and no
+  // owner runs a task on it again. Succeeds also for a model this worker
+  // holds no state for.
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
 }
 
 // The org a call is for. A worker that runs all the engine calls it may at
@@ -172,6 +176,14 @@ message CheckpointRequest {
 }
 
 message CheckpointResponse {}
+
+message ReleaseRequest {
+  string worker_id = 1;
+  string model_id = 2;
+  Tenant tenant = 3;
+}
+
+message ReleaseResponse {}
 
 message TaskFailed {
   ErrorCategory category = 1;

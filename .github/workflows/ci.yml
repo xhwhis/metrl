@@ -131,6 +131,34 @@ jobs:
       - name: cargo nextest
         run: cargo nextest run --workspace --all-targets --all-features --no-tests=pass
 
+  image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: build images
+        run: |
+          docker buildx build --target server --load -t metrl-server .
+          docker buildx build --target worker --load -t metrl-worker .
+
+      - name: run images
+        run: |
+          docker run --rm --read-only metrl-server --help
+          id=$(docker run -d --read-only -e METRL_OBJECT__SECRET_ACCESS_KEY=test metrl-worker)
+          trap 'docker rm -f "$id"' EXIT
+          for _ in $(seq 1 30); do
+            state=$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' "$id")
+            case "$state" in
+              "running healthy" | exited*) break ;;
+            esac
+            sleep 1
+          done
+          if [ "$state" != "running healthy" ]; then
+            docker logs "$id"
+            exit 1
+          fi
+
   mlx:
     runs-on: macos-latest
 

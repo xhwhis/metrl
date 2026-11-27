@@ -88,12 +88,15 @@ impl Sweep {
         .await
     }
 
-    /// Deletes the sessions past their expiry, and their sampling sessions
-    /// with them. Returns how many sessions it deleted.
-    pub async fn delete_expired_sessions(&self) -> Result<u64, Report<MetaError>> {
+    /// Deletes the sessions that ended at least `after` ago, and their
+    /// sampling sessions with them. Returns how many sessions it deleted.
+    pub async fn delete_expired_sessions(&self, after: Duration) -> Result<u64, Report<MetaError>> {
         bounded(async {
             self.0
-                .execute(include_str!("../sql/delete_expired_sessions.sql"), &[])
+                .execute(
+                    include_str!("../sql/delete_expired_sessions.sql"),
+                    &[&after.as_secs_f64()],
+                )
                 .await
                 .change_context(MetaError::Query)
         })

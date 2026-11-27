@@ -18,4 +18,4 @@ pub use engine::{
     Trainer, TrainingState,
 };
 pub use error::WorkerError;
-pub use runtime::{Identity, serve};
+pub use runtime::{Identity, Serving, serve};

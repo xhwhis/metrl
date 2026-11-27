@@ -26,7 +26,7 @@ impl IntoResponse for ApiError {
         let status = match context {
             ServerError::Invalid(_) | ServerError::Expired => StatusCode::BAD_REQUEST,
             ServerError::NotFound => StatusCode::NOT_FOUND,
-            ServerError::Gone => StatusCode::GONE,
+            ServerError::Gone | ServerError::SessionEnded => StatusCode::GONE,
             ServerError::Unauthorized => StatusCode::UNAUTHORIZED,
             ServerError::Capacity(_) => {
                 return (

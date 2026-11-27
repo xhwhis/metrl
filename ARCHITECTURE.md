@@ -37,11 +37,20 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   only while this server extended the session within 55 minutes, so when extensions
   keep failing it extends the session itself or fails. Holding a session for 5 minutes
   keeps the extensions batched behind a balancer that spreads a client's heartbeats
-  over many servers. A sampling session is keyed by its session and
-  `sampling_session_seq_id`, so a retry on any server gets the one the first call
-  created. One on a named checkpoint keeps the files the path named then, even after
-  the name is deleted or replaced, and sweeps keep them while it lives. Each org holds
-  at most 1024 live sessions and 1024 sampling sessions on them.
+  over many servers. `ServiceClient.close()` ends its session at once with
+  `POST /api/v1/sessions/{id}/finish`, whose reason is not kept; finishing an ended
+  session succeeds until a sweep deletes it (after 10 minutes), so a retried finish
+  does. Heartbeats for an ended session, and models, sampling sessions, and training
+  tasks created on it, answer 410, which stops the SDK's heartbeats. Another server
+  holding the session in memory answers its heartbeats as live until it forgets it,
+  about 5 minutes after the finish; models and sampling sessions created on it there
+  still answer 410, since their inserts check the session in Postgres. An ended
+  session's models end at their owner's next renewal (Ownership and recovery). A
+  sampling session is keyed by its session and `sampling_session_seq_id`, so a retry on
+  any server gets the one the first call created. One on a named checkpoint keeps the
+  files the path named then, even after the name is deleted or replaced, and sweeps keep
+  them while it lives. Each org holds at most 1024 live sessions and 1024 sampling
+  sessions on them.
 - Sample results are in the memory of the server that took the sample, isolated by
   org. A sample's request id is a version 8 UUID that carries the millisecond and
   that server's tag, so any server knows whom to ask: it waits on the holder through
@@ -180,18 +189,18 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   Postgres advisory lock, and the one that takes it deletes, across every org:
   `servers` rows dead for 10 minutes; expired tasks that the model's newest auto
   checkpoint covers; every object under `orgs/` unchanged for `sweep.grace` (1h) that no
-  row names; then expired sessions with their sampling sessions, and checkpoints past
-  `expires_at`, even when deleting objects failed, whose files go in the next sweep.
-  An expired checkpoint reads as deleted before then: lookups, storage usage, and a
-  new save of its name ignore it. Rows name task inputs, unexpired
+  row names; then sessions ended for over 10 minutes with their sampling sessions, and
+  checkpoints past `expires_at`, even when deleting objects failed, whose files go in
+  the next sweep. An expired checkpoint reads as deleted before then: lookups, storage
+  usage, and a new save of its name ignore it. Rows name task inputs, unexpired
   forward-backward outputs, checkpoint and auto checkpoint files, the source of a model
   with no auto checkpoint yet, the files of loads a trainer may replay, and the
-  checkpoints sampling sessions were created on. Deletes
-  reach every view through CDC. A request for a deleted task answers 400 once its
-  UUIDv7 is older than the TTL, and a submit at or below `applied` appends nothing, so
-  a retry cannot leave a task no owner runs. Binding a trainer reads the newest auto
-  checkpoint from Postgres, because the tasks before it may be gone. A model that never
-  reaches an auto checkpoint keeps all its tasks and their inputs.
+  checkpoints sampling sessions were created on. Deletes reach every view through CDC. A
+  request for a deleted task answers 400 once its UUIDv7 is older than the TTL, and a
+  submit at or below `applied` appends nothing, so a retry cannot leave a task no owner
+  runs. Binding a trainer reads the newest auto checkpoint from Postgres, because the
+  tasks before it may be gone. A model that never reaches an auto checkpoint keeps all
+  its tasks and their inputs.
 
 Not implemented yet:
 
@@ -204,7 +213,8 @@ Not implemented yet:
 - A sample retried on another server than the one that took it runs again under a new
   request id, since only the holder knows its seqs.
 - Dead-worker detection for workers that exit without unregistering: their models
-  recover only once a worker registers at the same address.
+  recover only once a worker registers at the same address, and an owner tries to
+  release an ended model there at every renewal until then.
 - A grace period for checkpoints deleted, expired, or overwritten by name: a load that
   resolved one just before may lose its files to a sweep in between, and a trainer
   lost before the next auto checkpoint then cannot replay the load.
@@ -222,8 +232,9 @@ Not implemented yet:
   expired request into a 404 for a while, and a swept forward-backward output into a
   failed task.
 - `DELETE` of a checkpoint is not idempotent: a retry after a lost 204 gets 404.
-- Abandoned models keep two auto checkpoints each, and models that never reach one
-  keep every task and input; nothing reclaims them, and neither counts as storage.
+- Ended models keep two auto checkpoints each, and those that never reached one keep
+  every task and input; nothing reclaims them, and neither counts as storage. Their
+  rows stay too, and each lease renewal scans them: 200k ended models add about 16ms.
 - `[sweep]` settings are not validated: `interval = 0` loops without pause,
   `grace = 0` may delete a task's input before its row commits, and `result_ttl = 0`
   expires every result at once.
@@ -249,9 +260,9 @@ Not implemented yet:
   fail a seq that stays missing while later ones wait.
 - Sessions, sampling sessions, and models created at the same moment can pass their
   limits together, since each insert counts the rows committed before it.
-- `max_models` counts models whose session is live, but training a model does not
-  check its session, so a client that heartbeats only its newest session keeps
-  training older models without them counting.
+- A `Bind` still in flight on a trainer not yet recorded when the owner crashes, fences,
+  or hands the model over can build state on that trainer after a later owner ended the
+  model, and nothing releases it.
 - Server liveness compares the database's `alive_until` with the local clock, so
   skew of 20s or more makes `max_sampling_inflight` shares and peer reads treat live
   servers as dead or dead ones as live; so does a view 20s or more behind. Judging
@@ -260,9 +271,9 @@ Not implemented yet:
   change, up to 5s, instead of retrying the holder after 1s.
 - A `peer_addr` on loopback is accepted, so servers on other hosts would dial
   themselves and answer 410 for every sample held elsewhere.
-- Lease renewal rewrites and re-ranks every model a server owns, about 300ms for 30k
-  models on one server, of which scanning all of `models` is about 60ms; far more
-  models per server, or in total for the scan, would outlast the 2s renewal timeout.
+- Lease renewal rewrites and re-ranks every model a server owns (about 300ms for 13k
+  models on one server, Operations), and scans all of `models`; far more models per
+  server, or many ended rows, would outlast the 2s renewal timeout.
 - The worker gate has no shuttle test: its state changes under one mutex, and its one
   cross-thread race rests on tokio oneshot's close and send contract. A one-off stress
   run of 90k cancellations, not kept in the repository, found no leaked place and no
@@ -287,6 +298,7 @@ just worker             # mock worker from config/worker.toml
 just worker config/worker-mlx.toml   # or MLX on Qwen3-0.6B, on Apple silicon
 just key local          # prints a new tml-… key for org "local"
 just cluster            # instead of dev and worker: 3 servers and a mock worker in Docker
+just cluster observability   # the same, with Grafana on 3000 showing its metrics and traces
 ```
 
 Connect with `tinker.ServiceClient(base_url="http://127.0.0.1:7580", api_key=<key>)`
@@ -307,9 +319,15 @@ on. `migrate` creates the schema only in a database without it, under an advisor
 so every start of every replica runs it. It stamps the sha256 of `schema.sql` on the
 `orgs` table it created, so it needs no ownership of schema `public`; a database
 stamped with another digest or none, as after the schema was edited, fails `migrate`
-until `just db-reset`. `docker compose --profile cluster down` stops the cluster with
-Postgres and RustFS and keeps their data. The images are minimal: they run as root
-with the default configs, built for the host's architecture.
+until `just db-reset`. `docker compose --profile cluster --profile observability down`
+stops the cluster with Postgres and RustFS and keeps their data. The server image is
+distroless (glibc and CA certificates, no shell) and the worker image Python slim with
+the venv. Both run as uid 65532 with the default configs owned by root and write
+nothing but the server's heap profiles, which compose gives a tmpfs on `/tmp`, so
+compose runs them on a read-only root filesystem. Their health checks run
+`metrl-server health` and `metrl-worker health`, which load the config as `serve` does
+and ask its system port for `/healthz`. CI builds both images on `ubuntu-latest` and
+runs them once; nothing is pushed.
 
 `just test` runs the E2E suite: each test clones a migrated template database, uses its
 own prefix in the local RustFS, and starts real server and worker processes. Training
@@ -442,6 +460,26 @@ failed. Recovery is semantically equivalent, not bit-exact.
 Auto checkpoints run every 20 optimizer steps; the latest 2 are kept. Workers do not save
 on SIGTERM.
 
+A model ends with its session, finished or expired. Renewals report that a model's
+session ended, and its owner signals the model's actor to stop starting tasks, wait for
+any `Bind` in flight to finish and record its trainer (or record the trainer after its
+RPC timeout), and then end the model; an owner that acquires an already-ended model
+waits for its view to catch up to the lease first, as a new actor would. Ending locks
+the model row, marks it `ended_at`, and fails its pending tasks as user errors in one
+transaction. A task insert holds a key share lock on the row and checks the mark and
+the session, so it either lands before the lock and is failed, or answers 410.
+Completions, saves, and auto checkpoint records check the mark too, so a stopped
+actor's late write is rejected. The owner then sends `Release` to the trainer the lock
+read, whose engine `delete_model` drops the model's state, and clears `worker_id` if it
+still names that trainer; renewals skip a model that ended without a trainer, so its
+lease lapses and no server takes it again. A trainer recorded since, by a bind that
+finished late, keeps the model taken until the next renewal releases it. A step that
+fails runs again at the next renewal, by whichever server owns the model then. The
+model's row, tasks, and checkpoints stay, so saves outlive the session and load into
+new models. Tasks still pending fail even when they were sent before the finish. Tinker
+does not document whether it runs them, so a save sent without awaiting it before
+`close()` may leave a checkpoint on Tinker and leaves none here.
+
 ## Storage
 
 | Data | Where |
@@ -477,11 +515,12 @@ bases, and the worker's one `ComputeThread`, and returns the loaded `Base` for e
 configured base plus a `Trainer` and a `Sampler`. Their async methods follow Tinker
 names (`create_model`, `forward`, `forward_backward`, `optim_step`,
 `save_weights_for_sampler`, `sample`), plus `save_state` and `load_state` for training
-state in engine-specific tensors. They carry `model_id` and run blocking compute on
-the compute thread with `await compute.run(fn)`, one call at a time. Engines return
-tensors and adapter metadata only; the worker's Rust runtime encodes and stores them.
-Every call is to carry `ctx` (request_id, model_id, seq, trace_id, deadline,
-`cancelled()`); today calls carry `model_id` only.
+state in engine-specific tensors and `delete_model`, which drops a model's state once
+its session ends. They carry `model_id` and run blocking compute on the compute thread
+with `await compute.run(fn)`, one call at a time. Engines return tensors and adapter
+metadata only; the worker's Rust runtime encodes and stores them. Each call takes a
+`Context` first, whose `with ctx.span(name):` marks a phase of the call, such as loading
+an adapter or computing, as a span in the call's trace.
 
 ## Tenancy and admission
 
@@ -539,15 +578,108 @@ loopback by default; other servers dial it at `peer_addr`, which defaults to
 
 ## Observability
 
-tracing with W3C traceparent across HTTP and gRPC. Tasks store `trace_ctx` so the owner
-continues the submitter's trace. OTLP export is enabled by `[telemetry] otlp_endpoint`.
-Prometheus metrics are served at `/metrics` on the system port.
+Each process's system port serves Prometheus metrics at `/metrics` and `/healthz`,
+which answers while the process runs, through its shutdown drain. A server on Linux
+also serves `/debug/pprof/heap` there (see Operations). A scrape drains
+histogram samples into buckets, and so does an upkeep task every 5s, so they do not pile
+up while nothing scrapes. Labels are limited to `kind`, `role`, and `status`; the names
+and label values are documented in `crates/common/telemetry/src/metric.rs`. The server
+exports HTTP request counts and durations by route (cancelled requests included), task
+submissions, queue and run durations by task kind, replays, auto checkpoints, models
+owned (ended ones still being released included), leases acquired (new or taken over),
+renewal durations and fences, CDC lag, staleness, resyncs, samples in flight, sample
+durations, peer reads, admission rejections by limit, and the byte gauges below. Gauges
+no request updates, such as CDC lag and held samples, are sampled every 5s. Counters
+whose label values are known (all but the HTTP ones) and the task-duration histograms
+are exported at 0 from startup, since Prometheus counts no increase for a series that
+first appears at 1. The worker exports engine calls in flight, gate waiting and wait
+durations, and engine-call durations by status, each by `kind` (`sample` or `train`),
+and its model slots: bound models, and those a call is binding or releasing. Both
+export three tokio runtime gauges: workers, alive tasks, and global queue depth.
+
+Spans are exported over OTLP gRPC in batches when `[telemetry] otlp_endpoint` is set
+to a plain `http://` address (`METRL_TELEMETRY__OTLP_ENDPOINT`; empty exports none), on
+servers and workers alike. `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_QUEUE_SIZE`, and
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` tune the batches. A process exports the spans that
+ended before it exits, waiting up to 5s; one still open then, such as a server's sample
+running when it stops, is lost. While the collector is down, each batch logs one
+warning and one error and is dropped. Each span carries `service.name`
+(`metrl-server` or `metrl-worker`) and `service.instance.id` (the server or worker id).
+
+A trace starts where a request enters: the API opens a server span per request, named
+`METHOD route`, and samples every one, except health probes and paths no route matches.
+A caller's W3C `traceparent` is linked, not continued, so no client decides whether a
+request is traced or under which trace id. Every span below follows its parent's
+decision, so the background loops, whose spans last as long as their process, start no
+trace. The `traceparent` crosses gRPC to workers and peers in metadata, and the server
+that receives a task stores it in `tasks.trace_ctx`, so the owner's `task` span
+continues the request's trace wherever the request entered; a retry of a taken seq
+links to that trace. On the worker, each engine call is a span named after its
+Protocol method, such as `Trainer.forward_backward`, with the engine's `ctx.span`
+phases below it, and the download of an adapter below the call that started it.
+Requests answered 5xx, tasks failed by the server, engine calls that fail other than by
+rejecting the request, and failed phases and downloads read as errors.
+
+A span that may outlive the one it belongs under, such as a sample that runs on after
+its request is answered, a worker call the server gave up on, or a phase an engine
+keeps `ctx` for, follows that span's trace context instead of being its tracing child,
+since a tracing parent stays open until its last child closes. With tracing off, log
+lines inside a request still carry its `request` span's fields; those of such a span
+carry only its own, such as `request_id` or `model_id` and `seq`.
+
+`just cluster observability` adds the compose `observability` profile, for development
+only: one `grafana/otel-lgtm` container with Grafana on 127.0.0.1:3000 and OTLP gRPC on
+4317. Its Prometheus scrapes every server's and the worker's `/metrics` every 5s, the
+cluster exports its spans to its Tempo, and Grafana opens on the Metrl dashboard,
+provisioned from `config/grafana-dashboard.json`: requests, tasks, ownership, CDC,
+sampling, the worker gate, the byte gauges, the tokio gauges, and recent request traces.
+Grafana does not save a provisioned dashboard; to change it, edit it there and copy its
+JSON model into the file.
 
 ## Operations
 
 - CPU: binaries keep frame pointers and line tables; `just profile` records the server
   with samply on the `profiling` profile.
-- Memory: the main in-memory holders (sample results, request bodies, CDC backlog)
-  export byte gauges. If RSS keeps diverging from the gauged total in a long Linux run,
-  switch the server to jemalloc and add `/debug/pprof/heap` on the system port.
+- Memory: the main in-memory holders (held samples, request bodies being handled, CDC
+  backlog) export byte gauges. On Linux the server allocates with jemalloc, with heap
+  profiling on, and its system port serves `/debug/pprof/heap`: a symbolized pprof
+  profile of the sampled live allocations, which `go tool pprof` reads. Symbolizing
+  takes about 30 MB more for up to a minute. `MALLOC_CONF` adds jemalloc options, such
+  as `narenas:4`. The long run below chose jemalloc.
 - Continuous profiling with eBPF is deployed with Kubernetes, not built into binaries.
+- Benchmarks: `just bench` builds release binaries and runs the scenarios in
+  `tests/bench.py` on real processes and the mock engine, each sized to about 300ms and
+  reported as the median of 5 runs, after one to warm up, in integer milliseconds. It
+  is not part of `check`. Results on an Apple M5 Pro with Postgres 18 in OrbStack, on
+  2026-11-24:
+
+| Scenario | What it times | ms |
+|---|---|---|
+| `train_round_trip` | 15 rounds of one model's forward_backward and optim_step (auto checkpoints included), one server | 308 |
+| `task_delivery` | log-to-dispatch wait of 200 tasks sent one at a time through 3 servers, summed by the owner | 305 |
+| `cross_server_sample` | 76 samples one at a time through 3 servers, most read from another server than the one that took them | 308 |
+| `lease_renewal` | one renewal round of a server that owns 13,000 models | 291 |
+| `gate_orgs` | 4 orgs × 2 models × 9 rounds at once, on a worker that runs one engine call at a time | 292 |
+
+A renewal round grows faster than the models a server owns (199ms at 10,000, 355ms at
+15,000), and a round past the 2s renewal timeout makes the server fence itself.
+
+The long run drove the compose cluster, three servers and one mock worker, for an hour
+on the same host: 2 orgs × 3 models, each round a forward_backward of 4 × 256 tokens,
+an optim_step, and 8 samples, plus a new sampler every 15s, a save every 5 minutes,
+and a new training client from the last save every 10. Sweeps ran every minute and
+removed task results after 5. Each run made about 21,400 rounds and 171,000 samples
+without an error. Server `RssAnon` in MB, the median over the three servers and five
+minutes:
+
+| Allocator | Start | 20 min | 40 min | 60 min | 10 min idle |
+|---|---|---|---|---|---|
+| glibc malloc | 3 | 40 | 75 | 100 | 103 |
+| jemalloc | 10 | 48 | 53 | 62 | 52 |
+
+The gauged total stayed near 1.9 MB, and heap profiles put the live heap at 9 to 20
+MB. glibc's 21 to 23 arenas kept what was freed: at 58 minutes `malloc_stats` counted
+about 20 MB in use, and at idle `malloc_trim` returned 46 of 105 MB. jemalloc returns
+freed pages after 10s, so its RSS falls once load stops. What it keeps above the live
+heap is fragmentation across its per-thread arenas; in a 20-minute run, `narenas:4`
+held 18% and `narenas:1` 31% less than the default of four per CPU.

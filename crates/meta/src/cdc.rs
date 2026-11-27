@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use error_stack::Report;
+use metrl_telemetry::metric;
 use metrl_types::{OrgId, RequestId, Seq, ServerId, WorkerId};
 use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
 use tokio::sync::watch;
@@ -95,6 +96,8 @@ async fn run(
     // on a frozen link never notices. The slot is temporary, so there is
     // nothing to stop gracefully.
     stream.abort();
+    // A transaction the stream ended in is dropped with its decoded changes.
+    metrics::gauge!(metric::CDC_BACKLOG_BYTES).set(0.0);
     result
 }
 
@@ -128,6 +131,10 @@ async fn replicate(
         .change_context(MetaError::Cdc)
         .attach("scan timed out")??;
     scanned.fresh_at = Some(requested_at);
+    // A view already loaded is rebuilt: an earlier stream ended.
+    if *ready.borrow() {
+        metrics::counter!(metric::CDC_RESYNCS_TOTAL).increment(1);
+    }
     state.send_replace(scanned);
     ready.send_replace(true);
     tracing::info!(%slot, "view loaded, streaming changes");
@@ -135,6 +142,8 @@ async fn replicate(
     stream.start().await.change_context(MetaError::Cdc)?;
     let mut relations = HashMap::new();
     let mut pending = Vec::new();
+    // Bytes of change data decoded for a transaction not yet applied.
+    let mut backlog = 0_u64;
     let mut deadline = tokio::time::Instant::now() + heartbeat::TIMEOUT;
     loop {
         let Ok(event) = tokio::time::timeout_at(deadline, stream.recv()).await else {
@@ -148,10 +157,14 @@ async fn replicate(
         };
         match event {
             ReplicationEvent::XLogData { data, .. } => {
+                backlog += data.len() as u64;
+                metrics::gauge!(metric::CDC_BACKLOG_BYTES).set(backlog as f64);
                 decode(data, &mut relations, &mut pending)?;
             }
             ReplicationEvent::Commit { end_lsn, .. } => {
                 commit(state, &mut pending);
+                backlog = 0;
+                metrics::gauge!(metric::CDC_BACKLOG_BYTES).set(0.0);
                 stream.update_applied_lsn(end_lsn);
             }
             // Transactions that touch no published table send no Commit, so

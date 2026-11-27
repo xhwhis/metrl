@@ -174,12 +174,10 @@ impl metrl_worker::Trainer for PythonTrainer {
         &self, model: ModelId, base_model: &str, rank: u32, seed: u64,
     ) -> Result<(), Report<WorkerError>> {
         self.0
-            .call(|py, engine| {
-                engine.call_method1(
-                    py,
-                    "create_model",
-                    (model.to_string(), base_model, rank, seed),
-                )
+            .call("create_model", |py, ctx| {
+                Ok((ctx, model.to_string(), base_model, rank, seed)
+                    .into_pyobject(py)?
+                    .unbind())
             })
             .await
             .map(drop)
@@ -195,13 +193,15 @@ impl metrl_worker::Trainer for PythonTrainer {
         };
         let output = self
             .0
-            .call(|py, engine| {
+            .call(method, |py, ctx| {
                 let data = request
                     .data
                     .into_iter()
                     .map(|datum| Py::new(py, Datum(datum)))
                     .collect::<PyResult<Vec<_>>>()?;
-                engine.call_method1(py, method, (model.to_string(), data, request.loss_fn))
+                Ok((ctx, model.to_string(), data, request.loss_fn)
+                    .into_pyobject(py)?
+                    .unbind())
             })
             .await?;
         Python::attach(|py| {
@@ -219,7 +219,7 @@ impl metrl_worker::Trainer for PythonTrainer {
     ) -> Result<BTreeMap<String, f64>, Report<WorkerError>> {
         let metrics = self
             .0
-            .call(|py, engine| {
+            .call("optim_step", |py, ctx| {
                 let adam_params = AdamParams {
                     learning_rate: adam_params.learning_rate,
                     beta1: adam_params.beta1,
@@ -228,7 +228,9 @@ impl metrl_worker::Trainer for PythonTrainer {
                     weight_decay: adam_params.weight_decay,
                     grad_clip_norm: adam_params.grad_clip_norm,
                 };
-                engine.call_method1(py, "optim_step", (model.to_string(), adam_params))
+                Ok((ctx, model.to_string(), adam_params)
+                    .into_pyobject(py)?
+                    .unbind())
             })
             .await?;
         Python::attach(|py| metrics.extract(py)).map_err(engine_error)
@@ -239,8 +241,8 @@ impl metrl_worker::Trainer for PythonTrainer {
     ) -> Result<metrl_worker::AdapterWeights, Report<WorkerError>> {
         let weights = self
             .0
-            .call(|py, engine| {
-                engine.call_method1(py, "save_weights_for_sampler", (model.to_string(),))
+            .call("save_weights_for_sampler", |py, ctx| {
+                Ok((ctx, model.to_string()).into_pyobject(py)?.unbind())
             })
             .await?;
         Python::attach(|py| {
@@ -258,7 +260,9 @@ impl metrl_worker::Trainer for PythonTrainer {
     ) -> Result<metrl_worker::TrainingState, Report<WorkerError>> {
         let state = self
             .0
-            .call(|py, engine| engine.call_method1(py, "save_state", (model.to_string(),)))
+            .call("save_state", |py, ctx| {
+                Ok((ctx, model.to_string()).into_pyobject(py)?.unbind())
+            })
             .await?;
         Python::attach(|py| {
             state
@@ -274,9 +278,18 @@ impl metrl_worker::Trainer for PythonTrainer {
         &self, model: ModelId, state: metrl_worker::TrainingState,
     ) -> Result<(), Report<WorkerError>> {
         self.0
-            .call(|py, engine| {
+            .call("load_state", |py, ctx| {
                 let state = Py::new(py, TrainingState(state))?;
-                engine.call_method1(py, "load_state", (model.to_string(), state))
+                Ok((ctx, model.to_string(), state).into_pyobject(py)?.unbind())
+            })
+            .await
+            .map(drop)
+    }
+
+    async fn delete_model(&self, model: ModelId) -> Result<(), Report<WorkerError>> {
+        self.0
+            .call("delete_model", |py, ctx| {
+                Ok((ctx, model.to_string()).into_pyobject(py)?.unbind())
             })
             .await
             .map(drop)

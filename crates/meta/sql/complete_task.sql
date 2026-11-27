@@ -1,10 +1,10 @@
 -- Records a task's outcome and advances `applied`, both only for the owning
--- generation. `owned` is false once a newer generation took the model over. A
--- task that is already applied, or whose outcome is already recorded, records
--- nothing; the log keeps the outcome it has.
+-- generation. `owned` is false once a newer generation took the model over or
+-- its owner ended it. A task that is already applied, or whose outcome is
+-- already recorded, records nothing; the log keeps the outcome it has.
 WITH owner AS (
     SELECT applied FROM models
-    WHERE id = $1 AND generation = $2 AND org_id = $5
+    WHERE id = $1 AND generation = $2 AND org_id = $5 AND ended_at IS NULL
     FOR NO KEY UPDATE
 ),
 recorded AS (
@@ -18,4 +18,4 @@ advanced AS (
     WHERE id = $1 AND generation = $2 AND org_id = $5 AND applied < $3
         AND EXISTS (SELECT FROM recorded WHERE seq = $3)
 )
-SELECT EXISTS (SELECT FROM owner) AS owned
+SELECT EXISTS (SELECT FROM owner) AS owned, EXISTS (SELECT FROM recorded) AS recorded

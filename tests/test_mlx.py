@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import tinker
-from conftest import WORKER, Cluster, spawn
+from conftest import WORKER, Cluster, spawn, wait_for
 
 TINY = "trl-internal-testing/tiny-Qwen3ForCausalLM"
 # Clients see the alias; the worker loads `TINY` from its `path`.
@@ -35,6 +35,7 @@ def worker_config(tmp_path: Path) -> Path:
         "\n".join(
             [
                 'grpc_addr = "127.0.0.1:7590"',
+                'system_addr = "127.0.0.1:7591"',
                 "servers = []",
                 "max_engine_calls = 4",
                 "[engine]",
@@ -119,6 +120,14 @@ def test_rl_loop_and_isolation(cluster: Cluster) -> None:
         assert ours[4] != ours[0], "each round must sample the weights the last one trained"
 
     asyncio.run(run())
+    # Closing the sessions ends their models, and the trainer drops their state.
+    alpha.close("success").result()
+    beta.close("success").result()
+    wait_for(
+        lambda: cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 0,
+        "the trainer kept the closed sessions' models",
+        timeout=20,
+    )
 
 
 def test_random_trainer_kills_keep_the_loss_curve(

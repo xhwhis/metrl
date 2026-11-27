@@ -30,25 +30,45 @@ pub(crate) enum Stop {
 /// A saved low-rank adapter to sample with. Its files never change, so engines
 /// may cache what `load` returns under `key`.
 #[pyclass(frozen, module = "metrl._core")]
-pub(crate) struct Adapter(metrl_worker::Adapter);
+pub(crate) struct Adapter {
+    adapter: metrl_worker::Adapter,
+    /// The trace of the engine call that was given it, which a load joins.
+    /// A load other calls share appears in this call's trace only.
+    call: metrl_telemetry::trace::Context,
+}
 
 #[pymethods]
 impl Adapter {
     #[getter]
     fn key(&self) -> &str {
-        self.0.key()
+        self.adapter.key()
     }
 
     /// Downloads and decodes the adapter.
     async fn load(&self) -> PyResult<AdapterWeights> {
         use tracing::Instrument;
-        let adapter = self.0.clone();
-        let span = tracing::info_span!("load_adapter", key = adapter.key());
+        let adapter = self.adapter.clone();
+        let span = tracing::info_span!(
+            parent: None,
+            "download_adapter",
+            key = adapter.key(),
+            otel.status_code = tracing::field::Empty,
+        );
+        metrl_telemetry::trace::follow(&span, &self.call);
+        let downloading = span.clone();
         // Object store clients need the Tokio runtime; dropping the handle
         // when Python cancels the call aborts the download.
         let loading = tokio_util::task::AbortOnDropHandle::new(
-            pyo3_async_runtimes::tokio::get_runtime()
-                .spawn(async move { adapter.load().await }.instrument(span)),
+            pyo3_async_runtimes::tokio::get_runtime().spawn(
+                async move {
+                    let loaded = adapter.load().await;
+                    if loaded.is_err() {
+                        downloading.record("otel.status_code", "error");
+                    }
+                    loaded
+                }
+                .instrument(span),
+            ),
         );
         loading
             .await
@@ -125,7 +145,13 @@ impl metrl_worker::Sampler for PythonSampler {
     ) -> Result<worker::SampleResponse, Report<WorkerError>> {
         let response = self
             .0
-            .call(|py, engine| {
+            .call("sample", |py, ctx| {
+                let adapter = adapter.map(|adapter| {
+                    Adapter {
+                        adapter,
+                        call: ctx.0.clone(),
+                    }
+                });
                 let params = SamplingParams {
                     max_tokens: request.max_tokens,
                     seed: request.seed,
@@ -140,19 +166,18 @@ impl metrl_worker::Sampler for PythonSampler {
                         }
                     }),
                 };
-                engine.call_method1(
-                    py,
-                    "sample",
-                    (
-                        request.model_id,
-                        request.base_model,
-                        adapter.map(Adapter),
-                        request.prompt,
-                        request.num_samples,
-                        params,
-                        request.prompt_logprobs,
-                    ),
+                Ok((
+                    ctx,
+                    request.model_id,
+                    request.base_model,
+                    adapter,
+                    request.prompt,
+                    request.num_samples,
+                    params,
+                    request.prompt_logprobs,
                 )
+                    .into_pyobject(py)?
+                    .unbind())
             })
             .await?;
         Python::attach(|py| {

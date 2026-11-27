@@ -1,9 +1,9 @@
 -- Records the auto checkpoint of seq $3 and keeps only it and the newest one
 -- before it, all only for the owning generation. `owned` is false once a newer
--- generation took the model over.
+-- generation took the model over or its owner ended it.
 WITH owner AS (
     SELECT id FROM models
-    WHERE id = $1 AND generation = $2 AND org_id = $4
+    WHERE id = $1 AND generation = $2 AND org_id = $4 AND ended_at IS NULL
     FOR NO KEY UPDATE
 ),
 inserted AS (

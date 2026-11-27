@@ -31,6 +31,16 @@ pub struct ServerConfig {
     pub database_url: String,
     pub object: ObjectConfig,
     pub sweep: SweepConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// Where traces go. The table may be left out.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TelemetryConfig {
+    /// OTLP gRPC endpoint such as `http://127.0.0.1:4317`, plain HTTP only;
+    /// unset or empty exports no traces.
+    pub otlp_endpoint: Option<String>,
 }
 
 /// When task results expire, and how servers sweep expired task results and
@@ -58,6 +68,7 @@ impl fmt::Debug for ServerConfig {
             .field("system_addr", &self.system_addr)
             .field("object", &self.object)
             .field("sweep", &self.sweep)
+            .field("telemetry", &self.telemetry)
             .finish_non_exhaustive()
     }
 }
@@ -65,6 +76,8 @@ impl fmt::Debug for ServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkerConfig {
     pub grpc_addr: SocketAddr,
+    /// Where `/metrics` and `/healthz` are served, cluster-internal.
+    pub system_addr: SocketAddr,
     /// Address servers dial; defaults to the bound gRPC address. Required when
     /// `grpc_addr` binds a wildcard address such as `0.0.0.0`.
     pub advertise_addr: Option<String>,
@@ -78,6 +91,8 @@ pub struct WorkerConfig {
     pub engine: EngineConfig,
     pub bases: Vec<BaseConfig>,
     pub object: ObjectConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 /// Where task inputs, outputs, and checkpoints live. Credentials come from

@@ -8,7 +8,9 @@
 -- generation, which fences the previous owner's writes. Each lease this server
 -- then holds is handed to the live server the model ranks first for, when that
 -- is another; this server runs the model until that one takes it, so a model
--- handed to a server that never renews stays where it is.
+-- handed to a server that never renews stays where it is. A model that ended
+-- after its session did is taken only until its trainer dropped its state.
+-- `ended` tells the owner a model's session ended, so it ends the model.
 WITH live AS (SELECT id FROM servers WHERE alive_until > now())
 UPDATE models
 SET
@@ -27,20 +29,27 @@ SET
         $1
     )
 WHERE
-    (owner_server = $1 AND lease_until > now())
-    OR handoff_to = $1
-    OR (
-        (owner_server IS NULL OR lease_until <= now())
-        AND (
-            coalesce(lease_until, created_at) <= now() - make_interval(secs => $2)
-            OR $1 = (
-                SELECT live.id FROM live
-                WHERE live.id IS DISTINCT FROM models.owner_server OR live.id = $1
-                ORDER BY sha256(convert_to(models.id || live.id::text, 'UTF8')) DESC
-                LIMIT 1
+    (ended_at IS NULL OR worker_id IS NOT NULL)
+    AND (
+        (owner_server = $1 AND lease_until > now())
+        OR handoff_to = $1
+        OR (
+            (owner_server IS NULL OR lease_until <= now())
+            AND (
+                coalesce(lease_until, created_at) <= now() - make_interval(secs => $2)
+                OR $1 = (
+                    SELECT live.id FROM live
+                    WHERE live.id IS DISTINCT FROM models.owner_server OR live.id = $1
+                    ORDER BY sha256(convert_to(models.id || live.id::text, 'UTF8')) DESC
+                    LIMIT 1
+                )
             )
         )
     )
 RETURNING
     id, org_id, base, base_revision, lora_rank, seed, generation, applied, worker_id,
-    source_prefix, source_optimizer
+    source_prefix, source_optimizer,
+    ended_at IS NOT NULL OR NOT EXISTS (
+        SELECT FROM sessions s
+        WHERE s.id = models.session_id AND s.org_id = models.org_id AND s.expires_at > now()
+    ) AS ended

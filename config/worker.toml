@@ -1,4 +1,5 @@
 grpc_addr = "127.0.0.1:7590"
+system_addr = "0.0.0.0:7591"
 servers = ["http://127.0.0.1:7581"]
 max_engine_calls = 4
 
@@ -14,3 +15,7 @@ access_key_id = "metrl"
 [[bases]]
 name = "mock"
 roles = ["trainer", "sampler"]
+
+# Spans go to this OTLP gRPC endpoint over plain HTTP; unset or empty exports none.
+[telemetry]
+# otlp_endpoint = "http://127.0.0.1:4317"

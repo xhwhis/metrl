@@ -12,6 +12,7 @@ use metrl_proto::peer::peer_service_server::{PeerService, PeerServiceServer};
 use metrl_proto::peer::{
     self, GetSampleResultRequest, GetSampleResultResponse, get_sample_result_response,
 };
+use metrl_telemetry::trace::Propagate;
 use metrl_types::{ErrorCategory, OrgId, RequestId, ServerId};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -66,7 +67,7 @@ impl Peers {
         let mut call = Request::new(request);
         call.set_timeout(wait + Duration::from_secs(5));
         let attach = || format!("sample {} on server {}", id.0, holder.id.0);
-        let response = match PeerServiceClient::new(channel)
+        let response = match PeerServiceClient::with_interceptor(channel, Propagate)
             .get_sample_result(call)
             .await
         {

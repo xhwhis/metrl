@@ -18,7 +18,8 @@ from typing import BinaryIO
 import httpx
 import pytest
 
-SERVER = Path("target/debug/metrl-server")
+# `just bench` runs a release build instead.
+SERVER = Path(os.environ.get("METRL_TEST_SERVER", "target/debug/metrl-server"))
 WORKER = Path(sys.executable).with_name("metrl-worker")
 BALANCER = Path(__file__).with_name("balancer.py")
 SQL = Path(__file__).with_name("sql")
@@ -67,6 +68,10 @@ class Cluster:
     servers: list[subprocess.Popen[bytes]]
     # Each server's own URL, in the order of `servers`.
     server_urls: list[str]
+    # Each server's `/metrics` URL, in the order of `servers`.
+    server_metrics_urls: list[str]
+    # The worker's `/metrics` URL.
+    worker_metrics_url: str
     # Each server's environment, in the order of `servers`; a process started
     # with one listens where that server did.
     server_envs: list[dict[str, str]]
@@ -76,6 +81,18 @@ class Cluster:
     worker_env: dict[str, str]
     # The object store's root, when it is a local directory.
     object_dir: Path | None
+
+    def metrics(self, url: str) -> dict[str, float]:
+        """Scrapes a `/metrics` endpoint into a map from each sample's full
+        series (name plus labels) to its value."""
+        samples: dict[str, float] = {}
+        response = httpx.get(url, timeout=5)
+        response.raise_for_status()
+        for line in response.text.splitlines():
+            if line and not line.startswith("#"):
+                series, value = line.rsplit(" ", 1)
+                samples[series] = float(value)
+        return samples
 
     def psql(self, script: str, **variables: str) -> str:
         return psql(script, self.database, **variables)
@@ -236,7 +253,7 @@ def cluster(
     worker_extra_env: dict[str, str],
 ) -> Iterator[Cluster]:
     name = f"metrl_test_{uuid.uuid4().hex[:12]}"
-    balancer, worker_grpc, *server_ports = free_ports(2 + 3 * servers)
+    balancer, worker_grpc, worker_system, *server_ports = free_ports(3 + 3 * servers)
     # Each server's HTTP, gRPC, and system ports.
     ports = list(itertools.batched(server_ports, 3, strict=True))
     object_dir = tmp_path / "objects" if local_objects else None
@@ -268,6 +285,7 @@ def cluster(
         | {
             "METRL_CONFIG": str(worker_config),
             "METRL_GRPC_ADDR": f"127.0.0.1:{worker_grpc}",
+            "METRL_SYSTEM_ADDR": f"127.0.0.1:{worker_system}",
             "METRL_SERVERS": ",".join(f"http://127.0.0.1:{grpc}" for _, grpc, _ in ports),
             "METRL_MOCK_FAULT": mock_fault,
         }
@@ -303,6 +321,8 @@ def cluster(
             server=processes[0],
             servers=processes[:servers],
             server_urls=urls,
+            server_metrics_urls=[f"http://127.0.0.1:{system}/metrics" for _, _, system in ports],
+            worker_metrics_url=f"http://127.0.0.1:{worker_system}/metrics",
             server_envs=envs,
             worker=worker,
             env=envs[0],

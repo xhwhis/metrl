@@ -71,8 +71,10 @@ async fn round(
     // keeps its files until the next round, which sees the row that names
     // them. Even when deleting objects failed, so that one object the store
     // keeps refusing cannot keep expired rows forever.
+    // Kept past their end, so retried finishes answer 200 and heartbeats
+    // answer 410 instead of 404.
     let sessions = sweep
-        .delete_expired_sessions()
+        .delete_expired_sessions(Duration::from_secs(600))
         .await
         .change_context(DATABASE)?;
     let checkpoints = sweep

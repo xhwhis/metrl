@@ -72,6 +72,11 @@ pub trait Trainer: Send + Sync + 'static {
     fn load_state(
         &self, model: ModelId, state: TrainingState,
     ) -> impl Future<Output = Result<(), Report<WorkerError>>> + Send;
+
+    /// Drops the model's state, if it holds any, as its session ended.
+    fn delete_model(
+        &self, model: ModelId,
+    ) -> impl Future<Output = Result<(), Report<WorkerError>>> + Send;
 }
 
 /// A trainer's saved state, in tensors whose names and layout only its engine

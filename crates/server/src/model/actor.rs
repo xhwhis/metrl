@@ -3,11 +3,14 @@ use std::time::{Instant, SystemTime};
 
 use metrl_meta::{Lease, Store, View};
 use metrl_scheduler::model::{self, Effect, Event, State};
+use metrl_telemetry::metric;
 use metrl_types::{ErrorCategory, Outcome};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::Workers;
-use crate::model::dispatch::{self, Binding, Finished, Owner};
+use crate::model::dispatch::{self, Binding, Fail, Finished, Owner};
+use crate::model::end;
 
 struct Actor {
     owner: Owner,
@@ -18,10 +21,20 @@ struct Actor {
     running: JoinSet<Finished>,
 }
 
+enum Stop {
+    /// A newer generation owns the model.
+    Fenced,
+    /// The model's session ended, and any Bind in flight has recorded its
+    /// trainer.
+    Ended,
+}
+
 /// Runs the model's task log for the lease's generation. Returns once a
-/// newer generation owns the model; the lease supervisor aborts it sooner if
-/// the lease lapses.
-pub(super) async fn run(lease: Lease, store: Store, mut view: View, workers: Workers) {
+/// newer generation owns the model, or ends the model once `ended` is
+/// cancelled; the lease supervisor aborts it sooner if the lease lapses.
+pub(super) async fn run(
+    lease: Lease, store: Store, mut view: View, workers: Workers, ended: CancellationToken,
+) {
     tracing::info!(applied = lease.applied.0, "owning model");
     // The lease was taken before this instant. Until the view holds every
     // commit made before it, it may still show a task as pending that the
@@ -30,6 +43,10 @@ pub(super) async fn run(lease: Lease, store: Store, mut view: View, workers: Wor
     let acquired = Instant::now();
     while !view.applied_through(acquired) {
         view.changed().await;
+    }
+    if ended.is_cancelled() {
+        end::finish(lease, store, view, workers).await;
+        return;
     }
     let mut state = State::default();
     let acquired = Event::OwnershipAcquired {
@@ -42,28 +59,82 @@ pub(super) async fn run(lease: Lease, store: Store, mut view: View, workers: Wor
         store,
         view: view.clone(),
         workers,
+        ended: ended.clone(),
+    };
+    let binding = tokio::select! {
+        biased;
+        () = ended.cancelled() => {
+            end::finish(owner.lease, owner.store, view, owner.workers).await;
+            return;
+        }
+        binding = Binding::new(&owner) => binding,
     };
     let mut actor = Actor {
-        binding: Some(Binding::new(&owner).await),
+        binding: Some(binding),
         owner,
         view,
         state,
         running: JoinSet::new(),
     };
-    if actor.apply(effects).await.is_break() {
+    let stop = match actor.apply(effects).await {
+        ControlFlow::Break(stop) => stop,
+        ControlFlow::Continue(()) => {
+            loop {
+                if let ControlFlow::Break(stop) = actor.next().await {
+                    break stop;
+                }
+            }
+        }
+    };
+    let fenced = match stop {
+        Stop::Fenced => true,
+        Stop::Ended => {
+            match actor.binding {
+                Some(binding) => !dispatch::record_unrecorded(&actor.owner, binding).await,
+                None => false,
+            }
+        }
+    };
+    if fenced {
+        tracing::info!("a newer generation owns the model");
         return;
     }
-    while actor.next().await.is_continue() {}
-    tracing::info!("a newer generation owns the model");
+    end::finish(
+        actor.owner.lease,
+        actor.owner.store,
+        actor.view,
+        actor.owner.workers,
+    )
+    .await;
 }
 
 impl Actor {
     /// Feeds the log, then waits for and handles one wakeup.
-    async fn next(&mut self) -> ControlFlow<()> {
+    async fn next(&mut self) -> ControlFlow<Stop> {
+        if self.owner.ended.is_cancelled() {
+            let Some(finished) = self.running.join_next().await else {
+                return ControlFlow::Break(Stop::Ended);
+            };
+            return match finished.expect("dispatch tasks are never aborted while the actor runs") {
+                Finished::Executed { binding, .. } => {
+                    self.binding = Some(binding);
+                    ControlFlow::Break(Stop::Ended)
+                }
+                Finished::Ended => ControlFlow::Break(Stop::Ended),
+                Finished::Fenced => ControlFlow::Break(Stop::Fenced),
+            };
+        }
         let effects = self.feed();
         self.apply(effects).await?;
+        if self.owner.ended.is_cancelled() {
+            return ControlFlow::Continue(());
+        }
         let deadline = model::next_deadline(&self.state);
         tokio::select! {
+            biased;
+            () = self.owner.ended.cancelled(), if self.running.is_empty() => {
+                ControlFlow::Break(Stop::Ended)
+            }
             () = self.view.changed() => ControlFlow::Continue(()),
             Some(finished) = self.running.join_next() => {
                 match finished.expect("dispatch tasks are never aborted while the actor runs") {
@@ -76,7 +147,8 @@ impl Actor {
                         let effects = model::on_event(&mut self.state, Instant::now(), executed);
                         self.apply(effects).await
                     }
-                    Finished::Fenced => ControlFlow::Break(()),
+                    Finished::Ended => ControlFlow::Break(Stop::Ended),
+                    Finished::Fenced => ControlFlow::Break(Stop::Fenced),
                 }
             }
             () = async {
@@ -126,9 +198,12 @@ impl Actor {
             .collect()
     }
 
-    async fn apply(&mut self, effects: Vec<Effect>) -> ControlFlow<()> {
+    async fn apply(&mut self, effects: Vec<Effect>) -> ControlFlow<Stop> {
         use tracing::Instrument;
         for effect in effects {
+            if self.owner.ended.is_cancelled() {
+                return ControlFlow::Continue(());
+            }
             match effect {
                 Effect::Execute { seq, request, .. } => {
                     let Some(task) = self.view.task(self.owner.lease.model, seq) else {
@@ -142,7 +217,17 @@ impl Actor {
                         .binding
                         .take()
                         .expect("the scheduler runs one task at a time");
-                    let span = tracing::info_span!("task", seq = seq.0, request_id = %request.0);
+                    let span = tracing::info_span!(
+                        "task",
+                        seq = seq.0,
+                        request_id = %request.0,
+                        kind = metric::task_kind(&task.input),
+                        otel.status_code = tracing::field::Empty,
+                    );
+                    // Continues the submitter's trace, wherever it was taken.
+                    if let Some(traceparent) = &task.trace_ctx {
+                        metrl_telemetry::trace::set_parent(&span, traceparent);
+                    }
                     self.running.spawn(
                         dispatch::execute(self.owner.clone(), task, binding).instrument(span),
                     );
@@ -155,8 +240,10 @@ impl Actor {
                             missing.0
                         ),
                     };
-                    if !dispatch::fail(&self.owner, seq, &outcome).await {
-                        return ControlFlow::Break(());
+                    match dispatch::fail(&self.owner, seq, &outcome).await {
+                        Fail::Recorded => {}
+                        Fail::Fenced => return ControlFlow::Break(Stop::Fenced),
+                        Fail::Ended => return ControlFlow::Continue(()),
                     }
                 }
             }

@@ -6,6 +6,11 @@ pub enum ServerError {
     NotFound,
     #[error("sampling result expired")]
     Gone,
+    /// A session that expired or finished, until a sweep deletes it, or a
+    /// model whose session ended. The SDK stops heartbeating a session
+    /// answered so.
+    #[error("session ended")]
+    SessionEnded,
     /// A task result past its retention, or a request for a task whose
     /// result expired and that a sweep deleted since.
     #[error("result expired")]

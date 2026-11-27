@@ -37,6 +37,15 @@ pub(crate) async fn heartbeat(
     Ok(Json(json!({})))
 }
 
+/// `ServiceClient.close` finishes its session. The reason and detail it sends
+/// are not kept, since Metrl reports no session status.
+pub(crate) async fn finish_session(
+    Org(org): Org, State(sessions): State<Sessions>, ApiPath(id): ApiPath<SessionId>,
+) -> Result<Json<Value>, ApiError> {
+    sessions.finish(&org, id).await?;
+    Ok(Json(json!({})))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CreateSampler {
     session_id: SessionId,

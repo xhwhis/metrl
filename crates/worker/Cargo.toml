@@ -12,12 +12,15 @@ workspace = true
 failpoints = ["fail/failpoints"]
 
 [dependencies]
+axum = { workspace = true }
 bytes = { workspace = true }
 error-stack = { workspace = true }
 fail = { workspace = true }
+metrics = { workspace = true }
 metrl-config = { workspace = true }
 metrl-object = { workspace = true }
 metrl-proto = { workspace = true }
+metrl-telemetry = { workspace = true }
 metrl-types = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }

@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from metrl._core import Adapter, SampleResponse, SamplingParams
+from metrl._core import Adapter, Context, SampleResponse, SamplingParams
 
 
 class Sampler(Protocol):
@@ -12,10 +12,14 @@ class Sampler(Protocol):
     Cache loaded adapters by `Adapter.key`, and let requests that arrive while
     an adapter loads wait for that load instead of starting another: after a
     save, many samples of the new adapter arrive at once.
+
+    `ctx` traces the call: wrap each of its phases, such as loading an adapter
+    and computing, in `with ctx.span(name):`.
     """
 
     async def sample(
         self,
+        ctx: Context,
         model_id: str,
         base_model: str,
         adapter: Adapter | None,

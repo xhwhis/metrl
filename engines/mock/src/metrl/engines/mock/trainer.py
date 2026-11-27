@@ -10,6 +10,7 @@ from metrl.worker import (
     AdamParams,
     AdapterWeights,
     ComputeThread,
+    Context,
     Datum,
     ForwardBackwardOutput,
     TensorData,
@@ -46,7 +47,9 @@ class Trainer:
         self._faults = faults
         self._models: dict[str, _Model] = {}
 
-    async def create_model(self, model_id: str, base_model: str, rank: int, seed: int) -> None:
+    async def create_model(
+        self, ctx: Context, model_id: str, base_model: str, rank: int, seed: int
+    ) -> None:
         await self._faults.before("create_model")
 
         def run() -> None:
@@ -56,18 +59,20 @@ class Trainer:
         await self._compute.run(run)
 
     async def forward(
-        self, model_id: str, data: list[Datum], loss_fn: str
+        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         await self._faults.before("forward")
         return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=False))
 
     async def forward_backward(
-        self, model_id: str, data: list[Datum], loss_fn: str
+        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         await self._faults.before("forward_backward")
         return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=True))
 
-    async def optim_step(self, model_id: str, adam_params: AdamParams) -> dict[str, float]:
+    async def optim_step(
+        self, ctx: Context, model_id: str, adam_params: AdamParams
+    ) -> dict[str, float]:
         await self._faults.before("optim_step")
 
         def run() -> dict[str, float]:
@@ -89,12 +94,12 @@ class Trainer:
 
         return await self._compute.run(run)
 
-    async def save_weights_for_sampler(self, model_id: str) -> AdapterWeights:
+    async def save_weights_for_sampler(self, ctx: Context, model_id: str) -> AdapterWeights:
         await self._faults.before("save_weights_for_sampler")
 
         return await self._compute.run(lambda: _adapter(self._models[model_id]))
 
-    async def save_state(self, model_id: str) -> TrainingState:
+    async def save_state(self, ctx: Context, model_id: str) -> TrainingState:
         await self._faults.before("save_state")
 
         def run() -> TrainingState:
@@ -106,7 +111,7 @@ class Trainer:
 
         return await self._compute.run(run)
 
-    async def load_state(self, model_id: str, state: TrainingState) -> None:
+    async def load_state(self, ctx: Context, model_id: str, state: TrainingState) -> None:
         await self._faults.before("load_state")
 
         def run() -> None:
@@ -115,6 +120,14 @@ class Trainer:
             optimizer = state.optimizer
             moment = _FRESH_MOMENT if optimizer is None else _digest_of(optimizer, "moment")
             model.state, model.moment, model.pending = weights, moment, b""
+
+        await self._compute.run(run)
+
+    async def delete_model(self, ctx: Context, model_id: str) -> None:
+        await self._faults.before("delete_model")
+
+        def run() -> None:
+            self._models.pop(model_id, None)
 
         await self._compute.run(run)
 

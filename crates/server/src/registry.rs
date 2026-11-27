@@ -11,8 +11,10 @@ use metrl_proto::server::{
 };
 use metrl_proto::worker::worker_service_client::WorkerServiceClient;
 use metrl_proto::worker::{self, DescribeRequest};
+use metrl_telemetry::trace::Propagate;
 use metrl_types::{Base, Role, WorkerId};
 use parking_lot::Mutex;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -34,7 +36,8 @@ pub struct Workers {
 
 pub(crate) struct Live {
     pub(crate) id: WorkerId,
-    pub(crate) client: WorkerServiceClient<Channel>,
+    /// Each call continues the caller's trace on the worker.
+    pub(crate) client: WorkerServiceClient<InterceptedService<Channel, Propagate>>,
     bases: Vec<Base>,
 }
 
@@ -70,7 +73,7 @@ impl Workers {
                 };
                 Some(Live {
                     id: worker.id,
-                    client: WorkerServiceClient::new(channel),
+                    client: WorkerServiceClient::with_interceptor(channel, Propagate),
                     bases: worker.bases,
                 })
             })
@@ -270,7 +273,9 @@ fn status(report: &Report<ServerError>) -> Status {
     let message = report.current_context().to_string();
     match report.current_context() {
         ServerError::Invalid(_) | ServerError::Expired => Status::invalid_argument(message),
-        ServerError::NotFound | ServerError::Gone => Status::not_found(message),
+        ServerError::NotFound | ServerError::Gone | ServerError::SessionEnded => {
+            Status::not_found(message)
+        }
         ServerError::Unauthorized => Status::unauthenticated(message),
         ServerError::Capacity(_) => Status::resource_exhausted(message),
         ServerError::Unavailable(_) => Status::unavailable(message),

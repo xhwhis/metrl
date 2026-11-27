@@ -47,13 +47,22 @@ pub struct Identity {
     pub bases: Vec<worker::Base>,
 }
 
+/// The addresses a worker binds and the router for its system port.
+pub struct Serving {
+    /// The gRPC port servers dial.
+    pub grpc_addr: SocketAddr,
+    /// The system port serving `/metrics` and `/healthz`.
+    pub system_addr: SocketAddr,
+    pub system: axum::Router,
+}
+
 /// Serves the worker gRPC API and keeps it registered until `shutdown` is
 /// cancelled. It then unregisters while still serving, so no server routes to
 /// a closed listener, and lets requests in flight finish. At most
 /// `max_engine_calls` engine calls run at once; the rest wait, shared among
 /// their orgs by weight.
 pub async fn serve<S: Sampler, T: Trainer>(
-    identity: Identity, addr: SocketAddr, object: &ObjectConfig, max_engine_calls: NonZeroUsize,
+    identity: Identity, serving: Serving, object: &ObjectConfig, max_engine_calls: NonZeroUsize,
     sampler: S, trainer: T, shutdown: CancellationToken,
 ) -> Result<(), Report<WorkerError>> {
     use error_stack::ResultExt;
@@ -65,6 +74,11 @@ pub async fn serve<S: Sampler, T: Trainer>(
     if fail::has_failpoints() {
         FAILPOINTS.call_once(|| std::mem::forget(fail::FailScenario::setup()));
     }
+    let Serving {
+        grpc_addr: addr,
+        system_addr,
+        system,
+    } = serving;
     let object = metrl_object::open(object)
         .change_context(WorkerError::Failed)
         .attach_with(|| format!("open object store {object:?}"))?;
@@ -87,6 +101,12 @@ pub async fn serve<S: Sampler, T: Trainer>(
             "cannot advertise wildcard address {advertise}; set advertise_addr"
         )));
     }
+    // Bound before registering, so a port in use fails before any server
+    // learns of this worker.
+    let system_listener = TcpListener::bind(system_addr)
+        .await
+        .change_context(WorkerError::Failed)
+        .attach_with(|| format!("bind system {system_addr}"))?;
     tracing::info!(%bound, %advertise, worker_id = %identity.id.0, "worker listening");
 
     // Cancelled once the worker has unregistered, or if registration panics.
@@ -101,8 +121,26 @@ pub async fn serve<S: Sampler, T: Trainer>(
         )
         .instrument(tracing::info_span!("register")),
     );
+    // Stopped only after the drain, so health checks and scrapes answer while
+    // requests finish.
+    let system_stop = CancellationToken::new();
+    let system_served = tokio::spawn(
+        {
+            let stop = system_stop.clone();
+            async move {
+                if let Err(error) = axum::serve(system_listener, system)
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                {
+                    tracing::warn!(%error, "system endpoint stopped");
+                }
+            }
+        }
+        .instrument(tracing::info_span!("system")),
+    );
     let gate = Arc::new(Gate::new(max_engine_calls));
     let listening = tonic::transport::Server::builder()
+        .trace_fn(metrl_telemetry::trace::grpc_span)
         .add_service(WorkerServiceServer::new(Worker {
             id: identity.id,
             bases: identity.bases,
@@ -124,6 +162,8 @@ pub async fn serve<S: Sampler, T: Trainer>(
     };
     shutdown.cancel();
     registration.await.ok();
+    system_stop.cancel();
+    system_served.await.ok();
     served
 }
 

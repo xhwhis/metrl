@@ -17,7 +17,7 @@ up:
 
 # Delete all local data and recreate the schema
 db-reset:
-    docker compose --profile cluster down --volumes
+    docker compose --profile cluster --profile observability down --volumes
     docker compose up -d --wait
     docker compose run --rm rustfs-init
     cargo run -p metrl-bin --bin metrl-server -- migrate
@@ -30,9 +30,11 @@ dev: up
 worker config="config/worker.toml":
     METRL_OBJECT__SECRET_ACCESS_KEY=metrl-dev-secret uv run --no-sync metrl-worker --config {{config}}
 
-# Three servers behind a load balancer on 7580 and a mock worker, built from this checkout
-cluster: up
-    docker compose --profile cluster up -d --build --wait
+# Three servers behind a load balancer on 7580 and a mock worker, built from this checkout;
+# `just cluster observability` adds Grafana on 3000 with their metrics and traces
+cluster *profiles: up
+    OTLP_ENDPOINT={{ if profiles =~ "observability" { "http://lgtm:4317" } else { "" } }} \
+        docker compose --profile cluster {{ prepend("--profile ", profiles) }} up -d --build --wait
 
 # Create an API key for an org and print it
 key org:
@@ -72,12 +74,19 @@ test-mlx: up
     uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
     uv run --no-sync pytest -q tests/test_mlx.py
 
-# Everything CI checks except the stable toolchain
+# Everything CI checks except the stable toolchain, image build, and macOS MLX job
 check: lint test
 
 # Regenerate proto/tinker.proto from the locked tinker SDK
 tinker-proto:
     uv run --no-sync python scripts/dump_tinker_proto.py
+
+# Scenario benchmarks on release builds and the mock engine, as median integer ms; outside
+# `check`. The release wheel stays installed until `just test` or `just setup` rebuilds it.
+bench *args: up
+    cargo build --release -p metrl-bin --bin metrl-server
+    uv run --no-sync maturin develop --release --uv --generate-stubs
+    METRL_TEST_SERVER=target/release/metrl-server uv run --no-sync python scripts/bench.py {{args}}
 
 # Record a CPU profile of the server with samply
 profile:

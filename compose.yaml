@@ -3,6 +3,9 @@ x-server: &server
   image: metrl-server
   build: {context: ., target: server}
   profiles: [cluster]
+  read_only: true
+  # A heap profile is dumped to a temporary file before it is served.
+  tmpfs: [/tmp]
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -13,6 +16,7 @@ x-server: &server
     METRL_GRPC_ADDR: 0.0.0.0:7581
     METRL_OBJECT__ENDPOINT: http://rustfs:9000
     METRL_OBJECT__SECRET_ACCESS_KEY: metrl-dev-secret
+    METRL_TELEMETRY__OTLP_ENDPOINT: ${OTLP_ENDPOINT:-}
 
 services:
   postgres:
@@ -85,15 +89,18 @@ services:
     image: metrl-worker
     build: {context: ., target: worker}
     profiles: [cluster]
+    read_only: true
     depends_on:
       rustfs-init:
         condition: service_completed_successfully
     environment:
       METRL_GRPC_ADDR: 0.0.0.0:7590
+      METRL_SYSTEM_ADDR: 0.0.0.0:7591
       METRL_ADVERTISE_ADDR: worker:7590
       METRL_SERVERS: http://server-1:7581,http://server-2:7581,http://server-3:7581
       METRL_OBJECT__ENDPOINT: http://rustfs:9000
       METRL_OBJECT__SECRET_ACCESS_KEY: metrl-dev-secret
+      METRL_TELEMETRY__OTLP_ENDPOINT: ${OTLP_ENDPOINT:-}
 
   # Tries another server when one refuses the connection, and stops sending to
   # one whose view is stale.
@@ -110,6 +117,29 @@ services:
       interval: 2s
       retries: 30
 
+  # The `observability` profile (`just cluster observability`) adds Grafana on
+  # 3000 with the Metrl dashboard: Prometheus scrapes every server's and the
+  # worker's `/metrics`, and Tempo receives their spans on 4317, which
+  # OTLP_ENDPOINT=http://lgtm:4317 points them at. For development only.
+  lgtm:
+    image: grafana/otel-lgtm:0.41.1
+    profiles: [observability]
+    configs:
+      - source: prometheus
+        target: /otel-lgtm/prometheus.yaml
+      - source: dashboards
+        target: /otel-lgtm/grafana/conf/provisioning/dashboards/metrl.yaml
+      - source: dashboard
+        target: /otel-lgtm/metrl-dashboard.json
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/metrl-dashboard.json
+    ports: ["127.0.0.1:3000:3000", "127.0.0.1:4317:4317"]
+    # The image's own check, polled every 2s while the stack starts.
+    healthcheck:
+      interval: 30s
+      start_period: 120s
+      start_interval: 2s
+
 configs:
   caddyfile:
     content: |
@@ -124,6 +154,29 @@ configs:
           health_interval 2s
         }
       }
+  # Replaces the image's Prometheus config, which tunes metrics pushed over
+  # OTLP; Metrl's are scraped.
+  prometheus:
+    content: |
+      global:
+        scrape_interval: 5s
+      scrape_configs:
+        - job_name: metrl-server
+          static_configs:
+            - targets: [server-1:7582, server-2:7582, server-3:7582]
+        - job_name: metrl-worker
+          static_configs:
+            - targets: [worker:7591]
+  dashboards:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: Metrl
+          type: file
+          options:
+            path: /otel-lgtm/metrl-dashboard.json
+  dashboard:
+    file: config/grafana-dashboard.json
 
 volumes:
   postgres:

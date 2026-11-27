@@ -4,6 +4,7 @@ import contextlib
 import importlib
 import os
 import signal
+import sys
 import uuid
 from typing import cast
 
@@ -37,5 +38,20 @@ async def run(config: _core.Config) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="metrl-worker", description="Metrl worker")
     parser.add_argument("--config", default=os.environ.get("METRL_CONFIG", "config/worker.toml"))
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("serve", "health"),
+        default="serve",
+        help="serve (default), or health: exit nonzero unless this worker answers /healthz "
+        "on its system port, the image's health check",
+    )
     args = parser.parse_args()
-    uvloop.run(run(_core.Config.load(args.config)))
+    config = _core.Config.load(args.config)
+    if args.command == "health":
+        try:
+            _core.check_health(config)
+        except RuntimeError as error:
+            sys.exit(str(error))
+    else:
+        uvloop.run(run(config))

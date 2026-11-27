@@ -1,31 +1,20 @@
-//! Logging, metrics, and the system endpoints served on the system port.
+//! Logging, metrics, traces, and the system endpoints served on the system
+//! port.
+//!
+//! [`init`] installs the log subscriber, the span exporter when traces are
+//! exported, and a Prometheus recorder, spawns the upkeep that drains
+//! histograms and the sampler that reports the tokio runtime, and returns the
+//! router for `/metrics` and `/healthz`. Metric names are Prometheus-style and
+//! labels are limited to `kind`, `role`, and `status`, as the metric constants
+//! in [`metric`] spell out. [`trace`] carries trace context between processes.
+//! [`probe`] asks a system port for `/healthz`, for container health checks.
 
-use axum::{Router, routing};
-use error_stack::{Report, ResultExt};
-use metrics_exporter_prometheus::PrometheusBuilder;
-use tracing_subscriber::EnvFilter;
+mod error;
+mod health;
+pub mod metric;
+mod setup;
+pub mod trace;
 
-#[derive(Debug, thiserror::Error)]
-#[error("failed to initialize telemetry")]
-pub struct TelemetryError;
-
-/// Installs the global log subscriber, filtered by `RUST_LOG` (default `info`).
-pub fn init_logs() -> Result<(), Report<TelemetryError>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .try_init()
-        .map_err(|error| Report::new(TelemetryError).attach(error.to_string()))
-}
-
-/// Installs the global log subscriber and metrics recorder, and returns the
-/// router for the system port.
-pub fn init() -> Result<Router, Report<TelemetryError>> {
-    init_logs()?;
-    let prometheus = PrometheusBuilder::new()
-        .install_recorder()
-        .change_context(TelemetryError)?;
-    Ok(Router::new().route(
-        "/metrics",
-        routing::get(move || async move { prometheus.render() }),
-    ))
-}
+pub use error::TelemetryError;
+pub use health::probe;
+pub use setup::{Telemetry, init};

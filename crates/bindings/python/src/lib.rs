@@ -17,7 +17,9 @@ mod _core {
     #[pymodule_export]
     use crate::config::{BaseConfig, Config};
     #[pymodule_export]
-    use crate::runtime::serve;
+    use crate::engine::{Context, Phase};
+    #[pymodule_export]
+    use crate::runtime::{check_health, serve};
     #[pymodule_export]
     use crate::sampler::{Adapter, SampleResponse, SampledSequence, SamplingParams};
     #[pymodule_export]

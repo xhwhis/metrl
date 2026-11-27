@@ -19,7 +19,9 @@ ordering, retries, and recovery.
   catches.
 - Lint levels live only in root configs, and source code never suppresses a check.
 - Rust code builds and tests on stable in CI; daily development uses nightly rustfmt.
-- Benchmarks come in M5 as ~300ms scenarios reported in integer milliseconds, outside CI.
+- Benchmarks are ~300ms scenarios on real processes and the mock engine, on release
+  builds, each reported as its median in integer milliseconds; `just bench` runs them,
+  outside CI.
 
 ## Alternatives
 

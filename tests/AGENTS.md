@@ -20,5 +20,9 @@ through the Tinker SDK.
   that the fault took effect, so a build without the feature fails instead of passing
   without the fault.
 - Multi-tenant flows must interleave at least two orgs and match isolated runs.
+- `bench.py` holds the scenario benchmarks, functions named `bench_*` on the same
+  fixtures; `pytest` does not collect it, and `just bench` runs it on release builds
+  through `scripts/bench.py`. Size a scenario to about 300ms, and change its size only
+  together with the numbers in ARCHITECTURE's Operations.
 - Add a test for a user-visible behavior or a real failure mode. Do not add tests for
   coverage or to restate an implementation.

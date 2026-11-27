@@ -14,3 +14,7 @@ access_key_id = "metrl"
 interval = 600
 result_ttl = 3600
 grace = 3600
+
+# Spans go to this OTLP gRPC endpoint over plain HTTP; unset or empty exports none.
+[telemetry]
+# otlp_endpoint = "http://127.0.0.1:4317"

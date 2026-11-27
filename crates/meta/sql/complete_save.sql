@@ -2,12 +2,13 @@
 -- advances `applied`, all only for the owning generation. When another of the
 -- model's checkpoints of that kind holds the name, replaces it if $14 is set
 -- or it expired, which reads as deleted, and otherwise records the name-taken
--- outcome and no checkpoint. `owned` is
--- false once a newer generation took the model over. A task that is already
--- applied records nothing.
+-- outcome and no checkpoint. `owned` is false once a newer generation took the
+-- model over or its owner ended it, and `name_taken` is true when this
+-- recorded the name-taken outcome. A task that is already applied records
+-- nothing.
 WITH owner AS (
     SELECT applied, base, base_revision, lora_rank FROM models
-    WHERE id = $1 AND generation = $2 AND org_id = $6
+    WHERE id = $1 AND generation = $2 AND org_id = $6 AND ended_at IS NULL
     FOR NO KEY UPDATE
 ),
 inserted AS (
@@ -43,4 +44,7 @@ advanced AS (
     WHERE id = $1 AND generation = $2 AND org_id = $6 AND applied < $3
         AND EXISTS (SELECT FROM recorded WHERE seq = $3)
 )
-SELECT EXISTS (SELECT FROM owner) AS owned
+SELECT
+    EXISTS (SELECT FROM owner) AS owned,
+    EXISTS (SELECT FROM recorded) AS recorded,
+    EXISTS (SELECT FROM recorded) AND NOT EXISTS (SELECT FROM inserted) AS name_taken

@@ -20,7 +20,7 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 - `python/metrl/worker`: engine Protocols, `serve()`, and the `metrl-worker` script.
 - `engines/{mlx,mock}`: one package per engine, imported as `metrl.engines.<name>`.
 - `proto/`: all `.proto` files, flat. Each consuming crate compiles them in its `build.rs`.
-- `config/`: default config files.
+- `config/`: default config files and the Grafana dashboard.
 
 ## Commands
 
@@ -28,10 +28,10 @@ Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `ju
 `taplo`, `typos`, `cargo-shear`, `cargo-nextest`, Docker, `psql`; `samply` for profiling.
 
 `just setup | up | db-reset | dev | worker | cluster | key | rl | fmt | lint | test |
-test-mlx | check | tinker-proto | profile`
+test-mlx | check | tinker-proto | bench | profile`
 
-`just check` runs everything CI runs except the stable-toolchain build and the macOS job,
-which `just test-mlx` runs.
+`just check` runs everything CI runs except the stable-toolchain build, the image build,
+and the macOS job, which `just test-mlx` runs.
 
 ## Rules
 

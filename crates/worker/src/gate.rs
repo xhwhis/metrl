@@ -11,14 +11,32 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use error_stack::Report;
 use metrl_proto::worker;
+use metrl_telemetry::metric;
 use metrl_types::OrgId;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::WorkerError;
+
+/// What an engine call does, the `kind` label on the gate's metrics.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Sample,
+    Train,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Sample => "sample",
+            Kind::Train => "train",
+        }
+    }
+}
 
 pub(crate) struct Gate {
     state: Mutex<State>,
@@ -44,13 +62,37 @@ struct Queue {
 
 /// A place in the engine, which goes to the next waiting call when dropped.
 /// It owns its gate, so a call can keep it after the request that took it is
-/// cancelled, for as long as the engine still runs the call.
+/// cancelled, for as long as the engine still runs the call. While it is held
+/// the engine runs the call, so its lifetime is the call's duration.
 pub(crate) struct Place {
     gate: Arc<Gate>,
+    kind: Kind,
+    started: Instant,
+    /// The call succeeded; a place dropped without [`Place::finish`] counts
+    /// its call as an error.
+    ok: bool,
+}
+
+impl Place {
+    /// Passes on the place once the engine call it was taken for returned
+    /// `result`, which it records.
+    pub(crate) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.ok = result.is_ok();
+        result
+    }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
+        let kind = self.kind.label();
+        let status = if self.ok { "ok" } else { "error" };
+        metrics::gauge!(metric::ENGINE_CALLS_INFLIGHT, "kind" => kind).decrement(1.0);
+        metrics::histogram!(
+            metric::ENGINE_CALL_DURATION_SECONDS,
+            "kind" => kind,
+            "status" => status,
+        )
+        .record(self.started.elapsed());
         self.gate.pass();
     }
 }
@@ -59,12 +101,14 @@ impl Drop for Place {
 /// its turn; dropped after, it passes the place on.
 struct Waiting<'a> {
     gate: &'a Gate,
+    kind: Kind,
     place: oneshot::Receiver<()>,
     arrived: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        metrics::gauge!(metric::GATE_WAITING, "kind" => self.kind.label()).decrement(1.0);
         if self.arrived {
             return;
         }
@@ -86,12 +130,15 @@ impl Gate {
         }
     }
 
-    /// A place in the engine for a call of `tenant`, once the round robin
-    /// gives it one.
-    pub(crate) async fn enter(self: &Arc<Self>, tenant: &worker::Tenant) -> Place {
+    /// A place in the engine for a `kind` call of `tenant`, once the round
+    /// robin gives it one.
+    pub(crate) async fn enter(self: &Arc<Self>, kind: Kind, tenant: &worker::Tenant) -> Place {
+        let started = Instant::now();
         if let Some(place) = self.admit(tenant) {
+            metrics::gauge!(metric::GATE_WAITING, "kind" => kind.label()).increment(1.0);
             let mut waiting = Waiting {
                 gate: self,
+                kind,
                 place,
                 arrived: false,
             };
@@ -99,9 +146,15 @@ impl Gate {
                 .await
                 .expect("a waiting call's channel is dropped only once its place is sent");
             waiting.arrived = true;
+            metrics::histogram!(metric::GATE_WAIT_SECONDS, "kind" => kind.label())
+                .record(started.elapsed());
         }
+        metrics::gauge!(metric::ENGINE_CALLS_INFLIGHT, "kind" => kind.label()).increment(1.0);
         Place {
             gate: Arc::clone(self),
+            kind,
+            started: Instant::now(),
+            ok: false,
         }
     }
 
@@ -230,13 +283,13 @@ mod tests {
     fn a_call_that_gives_up_never_keeps_a_place() {
         let gate = Arc::new(Gate::new(NonZeroUsize::MIN));
         let held = org("held");
-        let Poll::Ready(place) = poll(pin!(gate.enter(&held))) else {
+        let Poll::Ready(place) = poll(pin!(gate.enter(Kind::Sample, &held))) else {
             panic!("a free place is taken at once");
         };
         let (alpha, beta) = (org("alpha"), org("beta"));
         // Boxed where the test drops them early.
-        let mut early = Box::pin(gate.enter(&alpha));
-        let mut waiting = pin!(gate.enter(&beta));
+        let mut early = Box::pin(gate.enter(Kind::Sample, &alpha));
+        let mut waiting = pin!(gate.enter(Kind::Sample, &beta));
         assert!(poll(early.as_mut()).is_pending(), "the only place is held");
         assert!(
             poll(waiting.as_mut()).is_pending(),
@@ -251,13 +304,13 @@ mod tests {
         };
 
         // Gives up after its place came, unpolled, so it passes the place on.
-        let mut late = Box::pin(gate.enter(&alpha));
+        let mut late = Box::pin(gate.enter(Kind::Sample, &alpha));
         assert!(poll(late.as_mut()).is_pending(), "the only place is held");
         drop(place);
         drop(late);
         let gamma = org("gamma");
         assert!(
-            poll(pin!(gate.enter(&gamma))).is_ready(),
+            poll(pin!(gate.enter(Kind::Sample, &gamma))).is_ready(),
             "a call that gave up after its place came kept it"
         );
     }

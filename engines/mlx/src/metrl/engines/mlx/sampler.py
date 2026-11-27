@@ -7,6 +7,7 @@ from metrl.worker import (
     Adapter,
     AdapterCache,
     ComputeThread,
+    Context,
     SampledSequence,
     SampleResponse,
     SamplingParams,
@@ -32,6 +33,7 @@ class Sampler:
 
     async def sample(
         self,
+        ctx: Context,
         model_id: str,
         base_model: str,
         adapter: Adapter | None,
@@ -47,7 +49,10 @@ class Sampler:
         stop = sampling_params.stop
         stop_tokens = base.eos if stop is None else {t for t in stop if isinstance(t, int)}
         stop_strings = [] if stop is None else [s for s in stop if isinstance(s, str)]
-        deltas = {} if adapter is None else await self._deltas(base, adapter)
+        deltas: dict[str, lora.Delta] = {}
+        if adapter is not None:
+            with ctx.span("load_adapter"):
+                deltas = await self._deltas(base, adapter)
         seed = secrets.randbits(64) if sampling_params.seed is None else sampling_params.seed
 
         def run() -> SampleResponse:
@@ -63,7 +68,8 @@ class Sampler:
                 include_prompt_logprobs=include_prompt_logprobs,
             )
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def _deltas(self, base: Loaded, adapter: Adapter) -> dict[str, lora.Delta]:
         async def load() -> dict[str, lora.Delta]:

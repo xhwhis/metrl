@@ -1,27 +1,109 @@
 use error_stack::Report;
 use metrl_worker::WorkerError;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyBaseException, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyTuple, PyType};
 use pyo3_async_runtimes::TaskLocals;
 
 /// A Python trainer or sampler whose coroutines run on the worker's event
 /// loop.
 pub(crate) struct Engine {
+    /// The Protocol `object` implements, `Sampler` or `Trainer`, which names
+    /// its calls' spans.
+    pub(crate) protocol: &'static str,
     pub(crate) object: Py<PyAny>,
     pub(crate) locals: TaskLocals,
 }
 
 impl Engine {
-    /// Awaits the coroutine that `call` starts on the engine object.
+    /// Awaits the engine's `method`, called with the arguments `args` builds
+    /// around the call's [`Context`], in a span named after it, such as
+    /// `Trainer.forward_backward`. The span reads as an error when the engine
+    /// fails, not when it rejects a request the user got wrong, as the HTTP
+    /// and task spans do.
     pub(crate) async fn call(
-        &self, call: impl FnOnce(Python<'_>, &Py<PyAny>) -> PyResult<Py<PyAny>> + Send,
+        &self, method: &'static str,
+        args: impl FnOnce(Python<'_>, Context) -> PyResult<Py<PyTuple>> + Send,
     ) -> Result<Py<PyAny>, Report<WorkerError>> {
-        let future = Python::attach(|py| {
-            let coroutine = call(py, &self.object)?;
-            pyo3_async_runtimes::into_future_with_locals(&self.locals, coroutine.into_bound(py))
-        })
-        .map_err(engine_error)?;
-        future.await.map_err(engine_error)
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            "engine",
+            otel.name = %format_args!("{}.{method}", self.protocol),
+            otel.status_code = tracing::field::Empty,
+        );
+        let called = async {
+            // Taken inside the span, so the context names it. The engine may
+            // keep `ctx` past the call; holding only the context, it cannot
+            // hold the span open.
+            let context = Context(metrl_telemetry::trace::current());
+            let future = Python::attach(|py| {
+                let args = args(py, context)?;
+                let coroutine = self.object.call_method1(py, method, args.bind(py))?;
+                pyo3_async_runtimes::into_future_with_locals(&self.locals, coroutine.into_bound(py))
+            })
+            .map_err(engine_error)?;
+            future.await.map_err(engine_error)
+        }
+        .instrument(span.clone())
+        .await;
+        if let Err(report) = &called
+            && !matches!(report.current_context(), WorkerError::Invalid(_))
+        {
+            span.record("otel.status_code", "error");
+        }
+        called
+    }
+}
+
+/// What every engine call carries first. `span(name)` times a phase of the
+/// call, such as loading an adapter, in its trace.
+#[pyclass(frozen, module = "metrl._core")]
+pub(crate) struct Context(pub(crate) metrl_telemetry::trace::Context);
+
+#[pymethods]
+impl Context {
+    /// A span for a phase of this call, open from now until the `with` block
+    /// it is used in ends: `with ctx.span("compute"): ...`.
+    fn span(&self, name: &str) -> Phase {
+        let span = tracing::info_span!(
+            parent: None,
+            "phase",
+            otel.name = name,
+            otel.status_code = tracing::field::Empty,
+        );
+        metrl_telemetry::trace::follow(&span, &self.0);
+        Phase(Some(span))
+    }
+}
+
+/// A phase of an engine call; leaving its `with` block ends it, marked as an
+/// error when the block raised.
+#[pyclass(module = "metrl._core")]
+pub(crate) struct Phase(Option<tracing::Span>);
+
+#[pymethods]
+impl Phase {
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    // The stub cannot name `types.TracebackType`, which it does not import,
+    // so the traceback is any object; only whether the block raised matters.
+    #[pyo3(signature = (
+        exc_type: "type[BaseException] | None",
+        exc_value: "BaseException | None",
+        traceback: "object",
+    ))]
+    fn __exit__(
+        &mut self, exc_type: Option<&Bound<'_, PyType>>,
+        exc_value: Option<&Bound<'_, PyBaseException>>, traceback: Option<&Bound<'_, PyAny>>,
+    ) {
+        let _ = (exc_value, traceback);
+        if let Some(span) = self.0.take()
+            && exc_type.is_some()
+        {
+            span.record("otel.status_code", "error");
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use error_stack::{Report, ResultExt};
 use metrl_meta::{Checkpoint, SampledCheckpoint, Sampler, Store, View};
 use metrl_proto::worker::{self, SampleRequest, SampleResponse};
+use metrl_telemetry::metric;
 use metrl_types::{
     Base, CheckpointKind, ErrorCategory, KeyHash, OrgId, RequestId, Role, SamplerId, SessionId,
 };
@@ -48,6 +49,22 @@ pub enum SampleResult {
 impl SampleResult {
     fn pending(&self) -> bool {
         matches!(self, Self::Pending)
+    }
+
+    /// Bytes this result holds in memory: its tokens and logprobs, four each.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Pending => 0,
+            Self::Complete(response) => {
+                let sequences: usize = response
+                    .sequences
+                    .iter()
+                    .map(|sequence| 4 * (sequence.tokens.len() + sequence.logprobs.len()))
+                    .sum();
+                sequences + 4 * response.prompt_logprobs.len()
+            }
+            Self::Failed { message, .. } => message.len(),
+        }
     }
 }
 
@@ -122,6 +139,17 @@ struct Sample {
     expires: Instant,
 }
 
+impl Sample {
+    /// Bytes this sample holds in memory: its prompt and stop sequences, four
+    /// per token, and its result.
+    fn bytes(&self) -> usize {
+        let stop = self.request.stop.as_ref().map_or(0, |stop| {
+            4 * stop.tokens.len() + stop.strings.iter().map(String::len).sum::<usize>()
+        });
+        4 * self.request.prompt.len() + stop + self.result.borrow().bytes()
+    }
+}
+
 struct ExpiredSample {
     org: OrgId,
     expires: Instant,
@@ -161,6 +189,18 @@ impl State {
         self.expired_samples
             .retain(|_, sample| sample.expires > now);
     }
+
+    /// Publishes the held-samples gauges.
+    fn report(&self) {
+        let inflight = self
+            .samples
+            .values()
+            .filter(|sample| sample.result.borrow().pending())
+            .count();
+        let bytes: usize = self.samples.values().map(Sample::bytes).sum();
+        metrics::gauge!(metric::SAMPLES_INFLIGHT).set(inflight as f64);
+        metrics::gauge!(metric::SAMPLES_HELD_BYTES).set(bytes as f64);
+    }
 }
 
 #[derive(Clone)]
@@ -189,6 +229,14 @@ impl Sampling {
             issued: Arc::default(),
             state: Arc::new(Mutex::new(State::default())),
         }
+    }
+
+    /// Drops expired samples and publishes the held-samples gauges. Run on a
+    /// timer, so a scrape sees samples finish and expire while none is taken.
+    pub(crate) fn observe(&self) {
+        let mut state = self.state.lock();
+        state.expire();
+        state.report();
     }
 
     pub fn bases(&self) -> Vec<Base> {
@@ -295,24 +343,45 @@ impl Sampling {
                 "sampling_session_seq_id must be below 2^63",
             )));
         }
-        self.sessions.heartbeat(org, session).await?;
         let attach = || format!("session {}, seq {seq}", session.0);
-        if let Some(new) = &new {
-            self.store
-                .create_sampler(new, MAX_SAMPLERS_PER_ORG)
-                .await
-                .change_context(DATABASE)
-                .attach_with(attach)?;
+        // Checked before the heartbeat, so a retry of a created sampling
+        // session still returns it once the session ended, as `create_model`
+        // does.
+        if let Some(existing) = self
+            .store
+            .sampler_at(org, session, seq)
+            .await
+            .change_context(DATABASE)
+            .attach_with(attach)?
+        {
+            return Ok(Some(existing));
         }
+        self.sessions.heartbeat(org, session).await?;
+        // The session may have ended since, on another server.
+        let live = match &new {
+            Some(new) => {
+                Some(
+                    self.store
+                        .create_sampler(new, MAX_SAMPLERS_PER_ORG)
+                        .await
+                        .change_context(DATABASE)
+                        .attach_with(attach)?,
+                )
+            }
+            None => None,
+        };
         let sampler = self
             .store
             .sampler_at(org, session, seq)
             .await
             .change_context(DATABASE)
             .attach_with(attach)?;
-        match (sampler, new) {
+        match (sampler, live) {
+            (None, Some(false)) => Err(Report::new(ServerError::SessionEnded).attach(attach())),
             // The org holds its limit.
-            (None, Some(_)) => {
+            (None, Some(true)) => {
+                metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_samplers")
+                    .increment(1);
                 Err(Report::new(ServerError::Capacity(
                     "the org holds its limit of sampling sessions",
                 )))
@@ -409,6 +478,8 @@ impl Sampling {
         }
         let held = state.samples.values().filter(|s| &s.org == org).count();
         if held >= MAX_SAMPLES_PER_ORG || state.samples.len() >= MAX_SAMPLES {
+            metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "sample_results")
+                .increment(1);
             return Err(Report::new(ServerError::Capacity(
                 "this server holds its limit of sample results",
             )));
@@ -419,6 +490,8 @@ impl Sampling {
             .filter(|s| &s.org == org && s.result.borrow().pending())
             .count();
         if share.is_some_and(|share| running >= share) {
+            metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_sampling_inflight")
+                .increment(1);
             return Err(Report::new(ServerError::Capacity(
                 "the org runs its max_sampling_inflight samples",
             ))
@@ -452,9 +525,23 @@ impl Sampling {
         let worker = self
             .workers
             .pick(&base, &revision, Role::Sampler, affinity.as_bytes());
+        let started = Instant::now();
+        // Runs on after the request is answered, so it follows the request's
+        // trace without holding the request's span open.
+        let span = tracing::info_span!(parent: None, "sample", request_id = %id.0);
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         tokio::spawn(
-            async move { finish.send_replace(run(worker, request).await) }
-                .instrument(tracing::info_span!("sample", request_id = %id.0)),
+            async move {
+                let result = run(worker, request).await;
+                let status = match &result {
+                    SampleResult::Complete(_) => "complete",
+                    SampleResult::Failed { .. } | SampleResult::Pending => "failed",
+                };
+                metrics::histogram!(metric::SAMPLE_DURATION_SECONDS, "status" => status)
+                    .record(started.elapsed());
+                finish.send_replace(result);
+            }
+            .instrument(span),
         );
         Ok(id)
     }
@@ -485,9 +572,22 @@ impl Sampling {
                 // A holder that is gone answers no org, so 410 tells no org
                 // whether another one's sample existed.
                 let Some(holder) = holder else {
+                    metrics::counter!(metric::PEER_READS_TOTAL, "status" => "gone").increment(1);
                     return Err(Report::new(ServerError::Gone));
                 };
-                self.peers.sample_result(&holder, org, id, wait).await
+                let result = self.peers.sample_result(&holder, org, id, wait).await;
+                let status = match &result {
+                    Ok(_) => "ok",
+                    Err(report) => {
+                        match report.current_context() {
+                            ServerError::NotFound => "not_found",
+                            ServerError::Gone => "gone",
+                            _ => "error",
+                        }
+                    }
+                };
+                metrics::counter!(metric::PEER_READS_TOTAL, "status" => status).increment(1);
+                result
             }
         }
     }

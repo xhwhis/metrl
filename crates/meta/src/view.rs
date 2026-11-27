@@ -47,6 +47,9 @@ pub struct Task {
     /// When its outcome was recorded, by the database's clock; `None` while
     /// the task is pending.
     pub completed_at: Option<SystemTime>,
+    /// The W3C `traceparent` of the request that submitted it, so its owner
+    /// continues that trace; `None` when traces are not exported.
+    pub trace_ctx: Option<String>,
 }
 
 /// Saved weights: an adapter a sampler loads, or a trainer's state.
@@ -259,6 +262,14 @@ impl State {
     }
 }
 
+/// How far behind the database the view may be.
+pub struct Lag {
+    pub behind: Duration,
+    /// Past the point readers stop trusting the view, as [`View::ensure_fresh`]
+    /// judges it.
+    pub stale: bool,
+}
+
 /// Read access to the replicated control state.
 #[derive(Clone)]
 pub struct View(pub(crate) watch::Receiver<State>);
@@ -291,6 +302,18 @@ impl View {
             .borrow()
             .fresh_at
             .is_some_and(|fresh_at| fresh_at >= at)
+    }
+
+    /// How far behind the database the view may be. `None` before the first
+    /// scan.
+    pub fn lag(&self) -> Option<Lag> {
+        self.0.borrow().fresh_at.map(|at| {
+            let behind = at.elapsed();
+            Lag {
+                behind,
+                stale: behind > STALE_AFTER,
+            }
+        })
     }
 
     pub fn org(&self, key: &KeyHash) -> Option<OrgId> {
@@ -489,6 +512,7 @@ pub(crate) fn task(row: &impl Columns) -> Result<Task, Report<MetaError>> {
         outcome: outcome.map(|Json(outcome)| outcome),
         created_at: row.get("created_at")?,
         completed_at: row.get("completed_at")?,
+        trace_ctx: row.get("trace_ctx")?,
     })
 }
 

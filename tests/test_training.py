@@ -9,6 +9,7 @@ import re
 import signal
 import string
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Awaitable
@@ -74,6 +75,115 @@ def test_training_sdk_and_isolation(cluster: Cluster) -> None:
     info = training.get_info()
     assert (info.model_data.model_name, info.model_data.tokenizer_id) == ("mock", "Qwen/Qwen3-0.6B")
     assert info.lora_rank == 4
+
+    # The metrics pipeline works end to end: both the server and worker system
+    # ports serve `/metrics`, the HTTP middleware counts routes, tasks are
+    # counted by kind, and engine calls are timed on the worker. Series are
+    # summed over the three servers, since a task runs on whichever owns it.
+    def server_sum(*fragments: str) -> float:
+        return sum(
+            value
+            for url in cluster.server_metrics_urls
+            for series, value in cluster.metrics(url).items()
+            if all(fragment in series for fragment in fragments)
+        )
+
+    for kind in ("forward_backward", "optim_step"):
+        counted = server_sum("metrl_tasks_submitted_total{", f'kind="{kind}"')
+        assert counted > 0, f"no {kind} tasks were counted"
+    # Failed-task histograms start at 0 on every server so Prometheus counts the
+    # first failure.
+    for url in cluster.server_metrics_urls:
+        failed = [
+            value
+            for name, value in cluster.metrics(url).items()
+            if "metrl_task_duration_seconds_count{" in name
+            and 'kind="optim_step"' in name
+            and 'status="failed"' in name
+        ]
+        assert failed == [0], "failed-task duration series was not exported as 0 at startup"
+    routed = server_sum("metrl_http_requests_total{", 'kind="/api/v1/forward_backward"')
+    assert routed > 0, "the HTTP middleware did not count the forward_backward route"
+
+    def train_calls() -> float:
+        return sum(
+            value
+            for series, value in cluster.metrics(cluster.worker_metrics_url).items()
+            if "metrl_engine_call_duration_seconds_count{" in series
+            and 'kind="train"' in series
+            and 'status="ok"' in series
+        )
+
+    trained = train_calls()
+    assert trained > 0, "the worker counted no train engine calls"
+
+    # On Linux the server allocates with jemalloc, whose profiling only the
+    # options it reads at startup turn on, and serves a gzipped pprof heap profile.
+    if sys.platform == "linux":
+        heap_url = cluster.server_metrics_urls[0].removesuffix("/metrics") + "/debug/pprof/heap"
+        heap = httpx.get(heap_url, timeout=10)
+        assert heap.status_code == 200, f"no heap profile: {heap.status_code} {heap.text}"
+        assert heap.content.startswith(b"\x1f\x8b"), "the heap profile is not gzipped"
+
+    # Closing a client finishes its session, which raises if the server
+    # refuses the SDK's finish request.
+    alpha.close("success").result()
+    # That ends the session's three models: their owners stop running them,
+    # and the trainer drops the state of the two that trained. Beta's two
+    # stay.
+    wait_for(
+        lambda: server_sum("metrl_models_owned") == 2,
+        "the closed session's models are still owned",
+        timeout=20,
+    )
+    wait_for(
+        lambda: cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 2,
+        "the trainer kept the closed session's models",
+    )
+    # Each release is one engine call that drops the model's state; the model
+    # that never trained has none to drop.
+    assert train_calls() - trained == 2, "the trainer did not drop the models' engine state"
+
+    # A server holding a session in memory answers its heartbeats as live for
+    # a while after another server finished it, but checks Postgres before it
+    # creates a model or a sampling session on it.
+    holder, finisher = (
+        httpx.Client(base_url=url, headers={"x-api-key": alpha_key}, timeout=30)
+        for url in cluster.server_urls[:2]
+    )
+    with holder, finisher:
+        session = holder.post("/api/v1/create_session").json()["session_id"]
+        heartbeat = holder.post("/api/v1/session_heartbeat", json={"session_id": session})
+        assert heartbeat.status_code == 200, heartbeat.text
+        existing = {"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"}
+        first_sampler = holder.post("/api/v1/create_sampling_session", json=existing)
+        assert first_sampler.status_code == 200, first_sampler.text
+        finished = finisher.post(
+            f"/api/v1/sessions/{session}/finish",
+            json={"reason": {"type": "success"}, "detail": None},
+        )
+        assert finished.status_code == 200, finished.text
+        # A retry of a sampling session created before the finish still returns
+        # it, as a model retry does.
+        retried = finisher.post("/api/v1/create_sampling_session", json=existing)
+        assert retried.status_code == 200 and retried.json() == first_sampler.json(), (
+            f"a sampling session retry failed after finish: {retried.status_code} {retried.text}"
+        )
+        model = {
+            "session_id": session,
+            "model_seq_id": 0,
+            "base_model": "mock",
+            "lora_config": {"rank": 8},
+        }
+        created = holder.post("/api/v1/create_model", json=model)
+        assert created.status_code == 410, (
+            f"a model was created on a finished session: {created.text}"
+        )
+        sampler = {"session_id": session, "sampling_session_seq_id": 1, "base_model": "mock"}
+        created = holder.post("/api/v1/create_sampling_session", json=sampler)
+        assert created.status_code == 410, (
+            f"a sampling session was created on a finished session: {created.text}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,13 +620,19 @@ def test_random_trainer_kills_leave_every_result_as_without_them(
         worker = cluster.worker
         outcomes: dict[str, list[object]] = {org: [] for org in orgs}
         for number, stretch in enumerate(stretches):
-            # At least one task after the kill runs on the new trainer.
-            kill = rng.choice(stretch[:-1])
+            # In the first stretch, before any auto checkpoint, keep at least
+            # one task before the kill applied on the old trainer so the new
+            # one replays it; later stretches allow a kill at the first seq
+            # after a checkpoint and with tasks in flight.
+            kill = rng.choice(stretch[1:-1] if number == 0 else stretch[:-1])
             requests: dict[str, list[str]] = {org: [] for org in orgs}
             for seq in stretch:
                 for org, headers in orgs.items():
                     requests[org].append(submit(client, headers, models[org], seq))
                 if seq == kill:
+                    if number == 0:
+                        for org, headers in orgs.items():
+                            outcome(client, headers, requests[org][-2], timeout=60)
                     worker.kill()
                     worker.wait()
                     log = stack.enter_context((tmp_path / f"restarted-{number}.log").open("wb"))
@@ -528,6 +644,13 @@ def test_random_trainer_kills_leave_every_result_as_without_them(
                 assert outcomes[org] == expected[org][: stretch.stop - 1], (
                     f"{org}'s results diverged after the trainer died at seq {kill}"
                 )
+
+        # Rebuilding the first killed trainer's state replayed applied tasks,
+        # which the owner counts.
+        (metrics_url,) = cluster.server_metrics_urls
+        assert cluster.metrics(metrics_url).get("metrl_task_replays_total", 0) > 0, (
+            "no task replays were counted after the trainer was killed"
+        )
 
 
 # How long the trainer holds every sample and forward-backward pass, so a kill
@@ -564,10 +687,22 @@ def test_random_owner_kills_leave_every_result_as_without_them(
     # wait one more lease period when it ranks first for a server killed
     # earlier, whose row still reads as live.
     killed: set[str] = set()
+    # Each address's count of models taken over, read before the latest kill's
+    # owner was found, so a handoff between the two is counted after; the
+    # killed server's replacement counts from none.
+    taken_before: list[float] = []
+
+    def takeovers(url: str) -> float:
+        """The models the server at `url` took over; none while it does not listen yet."""
+        try:
+            return cluster.metrics(url).get('metrl_leases_acquired_total{kind="takeover"}', 0)
+        except httpx.TransportError:
+            return 0
 
     def replace_owner(stack: ExitStack, model: str) -> None:
         """Kills the server that owns `model` and starts another at its address."""
         owned: dict[str, Owner] = {}
+        taken_before[:] = [takeovers(url) for url in cluster.server_metrics_urls]
 
         def found() -> bool:
             owned.update(owners(cluster))
@@ -576,6 +711,7 @@ def test_random_owner_kills_leave_every_result_as_without_them(
         wait_for(found, f"model {model} has no live owner", timeout=30)
         killed.add(owned[model].server)
         index = grpc_addrs.index(owned[model].addr)
+        taken_before[index] = 0
         servers[index].kill()
         assert servers[index].wait() == -signal.SIGKILL, "the owner exited before the kill"
         log = tmp_path / f"replacement-{next(replacements)}.log"
@@ -628,6 +764,10 @@ def test_random_owner_kills_leave_every_result_as_without_them(
         assert expected["alpha"] != expected["beta"], "the orgs' models must train apart"
         with ExitStack() as stack:
             traces = await asyncio.gather(*(run(org, stack, killing) for org in orgs))
+            # The last killed owner's model ran on another server since, which
+            # counted taking it over.
+            taken = sum(takeovers(url) for url in cluster.server_metrics_urls)
+            assert taken > sum(taken_before), "no takeover was counted after the last kill"
         for org, trace in zip(orgs, traces, strict=True):
             assert trace == expected[org], f"{org}'s results diverged with owner kills at {kills}"
 
@@ -713,6 +853,16 @@ def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_pa
         replacement = save(2, path="source", overwrite=True)
         save(3, path="expiring", ttl_seconds=3600)
         cluster.psql("expire_checkpoint", model=saver, name="expiring")
+        finished = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        finish_body = {"reason": {"type": "success"}, "detail": None}
+        assert (
+            client.post(
+                f"/api/v1/sessions/{finished}/finish", headers=alpha, json=finish_body
+            ).status_code
+            == 200
+        )
+        stale = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        cluster.psql("backdate_session", session=stale)
 
         # From here every object is older than the grace period, so only rows keep them.
         hour_ago = time.time() - 3600
@@ -751,6 +901,24 @@ def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_pa
         assert result(client, alpha, last).status_code == 400
         expired = {"tinker_path": f"tinker://{saver}/weights/expiring"}
         assert client.post("/api/v1/weights_info", headers=alpha, json=expired).status_code == 404
+        # Sweeps keep recently ended sessions for a while so a retried finish
+        # still succeeds, and delete them after that.
+        assert (
+            client.post(
+                f"/api/v1/sessions/{finished}/finish", headers=alpha, json=finish_body
+            ).status_code
+            == 200
+        )
+        # The round that deleted the objects deletes sessions only after them.
+        wait_for(
+            lambda: (
+                client.post(
+                    f"/api/v1/sessions/{stale}/finish", headers=alpha, json=finish_body
+                ).status_code
+                == 404
+            ),
+            "sweeps kept a session that ended over 10 minutes ago",
+        )
 
         cluster.worker.kill()
         cluster.worker.wait()
@@ -787,8 +955,13 @@ def test_model_back_on_a_trainer_that_lost_it_starts_from_the_log(
         expected = run(client, alpha, reference, range(1, 106))
         assert run(client, alpha, model, range(1, 3)) == expected[:2]
 
-        (port,) = free_ports(1)
-        env = cluster.worker_env | {"METRL_GRPC_ADDR": f"127.0.0.1:{port}"}
+        grpc_port, system_port = free_ports(2)
+        env = cluster.worker_env | {
+            "METRL_GRPC_ADDR": f"127.0.0.1:{grpc_port}",
+            # Its own, so it does not clash with the first worker's, which keeps
+            # its port while stopped.
+            "METRL_SYSTEM_ADDR": f"127.0.0.1:{system_port}",
+        }
         second = spawn(
             stack, [WORKER], env, stack.enter_context((tmp_path / "second.log").open("wb"))
         )
@@ -864,6 +1037,32 @@ def test_bind_slower_than_the_rpc_timeout_completes(cluster: Cluster) -> None:
             "a Bind slower than the RPC timeout never completed"
         )
         assert time.monotonic() - started >= 30, "the delay fault did not hold the Bind"
+
+        # Finishing a session while its model's first Bind is still in flight
+        # waits for the Bind (or records the trainer after its RPC timeout) and
+        # still releases its trainer state instead of leaking it.
+        ending_session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        ending = create(client, alpha, ending_session, 0)
+        pending = submit(client, alpha, ending, 1)
+        wait_for(
+            lambda: cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 3,
+            "the ending model's Bind never reached the trainer",
+        )
+        finish = client.post(
+            f"/api/v1/sessions/{ending_session}/finish",
+            headers=alpha,
+            json={"reason": {"type": "success"}, "detail": None},
+        )
+        assert finish.status_code == 200, finish.text
+        assert result(client, alpha, pending, timeout=60).json() == {
+            "error": "the model's session ended",
+            "category": "user",
+        }
+        wait_for(
+            lambda: cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 2,
+            "the trainer kept a model whose session ended during its first Bind",
+            timeout=60,
+        )
 
 
 @pytest.mark.parametrize("worker_extra_env", [{"FAILPOINTS": "worker_reject_output=1*return"}])
@@ -1366,9 +1565,14 @@ def test_org_quotas_answer_429_until_usage_drops(cluster: Cluster) -> None:
             }
             return client.post("/api/v1/create_model", headers=headers, json=body)
 
-        def step(headers: dict[str, str], model: str, seq: int) -> int:
+        def step(headers: dict[str, str], model: str, seq: int) -> httpx.Response:
             body = {"model_id": model, "seq_id": seq, "adam_params": ADAM.model_dump()}
-            return client.post("/api/v1/optim_step", headers=headers, json=body).status_code
+            return client.post("/api/v1/optim_step", headers=headers, json=body)
+
+        def finish(headers: dict[str, str], session: str) -> int:
+            body = {"reason": {"type": "success"}, "detail": None}
+            url = f"/api/v1/sessions/{session}/finish"
+            return client.post(url, headers=headers, json=body).status_code
 
         def sampler(headers: dict[str, str], session: str) -> str:
             body = {"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"}
@@ -1394,6 +1598,8 @@ def test_org_quotas_answer_429_until_usage_drops(cluster: Cluster) -> None:
         first, theirs = session(alpha), session(beta)
         ours = [model(alpha, first, index) for index in range(2)]
         assert [response.status_code for response in ours] == [200, 200]
+        # Another org cannot finish the session, which the limit still counts.
+        assert finish(beta, first) == 404
         over = model(alpha, first, 2)
         assert over.status_code == 429, over.text
         assert over.headers["retry-after"] == "1"
@@ -1404,25 +1610,45 @@ def test_org_quotas_answer_429_until_usage_drops(cluster: Cluster) -> None:
         assert all(response.status_code == 200 for response in others), (
             "another org's models counted against its limit"
         )
-        cluster.psql("expire_session", session=first)
-        assert model(alpha, session(alpha), 0).status_code == 200, (
-            "models whose session expired still counted against max_models"
+        assert [finish(alpha, first), finish(alpha, first)] == [200, 200], (
+            "a finish the SDK retries must succeed"
         )
+        # Answered from Postgres, though creating a model put the session in
+        # the server's memory; the SDK stops heartbeating once it reads 410.
+        heartbeat = {"session_id": first}
+        assert (
+            client.post("/api/v1/session_heartbeat", headers=alpha, json=heartbeat).status_code
+            == 410
+        )
+        live = session(alpha)
+        created = model(alpha, live, 0)
+        assert created.status_code == 200, (
+            "models whose session finished still counted against max_models"
+        )
+        ended = step(alpha, ours[0].json()["model_id"], 1)
+        assert ended.status_code == 410, f"a finished session's model took a task: {ended.text}"
 
         # Seq 1 is missing, so every later task waits for it.
-        waiting = ours[0].json()["model_id"]
-        assert [step(alpha, waiting, seq) for seq in (2, 3, 4)] == [200] * 3
+        waiting = created.json()["model_id"]
+        pending = [step(alpha, waiting, seq) for seq in (2, 3, 4)]
+        assert [response.status_code for response in pending] == [200] * 3
         # The limit counts the pending tasks in the server's view.
         lsn = cluster.psql("wal_insert_lsn")
         wait_for(
             lambda: cluster.psql("slot_confirmed", lsn=lsn) == "t",
             "the server never applied the pending tasks",
         )
-        assert step(alpha, waiting, 5) == 429
+        assert step(alpha, waiting, 5).status_code == 429
         their_waiting = others[0].json()["model_id"]
-        assert [step(beta, their_waiting, seq) for seq in (2, 3, 4, 5)] == [200] * 4, (
+        theirs_pending = [step(beta, their_waiting, seq) for seq in (2, 3, 4, 5)]
+        assert [response.status_code for response in theirs_pending] == [200] * 4, (
             "another org's model is held to the default of 64 pending tasks"
         )
+        # Its model's owner fails the tasks still pending once the session ends.
+        assert finish(alpha, live) == 200
+        for response in pending:
+            failed = result(client, alpha, response.json()["request_id"]).json()
+            assert failed == {"error": "the model's session ended", "category": "user"}
 
         # Each sample holds the trainer for a second. The other org's sample
         # runs first, so counting every org's samples would refuse ours.

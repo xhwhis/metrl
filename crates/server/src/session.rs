@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use error_stack::{Report, ResultExt};
-use metrl_meta::Store;
+use metrl_meta::{SessionState, Store};
+use metrl_telemetry::metric;
 use metrl_types::{OrgId, SessionId};
 use parking_lot::Mutex;
 use uuid::Uuid;
@@ -66,6 +67,8 @@ impl Sessions {
             .await
             .change_context(DATABASE)?;
         created.then_some(id).ok_or_else(|| {
+            metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_sessions")
+                .increment(1);
             Report::new(ServerError::Capacity(
                 "the org holds its limit of live sessions",
             ))
@@ -73,8 +76,8 @@ impl Sessions {
     }
 
     /// Fails unless the session is the org's and live, which it stays while
-    /// heartbeats reach any server. One not in memory, or extended here too
-    /// long ago, is extended in Postgres at once.
+    /// heartbeats reach any server and until it finishes. One not in memory,
+    /// or extended here too long ago, is extended in Postgres at once.
     pub async fn heartbeat(&self, org: &OrgId, id: SessionId) -> Result<(), Report<ServerError>> {
         let now = Instant::now();
         if let Some(beat) = self.beats.lock().get_mut(&id) {
@@ -86,15 +89,20 @@ impl Sessions {
                 return Ok(());
             }
         }
-        let live = self
+        let state = self
             .store
             .extend_live_session(org, id, SESSION_TTL)
             .await
             .change_context(DATABASE)
             .attach(format!("session {}", id.0))?;
-        if !live {
+        let ended = match state {
+            SessionState::Live => None,
+            SessionState::Ended => Some(ServerError::SessionEnded),
+            SessionState::Unknown => Some(ServerError::NotFound),
+        };
+        if let Some(error) = ended {
             self.beats.lock().remove(&id);
-            return Err(Report::new(ServerError::NotFound));
+            return Err(Report::new(error));
         }
         self.beats.lock().insert(
             id,
@@ -104,6 +112,24 @@ impl Sessions {
                 extended: now,
             },
         );
+        Ok(())
+    }
+
+    /// Ends the org's session now, as an hour without heartbeats would; one
+    /// that ended already stays so. Another server holding the session in
+    /// memory answers for it as live until it forgets it, within
+    /// [`FORGET_AFTER`], since sessions are not published.
+    pub async fn finish(&self, org: &OrgId, id: SessionId) -> Result<(), Report<ServerError>> {
+        let found = self
+            .store
+            .finish_session(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("session {}", id.0))?;
+        if !found {
+            return Err(Report::new(ServerError::NotFound));
+        }
+        self.beats.lock().remove(&id);
         Ok(())
     }
 

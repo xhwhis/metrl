@@ -14,6 +14,8 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 - `Trainer` and `Sampler` are async Protocols whose methods follow Tinker names:
   `create_model`, `forward`, `forward_backward`, `optim_step`,
   `save_weights_for_sampler`, and `sample`. Every call carries `model_id`.
+  `Trainer.delete_model` drops the state of a model whose session ended, or whose bind
+  failed partway.
 - `Trainer.save_state` returns a `TrainingState`: weights and optimizer tensors whose
   names and layout only the engine knows. `load_state` takes one back for the same
   base, with or without the optimizer, and drops gradients pending a step. The worker

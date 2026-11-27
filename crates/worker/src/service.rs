@@ -4,7 +4,8 @@ use error_stack::Report;
 use metrl_proto::worker::worker_service_server::WorkerService;
 use metrl_proto::worker::{
     self, BindRequest, BindResponse, CheckpointRequest, CheckpointResponse, DescribeRequest,
-    DescribeResponse, ExecuteRequest, ExecuteResponse, SampleRequest, SampleResponse,
+    DescribeResponse, ExecuteRequest, ExecuteResponse, ReleaseRequest, ReleaseResponse,
+    SampleRequest, SampleResponse,
 };
 use metrl_types::WorkerId;
 use tonic::{Request, Response, Status};
@@ -69,18 +70,16 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         let tenant = gate::tenant(request.tenant.as_ref()).map_err(|report| status(&report))?;
         // Taken here, so a call the server gives up on while it waits gives up
         // its turn.
-        let place = self.gate.enter(tenant).await;
-        let span = tracing::info_span!("sample", model_id = %request.model_id);
+        let place = self.gate.enter(gate::Kind::Sample, tenant).await;
+        // Spawned spans may outlive the call the server gives up on, so they
+        // follow its trace without holding its span open.
+        let span = tracing::info_span!(parent: None, "sample", model_id = %request.model_id);
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let sampler = Arc::clone(&self.sampler);
         // The engine runs a call to the end even if the server gives up, so
         // the call keeps its place until the engine returns.
         let response = tokio::spawn(
-            async move {
-                let response = sampler.sample(request, adapter).await;
-                drop(place);
-                response
-            }
-            .instrument(span),
+            async move { place.finish(sampler.sample(request, adapter).await) }.instrument(span),
         )
         .await
         .map_err(|error| Status::internal(error.to_string()))?
@@ -116,7 +115,13 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
                 "worker does not serve the requested base revision",
             ));
         }
-        let span = tracing::info_span!("bind", model_id = %request.model_id, generation = request.generation);
+        let span = tracing::info_span!(
+            parent: None,
+            "bind",
+            model_id = %request.model_id,
+            generation = request.generation
+        );
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let training = Arc::clone(&self.training);
         // Runs to completion even if the server gives up, so the engine never
         // sees a half-created model.
@@ -134,11 +139,13 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         let request = request.into_inner();
         self.addressed(&request.worker_id)?;
         let span = tracing::info_span!(
+            parent: None,
             "execute",
             model_id = %request.model_id,
             generation = request.generation,
             seq = request.seq
         );
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let training = Arc::clone(&self.training);
         // Runs to completion even if the server gives up, so the engine never
         // sees a half-applied task and a retry finds its response.
@@ -156,11 +163,13 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         let request = request.into_inner();
         self.addressed(&request.worker_id)?;
         let span = tracing::info_span!(
+            parent: None,
             "checkpoint",
             model_id = %request.model_id,
             generation = request.generation,
             seq = request.seq
         );
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let training = Arc::clone(&self.training);
         // Runs to completion even if the server gives up, so the files are
         // never written while a later task changes the state.
@@ -168,6 +177,24 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .map(|()| Response::new(CheckpointResponse {}))
+            .map_err(|report| status(&report))
+    }
+
+    async fn release(
+        &self, request: Request<ReleaseRequest>,
+    ) -> Result<Response<ReleaseResponse>, Status> {
+        use tracing::Instrument;
+        let request = request.into_inner();
+        self.addressed(&request.worker_id)?;
+        let span = tracing::info_span!(parent: None, "release", model_id = %request.model_id);
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
+        let training = Arc::clone(&self.training);
+        // Runs to completion even if the server gives up, so the slot never
+        // keeps a state the engine dropped.
+        tokio::spawn(async move { training.release(request).await }.instrument(span))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map(|()| Response::new(ReleaseResponse {}))
             .map_err(|report| status(&report))
     }
 }

@@ -1,8 +1,17 @@
 .git
+.github
 target
 .venv
 .pytest_cache
 .ruff_cache
+.rumdl_cache
 **/__pycache__
 python/metrl/_core.*.so
 python/metrl/_core.pyi
+docs
+tests
+scripts
+*.md
+compose.yaml
+justfile
+config/grafana-dashboard.json
