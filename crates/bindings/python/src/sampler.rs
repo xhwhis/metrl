@@ -44,9 +44,13 @@ impl Adapter {
         self.adapter.key()
     }
 
-    /// Downloads and decodes the adapter.
+    /// Downloads and decodes the adapter, or returns weights already
+    /// downloaded before the worker gate.
     async fn load(&self) -> PyResult<AdapterWeights> {
         use tracing::Instrument;
+        if let Some(weights) = self.adapter.preloaded() {
+            return Ok(AdapterWeights(weights));
+        }
         let adapter = self.adapter.clone();
         let span = tracing::info_span!(
             parent: None,
@@ -140,6 +144,23 @@ impl SampleResponse {
 pub(crate) struct PythonSampler(pub(crate) Engine);
 
 impl metrl_worker::Sampler for PythonSampler {
+    fn has_adapter(&self, key: &str) -> bool {
+        Python::attach(|py| {
+            match self
+                .0
+                .object
+                .call_method1(py, "has_adapter", (key,))
+                .and_then(|result| result.extract::<bool>(py))
+            {
+                Ok(cached) => cached,
+                Err(error) => {
+                    tracing::warn!(%error, key, "Sampler.has_adapter failed");
+                    false
+                }
+            }
+        })
+    }
+
     async fn sample(
         &self, request: worker::SampleRequest, adapter: Option<metrl_worker::Adapter>,
     ) -> Result<worker::SampleResponse, Report<WorkerError>> {

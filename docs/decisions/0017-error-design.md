@@ -8,14 +8,18 @@ with `?` serves neither.
 
 ## Decision
 
-- `ErrorKind` is defined by the action it implies: `InvalidArgument` (400), `NotFound`
-  (404, including cross-org), `Expired` (400), `Gone` (410), `Overloaded` (429 with
-  retry-after), `TooLarge` (413), `Unavailable` (503), `Fenced` (drop silently),
-  `Internal` (500).
+- `ErrorKind` lives in `metrl-error` and is defined by the action it implies:
+  `InvalidArgument` (400), `Unauthorized` (401), `NotFound` (404, including cross-org),
+  `Expired` (400), `Gone` (410), `Overloaded` (429 with retry-after), `Unavailable`
+  (503), `PreconditionFailed` (412 / gRPC `FAILED_PRECONDITION`), `Fenced` (409 / gRPC
+  `ABORTED`), `Internal` (500). Body size limits (413) are enforced by axum's body
+  limit layer before handlers run.
 - Errors use `error-stack` with `default-features = false, features = ["std"]`: no
   backtraces, no span traces.
-- Each crate has one error context `{kind, message}` and returns
-  `Result<T, Report<Context>>`.
+- Each crate has one error context and returns `Result<T, Report<Context>>`. Contexts
+  whose callers branch on the action (`ObjectError`, `ServerError`, `WorkerError`) carry
+  `{kind: ErrorKind, message}`; startup-only or uniformly-mapped crates (`ConfigError`,
+  `TelemetryError`, `MetaError`) carry only their display context.
 - Crossing a crate boundary requires `change_context` and attaches business context such
   as `model_id` and `seq`.
 - Only protocol boundaries map kinds to statuses, each service in one place: `api` for

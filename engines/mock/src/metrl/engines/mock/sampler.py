@@ -15,19 +15,19 @@ from metrl.worker import (
     SamplingParams,
 )
 
-# Adapters a sampler keeps loaded.
-ADAPTERS = 8
-
 
 class Sampler:
     """Samples the fake language model in `lm`, so samples are reproducible
     for a seed and change with the adapter. There is no tokenizer and no
     end-of-sequence token: only token-id stops end a sequence early."""
 
-    def __init__(self, compute: ComputeThread, faults: Faults) -> None:
+    def __init__(self, compute: ComputeThread, faults: Faults, cached_adapters: int) -> None:
         self._compute = compute
         self._faults = faults
-        self._adapters = AdapterCache[bytes](ADAPTERS)
+        self._adapters = AdapterCache[bytes](cached_adapters)
+
+    def has_adapter(self, key: str) -> bool:
+        return key in self._adapters
 
     async def sample(
         self,

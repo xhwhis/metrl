@@ -35,8 +35,6 @@ pub struct RetainedTask {
     pub request: RequestId,
     /// Its forward-backward output, while the result has not expired.
     pub output: Option<String>,
-    /// The files a load read, while a trainer may replay the load.
-    pub loaded: Option<String>,
 }
 
 impl Store {
@@ -49,7 +47,7 @@ impl Store {
             let row = client
                 .query_one(include_str!("../sql/try_sweep_lock.sql"), &[])
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Columns::get::<bool>(&row, "locked")
         })
         .await?;
@@ -58,8 +56,23 @@ impl Store {
 }
 
 impl Sweep {
+    /// Deletes auto checkpoints of models that ended and whose trainer dropped
+    /// their state. Returns how many it deleted.
+    pub async fn delete_ended_auto_checkpoints(&self) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../sql/delete_ended_auto_checkpoints.sql"),
+                    &[],
+                )
+                .await
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
     /// Deletes the tasks whose result expired `ttl` after it was recorded and
-    /// that no trainer replays. Returns how many it deleted.
+    /// that no trainer can replay. Returns how many it deleted.
     pub async fn delete_expired_tasks(&self, ttl: Duration) -> Result<u64, Report<MetaError>> {
         bounded(async {
             self.0
@@ -68,7 +81,7 @@ impl Sweep {
                     &[&ttl.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
         })
         .await
     }
@@ -83,7 +96,22 @@ impl Sweep {
                     &[&after.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
+    /// Deletes the rows of workers that stopped `after` past their last
+    /// registration without unregistering. Returns how many it deleted.
+    pub async fn delete_dead_workers(&self, after: Duration) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../sql/delete_dead_workers.sql"),
+                    &[&after.as_secs_f64()],
+                )
+                .await
+                .change_context(MetaError::QUERY)
         })
         .await
     }
@@ -98,7 +126,23 @@ impl Sweep {
                     &[&after.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
+    /// Deletes retired prefixes of deleted, overwritten, or expired
+    /// checkpoints and finished uploads that have outlived `grace`. Returns
+    /// how many it deleted.
+    pub async fn delete_retired_prefixes(&self, grace: Duration) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../sql/delete_retired_prefixes.sql"),
+                    &[&grace.as_secs_f64()],
+                )
+                .await
+                .change_context(MetaError::QUERY)
         })
         .await
     }
@@ -107,10 +151,41 @@ impl Sweep {
     /// deleted.
     pub async fn delete_expired_checkpoints(&self) -> Result<u64, Report<MetaError>> {
         bounded(async {
-            self.0
-                .execute(include_str!("../sql/delete_expired_checkpoints.sql"), &[])
+            let row = self
+                .0
+                .query_one(include_str!("../sql/delete_expired_checkpoints.sql"), &[])
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)?;
+            Ok(Columns::get::<i64>(&row, "deleted")? as u64)
+        })
+        .await
+    }
+
+    /// Deletes the uploads whose signed URLs expired. Returns how many it
+    /// deleted.
+    pub async fn delete_expired_uploads(&self) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(include_str!("../sql/delete_expired_uploads.sql"), &[])
+                .await
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
+    /// Deletes models that ended at least `ttl` ago, whose trainer dropped
+    /// their state, whose session is gone, and that no tasks, auto
+    /// checkpoints, or checkpoints still reference. Returns how many it
+    /// deleted.
+    pub async fn delete_ended_models(&self, ttl: Duration) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../sql/delete_ended_models.sql"),
+                    &[&ttl.as_secs_f64()],
+                )
+                .await
+                .change_context(MetaError::QUERY)
         })
         .await
     }
@@ -126,22 +201,22 @@ impl Sweep {
                 .read_only(true)
                 .start()
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             let tasks = transaction
                 .query(
                     include_str!("../sql/select_retained_tasks.sql"),
                     &[&ttl.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             let prefixes = transaction
                 .query(include_str!("../sql/select_retained_prefixes.sql"), &[])
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             transaction
                 .commit()
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Ok(Retained {
                 tasks: tasks.iter().map(retained_task).collect::<Result<_, _>>()?,
                 prefixes: prefixes
@@ -158,11 +233,9 @@ impl Sweep {
 fn retained_task(row: &impl Columns) -> Result<RetainedTask, Report<MetaError>> {
     let outcome: Option<Json<Outcome>> = row.get("outcome")?;
     let expired: bool = row.get("expired")?;
-    let covered: bool = row.get("covered")?;
-    let (output, loaded) = match outcome.map(|Json(outcome)| outcome) {
-        Some(Outcome::ForwardBackward { output_key }) if !expired => (Some(output_key), None),
-        Some(Outcome::LoadWeights { prefix }) if !covered => (None, Some(prefix)),
-        _ => (None, None),
+    let output = match outcome.map(|Json(outcome)| outcome) {
+        Some(Outcome::ForwardBackward { output_key }) if !expired => Some(output_key),
+        _ => None,
     };
     Ok(RetainedTask {
         org: OrgId(row.get("org_id")?),
@@ -170,7 +243,6 @@ fn retained_task(row: &impl Columns) -> Result<RetainedTask, Report<MetaError>> 
         seq: Seq(row.get::<i64>("seq")? as u64),
         request: RequestId(row.get("request_id")?),
         output,
-        loaded,
     })
 }
 
@@ -179,6 +251,6 @@ async fn bounded<T>(
 ) -> Result<T, Report<MetaError>> {
     tokio::time::timeout(STATEMENT_TIMEOUT, statement)
         .await
-        .change_context(MetaError::Unavailable)
+        .change_context(MetaError::UNAVAILABLE)
         .attach(format!("no answer within {}s", STATEMENT_TIMEOUT.as_secs()))?
 }

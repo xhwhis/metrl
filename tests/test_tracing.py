@@ -1,7 +1,13 @@
-"""Traces that cross processes, exported over OTLP to a receiver in the test."""
+"""Traces that cross processes, exported over OTLP to a receiver in the test,
+and the worker's logs."""
 
 import asyncio
+import json
+import os
+import subprocess
+import sys
 import threading
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -11,12 +17,14 @@ import pytest
 import tinker
 from conftest import Cluster, wait_for
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2, trace_service_pb2_grpc
+from opentelemetry.proto.common.v1 import common_pb2
 from opentelemetry.proto.trace.v1 import trace_pb2
 
 
 @dataclass(frozen=True, slots=True)
 class Span:
     service: str
+    instance: str
     name: str
     trace: bytes
     id: bytes
@@ -24,6 +32,16 @@ class Span:
     parent: bytes
     kind: int
     status: int
+    attributes: dict[str, str | int]
+
+
+def _attr_value(attribute: common_pb2.KeyValue) -> str | int | None:
+    which = attribute.value.WhichOneof("value")
+    if which == "string_value":
+        return attribute.value.string_value
+    if which == "int_value":
+        return attribute.value.int_value
+    return None
 
 
 class Collector(trace_service_pb2_grpc.TraceServiceServicer):
@@ -47,12 +65,25 @@ class Collector(trace_service_pb2_grpc.TraceServiceServicer):
                     ),
                     "",
                 ),
+                instance=next(
+                    (
+                        attribute.value.string_value
+                        for attribute in resource.resource.attributes
+                        if attribute.key == "service.instance.id"
+                    ),
+                    "",
+                ),
                 name=span.name,
                 trace=span.trace_id,
                 id=span.span_id,
                 parent=span.parent_span_id,
                 kind=span.kind,
                 status=span.status.code,
+                attributes={
+                    attribute.key: parsed
+                    for attribute in span.attributes
+                    if (parsed := _attr_value(attribute)) is not None
+                },
             )
             for resource in request.resource_spans
             for scope in resource.scope_spans
@@ -98,7 +129,7 @@ def server_env(collector: Collector) -> dict[str, str]:
     return {
         "METRL_TELEMETRY__OTLP_ENDPOINT": collector.endpoint,
         "OTEL_BSP_SCHEDULE_DELAY": "100",
-        "RUST_LOG": "warn",
+        "METRL_LOG": "warn",
     }
 
 
@@ -124,6 +155,15 @@ def test_a_request_is_traced_through_owner_worker_and_engine(
                 "weights": tinker.TensorData(data=[1.0] * 4, dtype="float32"),
             },
         )
+        # The mock scores no target id above its vocabulary, so it rejects
+        # the pass in its compute phase, which is the user's error.
+        rejected_targets = tinker.TensorData(data=[7, 11, 4, 300], dtype="int64")
+        loss_fn_inputs = datum.loss_fn_inputs | {"target_tokens": rejected_targets}
+        with pytest.raises(tinker.RequestFailedError):
+            await training.forward_backward(
+                [tinker.Datum(model_input=datum.model_input, loss_fn_inputs=loss_fn_inputs)],
+                "cross_entropy",
+            )
         await training.forward_backward([datum], "cross_entropy")
         sampler = await training.save_weights_and_get_sampling_client()
         await sampler.sample(tinker.ModelInput.from_ints([2, 7]), 1, tinker.SamplingParams())
@@ -136,53 +176,81 @@ def test_a_request_is_traced_through_owner_worker_and_engine(
     server, worker = "metrl-server", "metrl-worker"
     # Each leaf span, and the spans its trace must pass through on the way up
     # to the request that started it, in order.
-    expected = {
-        (worker, "Trainer.forward_backward"): [
-            (worker, "/metrl.worker.WorkerService/Execute"),
-            (server, "task"),
-            (server, "POST /api/v1/forward_backward"),
-        ],
-        # Phases the engine marks with `ctx.span`.
-        (worker, "load_adapter"): [
-            (worker, "Sampler.sample"),
-            (worker, "/metrl.worker.WorkerService/Sample"),
-            (server, "POST /api/v1/asample"),
-        ],
-        (worker, "compute"): [(worker, "Sampler.sample"), (server, "POST /api/v1/asample")],
-        # The first sample of a new adapter downloads it.
-        (worker, "download_adapter"): [
-            (worker, "Sampler.sample"),
-            (worker, "/metrl.worker.WorkerService/Sample"),
-            (server, "POST /api/v1/asample"),
-        ],
-    }
+    expected = [
+        # Phases the engines mark with `ctx.span`.
+        (
+            (worker, "compute"),
+            [
+                (worker, "Trainer.forward_backward"),
+                (worker, "/metrl.worker.WorkerService/Execute"),
+                (server, "task"),
+                (server, "POST /api/v1/forward_backward"),
+            ],
+        ),
+        (
+            (worker, "load_adapter"),
+            [
+                (worker, "Sampler.sample"),
+                (worker, "/metrl.worker.WorkerService/Sample"),
+                (server, "POST /api/v1/asample"),
+            ],
+        ),
+        ((worker, "compute"), [(worker, "Sampler.sample"), (server, "POST /api/v1/asample")]),
+        # The first sample of a new adapter downloads it before taking a gate
+        # place, so `download_adapter` follows the worker gRPC call directly.
+        (
+            (worker, "download_adapter"),
+            [
+                (worker, "/metrl.worker.WorkerService/Sample"),
+                (server, "POST /api/v1/asample"),
+            ],
+        ),
+    ]
 
     def rejected(spans: list[Span]) -> list[Span]:
         """The engine call the mock rejected: the only sample with no phase."""
         phased = {s.parent for s in spans if s.name in ("load_adapter", "compute")}
         return [s for s in spans if s.name == "Sampler.sample" and s.id not in phased]
 
+    def traced(spans: list[Span], leaf: tuple[str, str], ancestors: list[tuple[str, str]]) -> bool:
+        """Whether a `leaf` span arrived whose whole trace passes through
+        `ancestors` in order and starts at the last of them."""
+        for span in spans:
+            line = lineage(spans, span) if (span.service, span.name) == leaf else None
+            names = [(s.service, s.name) for s in line or []]
+            steps = iter(names)
+            if names and names[-1] == ancestors[-1] and all(step in steps for step in ancestors):
+                return True
+        return False
+
+    def trained(spans: list[Span]) -> list[Span]:
+        """The compute phases of forward-backward passes, the rejected one's too."""
+        passes = {s.id for s in spans if s.name == "Trainer.forward_backward"}
+        return [s for s in spans if s.name == "compute" and s.parent in passes]
+
     def complete() -> bool:
-        """Whether each leaf, the rejected call, and all their ancestors have
-        arrived."""
+        """Whether each leaf's trace, both passes' compute phases, and the
+        rejected call with its ancestors have arrived."""
         spans = collector.spans()
-        leaves = [span for span in spans if (span.service, span.name) in expected]
-        arrived = {(span.service, span.name) for span in leaves}
-        leaves += rejected(spans)
         return (
-            arrived == expected.keys()
+            all(traced(spans, leaf, ancestors) for leaf, ancestors in expected)
+            and len(trained(spans)) == 2
             and bool(rejected(spans))
-            and all(lineage(spans, s) is not None for s in leaves)
+            and all(lineage(spans, s) is not None for s in rejected(spans))
         )
 
-    wait_for(complete, "a leaf's trace never arrived whole")
+    wait_for(complete, "a leaf's trace never arrived whole through its expected steps")
     spans = collector.spans()
-    for leaf, ancestors in expected.items():
-        span = next(span for span in spans if (span.service, span.name) == leaf)
-        line = [(s.service, s.name) for s in lineage(spans, span) or []]
-        assert line[-1] == ancestors[-1], f"{leaf}'s trace starts elsewhere: {line}"
-        steps = iter(line)
-        assert all(step in steps for step in ancestors), f"{leaf} misses a step: {line}"
+    assert all(span.instance for span in spans), "every span must carry service.instance.id"
+    fb_root = next(
+        span
+        for span in spans
+        if (span.service, span.name) == (server, "POST /api/v1/forward_backward")
+    )
+    assert fb_root.attributes.get("http.request.method") == "POST", fb_root.attributes
+    assert fb_root.attributes.get("http.route") == "/api/v1/forward_backward", fb_root.attributes
+    assert fb_root.attributes.get("http.response.status_code") == 200, fb_root.attributes
+    assert fb_root.attributes.get("metrl.org_id") == "alpha", fb_root.attributes
     # Nothing failed on the engine's side; the rejected call was the user's
     # error, as its 4xx was.
     error = trace_pb2.Status.STATUS_CODE_ERROR
@@ -209,3 +277,34 @@ def test_a_request_is_traced_through_owner_worker_and_engine(
         )
     }
     assert not stray, f"only a request entering the cluster starts a trace: {stray}"
+
+
+# Run in a process of its own, since a process installs one log subscriber.
+LOGGING = """
+import logging
+import sys
+
+from metrl import _core
+from metrl.worker.logs import forward_logs
+
+forward_logs(_core.init_telemetry(sys.argv[2], _core.Config.load(sys.argv[1])))
+engine = logging.getLogger("engine")
+engine.warning("cannot read %s", "f\\udcff")
+engine.debug("left out")
+"""
+
+
+def test_python_logs_join_the_worker_log_as_json_lines() -> None:
+    """A worker routes Python's logging into its log subscriber, which keeps
+    `METRL_LOG`'s level and `METRL_LOG_FORMAT`'s lines, even for a message that
+    is not valid UTF-8, such as a file name `os.fsdecode` gave."""
+    env = os.environ | {"METRL_LOG": "info", "METRL_LOG_FORMAT": "jsonl"}
+    command = [sys.executable, "-I", "-c", LOGGING, "config/worker.toml", str(uuid.uuid7())]
+    logged = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+    records = [json.loads(line) for line in logged.stdout.splitlines()]
+    python = [record for record in records if record["target"] == "python"]
+    assert [(record["level"], record["fields"]["logger"]) for record in python] == [
+        ("WARN", "engine")
+    ], logged.stdout
+    message = python[0]["fields"]["message"]
+    assert message.startswith("cannot read f") and "\ufffd" in message, message

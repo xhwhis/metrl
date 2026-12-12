@@ -22,6 +22,7 @@ message SampleResponse {
   int32 prompt_cache_hit_tokens = 4;
   optional Tensor target_prompt_logprobs = 5;
   optional PromptAltTokens prompt_alt_tokens = 6;
+  map<string, Tensor> prompt_head_outputs = 7;
 }
 
 message PromptAltTokens {
@@ -34,6 +35,7 @@ message SampledSequence {
   bytes tokens = 2;
   optional bytes logprobs = 3;
   optional TopkLogprobs topk_sampled_logprobs = 4;
+  map<string, Tensor> head_outputs = 5;
 }
 
 message TopkLogprobs {
@@ -75,16 +77,27 @@ message ForwardBackwardOutput {
   string loss_fn_output_type = 1;
   repeated ArrayRecord loss_fn_outputs = 2;
   map<string, double> metrics = 3;
+  repeated HeadOutputs head_outputs = 4;
+}
+
+message HeadOutputs {
+  map<string, Tensor> heads = 1;
 }
 
 message ForwardBackwardRequest {
   string model_id = 1;
   int32 seq_id = 2;
   repeated Datum data = 3;
-  string loss_fn = 4;
+  optional string loss_fn = 4;
   map<string, double> loss_fn_config = 5;
   bool forward_only = 6;
   map<string, LossConfigValue> loss_fn_config_v2 = 7;
+  map<string, HeadLoss> head_losses = 8;
+}
+
+message HeadLoss {
+  string loss_fn = 1;
+  bool stop_grad_to_trunk = 2;
 }
 
 message LossConfigValue {
@@ -99,6 +112,11 @@ message Datum {
   map<string, Tensor> loss_fn_inputs = 2;
   repeated ProvenanceSpan model_input_spans = 3;
   repeated ProvenanceSpan loss_fn_input_spans = 4;
+  map<string, HeadLossFnInputs> head_loss_fn_inputs = 5;
+}
+
+message HeadLossFnInputs {
+  map<string, Tensor> fields = 1;
 }
 
 message ProvenanceSpan {
@@ -125,6 +143,7 @@ message Chunk {
     EncodedTextChunk encoded_text = 1;
     ImageChunk image = 2;
     DmelChunk dmel = 3;
+    ImageAssetPointerChunk image_asset_pointer = 4;
   }
 }
 
@@ -137,6 +156,15 @@ message ImageChunk {
   string format = 2;
   optional int32 expected_tokens = 3;
   optional ImageDimensions override_dimensions = 4;
+}
+
+message ImageAssetPointerChunk {
+  string location = 1;
+  string format = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  optional int32 expected_tokens = 5;
+  optional ImageDimensions override_dimensions = 6;
 }
 
 message ImageDimensions {

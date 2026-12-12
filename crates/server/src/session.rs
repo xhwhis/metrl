@@ -69,7 +69,7 @@ impl Sessions {
         created.then_some(id).ok_or_else(|| {
             metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_sessions")
                 .increment(1);
-            Report::new(ServerError::Capacity(
+            Report::new(ServerError::capacity(
                 "the org holds its limit of live sessions",
             ))
         })
@@ -82,7 +82,7 @@ impl Sessions {
         let now = Instant::now();
         if let Some(beat) = self.beats.lock().get_mut(&id) {
             if beat.org != *org {
-                return Err(Report::new(ServerError::NotFound));
+                return Err(Report::new(ServerError::not_found()));
             }
             if now.duration_since(beat.extended) < ANSWER_FROM_MEMORY {
                 beat.seen = now;
@@ -97,8 +97,8 @@ impl Sessions {
             .attach(format!("session {}", id.0))?;
         let ended = match state {
             SessionState::Live => None,
-            SessionState::Ended => Some(ServerError::SessionEnded),
-            SessionState::Unknown => Some(ServerError::NotFound),
+            SessionState::Ended => Some(ServerError::session_ended()),
+            SessionState::Unknown => Some(ServerError::not_found()),
         };
         if let Some(error) = ended {
             self.beats.lock().remove(&id);
@@ -127,7 +127,7 @@ impl Sessions {
             .change_context(DATABASE)
             .attach(format!("session {}", id.0))?;
         if !found {
-            return Err(Report::new(ServerError::NotFound));
+            return Err(Report::new(ServerError::not_found()));
         }
         self.beats.lock().remove(&id);
         Ok(())

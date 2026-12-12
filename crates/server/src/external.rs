@@ -1,0 +1,462 @@
+//! External weights: signed URLs to download an adapter exported by
+//! `save_weights_external` or uploaded from outside, and uploads, which
+//! clients put to signed URLs and finish into a checkpoint that
+//! `load_weights` reads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use bytes::Bytes;
+use error_stack::{Report, ResultExt};
+use jiff::Timestamp;
+use metrl_error::ErrorKind;
+use metrl_meta::{Finished, Upload};
+use metrl_object::{ADAPTER_CONFIG, ADAPTER_MODEL, MANIFEST, Method};
+use metrl_telemetry::metric;
+use metrl_types::{
+    Base, CheckpointKind, LoraModule, ModelId, OrgId, RequestId, Role, SessionId, UploadId,
+};
+use safetensors::Dtype;
+use safetensors::tensor::Metadata;
+use uuid::Uuid;
+
+use crate::error::DATABASE;
+use crate::{ServerError, Training, checkpoint, training};
+
+/// How long signed URLs last, and with them an upload.
+const URL_TTL: Duration = Duration::from_secs(3600);
+
+/// Unfinished uploads one org may hold at once. Each can hold up to the object
+/// store's 5 GiB single-request limit until it finishes or expires.
+const MAX_UPLOADS_PER_ORG: u32 = 16;
+
+/// Tinker scales a low-rank update by 32 / rank, and uploads come in its
+/// layout.
+const TINKER_LORA_ALPHA: f64 = 32.0;
+
+/// The name of the checkpoint a finished upload becomes.
+const UPLOADED: &str = "upload";
+
+/// Larger safetensors headers are refused. Adapters of every layer of the
+/// largest bases name a few thousand tensors, about 1 MB of header.
+const MAX_HEADER_BYTES: u64 = 16 << 20;
+
+/// Why an upload whose tensors do not fit the base is refused.
+const UNFIT: &str = "adapter_model.safetensors must hold the F32 lora_A of shape (rank, input) and \
+                     lora_B of shape (output, rank) of every module the base adapts, and nothing \
+                     else";
+
+/// Signed URLs by file name, and when they expire.
+pub struct SignedUrls {
+    pub urls: BTreeMap<String, String>,
+    pub expires: Timestamp,
+}
+
+/// An upload started, and where to put its files.
+pub struct Started {
+    pub id: UploadId,
+    pub urls: SignedUrls,
+}
+
+/// An upload copied to its checkpoint prefix, checked, and paired with its
+/// config and manifest, ready to record.
+struct Staged {
+    prefix: String,
+    size_bytes: u64,
+}
+
+impl Training {
+    /// Signed URLs to download the files of the external weights checkpoint
+    /// `path` names: the adapter in PEFT layout. Another org's checkpoint is
+    /// not found.
+    pub async fn external_urls(
+        &self, org: &OrgId, path: &str,
+    ) -> Result<SignedUrls, Report<ServerError>> {
+        self.signs()?;
+        let parsed = checkpoint::parse(path)
+            .filter(|parsed| parsed.kind == CheckpointKind::External)
+            .ok_or_else(|| {
+                Report::new(ServerError::invalid(
+                    "checkpoint must be external_weights/<name> of a model",
+                ))
+            })?;
+        let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &parsed)
+            .await?
+            .ok_or_else(|| Report::new(ServerError::not_found()))?;
+        // Before signing, so every URL outlasts it.
+        let expires = Timestamp::now() + URL_TTL;
+        let mut urls = BTreeMap::new();
+        for file in [ADAPTER_MODEL, ADAPTER_CONFIG] {
+            let url = self
+                .object
+                .signed_url(
+                    Method::GET,
+                    &format!("{}{file}", checkpoint.prefix),
+                    URL_TTL,
+                )
+                .await
+                .map_err(training::object_store)?;
+            urls.insert(file.to_owned(), url.to_string());
+        }
+        Ok(SignedUrls { urls, expires })
+    }
+
+    /// Starts an upload of an adapter of `lora_rank` on `base`, which a
+    /// registered trainer must serve: the signed URL to put
+    /// `adapter_model.safetensors` to.
+    pub async fn start_upload(
+        &self, org: &OrgId, base: &str, lora_rank: u32,
+    ) -> Result<Started, Report<ServerError>> {
+        self.signs()?;
+        self.trained_base(base, lora_rank)?;
+        // As for a named save, which this becomes, before anything is written.
+        self.check_storage(org).await?;
+        let id = UploadId(Uuid::now_v7());
+        let prefix = metrl_object::upload(org, id);
+        let expires = Timestamp::now() + URL_TTL;
+        let url = self
+            .object
+            .signed_url(Method::PUT, &format!("{prefix}{ADAPTER_MODEL}"), URL_TTL)
+            .await
+            .map_err(training::object_store)?;
+        let upload = Upload {
+            base: base.to_owned(),
+            lora_rank,
+            prefix,
+        };
+        let inserted = self
+            .store
+            .insert_upload(org, id, &upload, URL_TTL, MAX_UPLOADS_PER_ORG)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("upload {}", id.0))?;
+        if !inserted {
+            metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_uploads")
+                .increment(1);
+            return Err(Report::new(ServerError::capacity(
+                "the org holds its limit of unfinished uploads",
+            )));
+        }
+        let urls = BTreeMap::from([(ADAPTER_MODEL.to_owned(), url.to_string())]);
+        Ok(Started {
+            id,
+            urls: SignedUrls { urls, expires },
+        })
+    }
+
+    /// Checks the upload's adapter against the modules the base adapts and
+    /// records it as the external weights checkpoint of a new model, which
+    /// takes no tasks. Returns its `tinker://` path; a retry returns the same
+    /// one.
+    pub async fn finish_upload(
+        &self, org: &OrgId, id: UploadId,
+    ) -> Result<String, Report<ServerError>> {
+        let model = ModelId {
+            session: SessionId(id.0),
+            index: 0,
+        };
+        let path = checkpoint::format(model, CheckpointKind::External, UPLOADED);
+        // Read before the checkpoint: a finish deletes the row in the
+        // transaction that records the checkpoint, so once the row is gone a
+        // finished upload's checkpoint shows.
+        let upload = self
+            .store
+            .upload(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("upload {}", id.0))?;
+        let Some(upload) = upload else {
+            return if self.upload_finished(org, model).await? {
+                Ok(path)
+            } else {
+                Err(Report::new(ServerError::not_found()))
+            };
+        };
+        // The trainer that serves the base now tells what loads; while none
+        // is registered, as across a restart, the SDK retries.
+        let base = self
+            .workers
+            .base(&upload.base, Role::Trainer)
+            .ok_or_else(|| {
+                Report::new(ServerError::unavailable(
+                    "no registered trainer serves the upload's base",
+                ))
+                .attach(format!("base {}", upload.base))
+            })?;
+        if upload.lora_rank > base.max_lora_rank {
+            return Err(Report::new(ServerError::invalid(
+                "lora rank must be between 1 and the base's max_lora_rank",
+            ))
+            .attach(format!("max_lora_rank {}", base.max_lora_rank)));
+        }
+        let Some(Staged { prefix, size_bytes }) =
+            self.stage_upload(org, model, &upload, &base).await?
+        else {
+            return Ok(path);
+        };
+        let new = Finished {
+            model,
+            request: RequestId(Uuid::now_v7()),
+            name: UPLOADED,
+            path: &path,
+            prefix: &prefix,
+            size_bytes,
+            base: &base,
+        };
+        let recorded = self
+            .store
+            .finish_upload(org, id, &new)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("upload {}", id.0))?;
+        if recorded {
+            return Ok(path);
+        }
+        // Another call finished it first, or it expired; no row names these.
+        self.discard(&prefix, &[ADAPTER_MODEL, ADAPTER_CONFIG, MANIFEST])
+            .await;
+        if self.upload_finished(org, model).await? {
+            return Ok(path);
+        }
+        Err(Report::new(ServerError::not_found()).attach(format!("upload {} expired", id.0)))
+    }
+
+    /// Checks storage, copies the uploaded adapter to a fresh prefix, validates
+    /// its safetensors contents, and writes its PEFT config and manifest.
+    /// Returns `Ok(None)` if a concurrent call already finished the upload.
+    async fn stage_upload(
+        &self, org: &OrgId, model: ModelId, upload: &Upload, base: &Base,
+    ) -> Result<Option<Staged>, Report<ServerError>> {
+        let uploaded = format!("{}{ADAPTER_MODEL}", upload.prefix);
+        let Some(size) = self
+            .object
+            .size(&uploaded)
+            .await
+            .map_err(training::object_store)?
+        else {
+            if self.upload_finished(org, model).await? {
+                return Ok(None);
+            }
+            return Err(Report::new(ServerError::invalid(
+                "adapter_model.safetensors was not uploaded",
+            )));
+        };
+        // Refused before it is copied, and checked again on the copy, which a
+        // put since may have changed.
+        check_size(size, &base.lora_modules, upload.lora_rank)?;
+        // As for a named save, which this becomes; the upload's size was not
+        // known when it started.
+        if let Err(report) = self.check_storage(org).await {
+            if report.current_context().kind == ErrorKind::InvalidArgument
+                && self.upload_finished(org, model).await?
+            {
+                return Ok(None);
+            }
+            return Err(report);
+        }
+        // Copied before it is checked, so a put after the check cannot change
+        // what it checked.
+        let prefix = metrl_object::uploaded(org, model, RequestId(Uuid::now_v7()));
+        let copied = format!("{prefix}{ADAPTER_MODEL}");
+        if let Err(report) = self
+            .object
+            .copy(&uploaded, &copied)
+            .await
+            .map_err(training::object_store)
+        {
+            if report.current_context().kind == ErrorKind::Internal
+                && self.upload_finished(org, model).await?
+            {
+                return Ok(None);
+            }
+            return Err(report);
+        }
+        let size = match self
+            .check_adapter(&copied, upload.lora_rank, &base.lora_modules)
+            .await
+        {
+            Ok(size) => size,
+            Err(report) => {
+                self.discard(&prefix, &[ADAPTER_MODEL]).await;
+                return Err(report);
+            }
+        };
+        let size_bytes = size + self.write_config(&prefix, base, upload.lora_rank).await?;
+        Ok(Some(Staged { prefix, size_bytes }))
+    }
+
+    /// Whether a finish recorded the checkpoint of the upload that becomes
+    /// `model`. Its id is the upload's, which alone could name any save of the
+    /// org's, as every save's checkpoint takes its request's id.
+    async fn upload_finished(
+        &self, org: &OrgId, model: ModelId,
+    ) -> Result<bool, Report<ServerError>> {
+        let id = RequestId(model.session.0);
+        let checkpoint = checkpoint::by_id(&self.view, &self.store, org, id).await?;
+        Ok(checkpoint.is_some_and(|checkpoint| {
+            checkpoint.model == model
+                && checkpoint.kind == CheckpointKind::External
+                && checkpoint.name.as_deref() == Some(UPLOADED)
+        }))
+    }
+
+    /// Exports and uploads go through signed URLs, which only S3 stores sign.
+    fn signs(&self) -> Result<(), Report<ServerError>> {
+        if self.object.signs() {
+            Ok(())
+        } else {
+            Err(Report::new(ServerError::internal(
+                "external weights need an S3 object store, which signs URLs",
+            )))
+        }
+    }
+
+    /// Refuses a save into an org whose checkpoints hold its storage limit.
+    async fn check_storage(&self, org: &OrgId) -> Result<(), Report<ServerError>> {
+        if self
+            .store
+            .storage_full(org, None)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))?
+        {
+            return Err(Report::new(ServerError::invalid(
+                "the org's checkpoints hold its storage limit; delete some to upload more",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks that the file at `key` is a safetensors file of the float32
+    /// `lora_A` and `lora_B` of rank `rank` for every module of `modules` and
+    /// nothing else, in PEFT layout. Returns its size.
+    async fn check_adapter(
+        &self, key: &str, rank: u32, modules: &BTreeMap<String, LoraModule>,
+    ) -> Result<u64, Report<ServerError>> {
+        let not_safetensors = || {
+            Report::new(ServerError::invalid(
+                "adapter_model.safetensors is not a safetensors file",
+            ))
+        };
+        let size = self
+            .object
+            .size(key)
+            .await
+            .map_err(training::object_store)?
+            .ok_or_else(|| Report::new(ServerError::internal("copied upload is missing")))?;
+        check_size(size, modules, rank)?;
+        let length = self
+            .object
+            .get_range(key, 0..8)
+            .await
+            .map_err(training::object_store)?;
+        let length = u64::from_le_bytes(length.as_ref().try_into().map_err(
+            |error: std::array::TryFromSliceError| not_safetensors().attach(error.to_string()),
+        )?);
+        // `check_size` left room for more than the length.
+        if length == 0 || length > MAX_HEADER_BYTES || length > size - 8 {
+            return Err(not_safetensors().attach(format!("header of {length} bytes")));
+        }
+        let header = self
+            .object
+            .get_range(key, 8..8 + length)
+            .await
+            .map_err(training::object_store)?;
+        let metadata: Metadata = serde_json::from_slice(&header)
+            .map_err(|error| not_safetensors().attach(error.to_string()))?;
+        let tensors = metadata.tensors();
+        let rank = rank as usize;
+        let expected = modules.iter().flat_map(|(path, module)| {
+            let input = module.input_dims as usize;
+            let output = module.output_dims as usize;
+            [
+                (
+                    format!("base_model.model.{path}.lora_A.weight"),
+                    [rank, input],
+                ),
+                (
+                    format!("base_model.model.{path}.lora_B.weight"),
+                    [output, rank],
+                ),
+            ]
+        });
+        for (name, shape) in expected {
+            let fits = tensors
+                .get(&name)
+                .is_some_and(|info| info.dtype == Dtype::F32 && info.shape == shape);
+            if !fits {
+                return Err(Report::new(ServerError::invalid(UNFIT))
+                    .attach(format!("{name} must be F32 of shape {shape:?}")));
+            }
+        }
+        if tensors.len() != 2 * modules.len() {
+            return Err(Report::new(ServerError::invalid(UNFIT)).attach(format!(
+                "{} tensors, not {}",
+                tensors.len(),
+                2 * modules.len()
+            )));
+        }
+        // Safetensors checked that the tensors' offsets tile their data.
+        if metadata.data_len() as u64 != size - 8 - length {
+            return Err(not_safetensors().attach("tensor data does not fill the file"));
+        }
+        Ok(size)
+    }
+
+    /// Writes the PEFT config, in Tinker's layout, and then the manifest of
+    /// the checked adapter of `rank` on `base` under `prefix`. Returns their
+    /// size.
+    async fn write_config(
+        &self, prefix: &str, base: &Base, rank: u32,
+    ) -> Result<u64, Report<ServerError>> {
+        let target_modules: BTreeSet<String> = base
+            .lora_modules
+            .keys()
+            .map(|path| path.rsplit('.').next().unwrap_or(path).to_owned())
+            .collect();
+        let target_modules: Vec<String> = target_modules.into_iter().collect();
+        let config =
+            metrl_object::adapter_config(&base.name, rank, TINKER_LORA_ALPHA, &target_modules);
+        let manifest = metrl_object::adapter_manifest(&base.name, rank, TINKER_LORA_ALPHA);
+        let size = config.len() as u64 + manifest.len() as u64;
+        for (file, body) in [(ADAPTER_CONFIG, config), (MANIFEST, manifest)] {
+            self.object
+                .put(&format!("{prefix}{file}"), Bytes::from(body))
+                .await
+                .map_err(training::object_store)?;
+        }
+        Ok(size)
+    }
+
+    /// Deletes files no row names, which sweeps would delete only after the
+    /// grace period.
+    async fn discard(&self, prefix: &str, files: &[&str]) {
+        for file in files {
+            let key = format!("{prefix}{file}");
+            if let Err(error) = self.object.delete(&key).await {
+                tracing::warn!(?error, "cannot delete an upload's unused copy");
+            }
+        }
+    }
+}
+
+/// The tensors' size follows from the base and rank, so a file of another
+/// size is refused before anything reads it, or a trainer loads it.
+fn check_size(
+    size: u64, modules: &BTreeMap<String, LoraModule>, rank: u32,
+) -> Result<(), Report<ServerError>> {
+    let data: u128 = modules
+        .values()
+        .map(|module| {
+            4 * u128::from(rank) * (u128::from(module.input_dims) + u128::from(module.output_dims))
+        })
+        .sum();
+    // The shortest header, `{}`, takes 2 bytes.
+    let header = u128::from(size).checked_sub(8 + data);
+    if header.is_some_and(|header| (2..=u128::from(MAX_HEADER_BYTES)).contains(&header)) {
+        Ok(())
+    } else {
+        Err(Report::new(ServerError::invalid(UNFIT))
+            .attach(format!("{size} bytes, {data} bytes of tensors")))
+    }
+}

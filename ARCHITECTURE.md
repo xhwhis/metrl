@@ -17,18 +17,29 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   `crates/meta/sql/`; test SQL is in `tests/sql/`.
 - Workers: a worker registers with the first reachable server in `servers`; the server
   confirms the worker answers `Describe` at its address before recording it. Every
-  server dials that address from its own host, so servers reject wildcard addresses
-  such as `0.0.0.0`, and loopback addresses unless their gRPC port listens on loopback;
-  a worker bound to a wildcard address must set `advertise_addr`. Workers re-register
-  every 10s. On SIGINT/SIGTERM a worker unregisters, keeps serving for 1s while the
-  removal reaches every server, then lets requests in flight finish for up to 30s; a
-  second signal exits at once. Sampling picks the registered worker that serves the
-  base and ranks first for the checkpoint id, or for the sampling session on a bare base
-  (rendezvous hashing, so every server agrees and a joining or leaving worker moves only
-  its own keys), and names it in the request, so a different process at that address
-  rejects it. The worker gives the engine an `Adapter` whose `key` is the checkpoint's
-  immutable prefix and whose `load()` downloads and decodes it in Rust; engines cache
-  loaded adapters by key.
+  server dials that address from its own host, so servers reject wildcard addresses such
+  as `0.0.0.0`, and loopback addresses unless their gRPC port listens on loopback; a
+  worker bound to a wildcard address must set `advertise_addr`. Workers re-register
+  every 10s (extending `alive_until` by 30s without rewriting `bases`), and every
+  second while no server accepts them. Each server's view judges worker and server
+  liveness on its local monotonic clock from each row change's arrival time (using
+  remaining lifetime at the Postgres commit or scan, never comparing Postgres wall time
+  against the local wall clock), so clock skew or a lagging view neither drops live
+  processes nor revives expired ones. A worker whose liveness deadline passes stops
+  receiving traffic, no longer blocks other revisions or limits from registering, lets
+  its models recover on other trainers and ended models finish releasing, and has its
+  row swept after 10 minutes. On SIGINT/SIGTERM a worker
+  unregisters, keeps serving for 1s while the removal reaches every server, then lets
+  requests in flight finish for up to 30s; a second signal exits at once. Sampling picks
+  the registered worker that serves the base and ranks first for the checkpoint id, or
+  for the sampling session on a bare base (rendezvous hashing, so every server agrees
+  and a joining or leaving worker moves only its own keys), and names it in the request,
+  so a different process at that address rejects it. Before taking a worker gate place,
+  the worker asks `Sampler.has_adapter` whether the adapter is cached and preloads a
+  miss once across concurrent misses, dropping its reference once those calls finish; it
+  gives the engine an `Adapter` whose `key` is the checkpoint's immutable prefix and
+  whose `load()` returns those weights (or downloads and decodes on a fallback miss),
+  and engines cache loaded adapters by key.
 - Sessions: sessions and sampling sessions are in Postgres (`sessions`, `samplers`,
   not published), so any server answers for them. A session expires an hour after its
   last heartbeat. A server extends a session when it answers a heartbeat for one it
@@ -59,15 +70,19 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   the row every 10s for 30s, and deletes it on shutdown. A holder is gone when it has
   no live row, or when its address refuses connections or is answered by a process
   that did not issue the id, as after a crash and restart; its samples then answer 410
-  and the SDK samples again. Another org gets 404.
+  and the SDK samples again.
   Retrying the same sampling session and sequence on the same server returns the same
   request; changed inputs return 400. Results expire one hour after submission, or 60s
-  after a finished result is first read; then they are gone (410). Each org holds at
-  most 1024 samples per server.
+  after a finished result is first read; then they are gone (410). The holder judges an
+  id it no longer holds by its age, as tasks are: 410 once it is a minute old, before
+  which no sample expires, and 404 before. Another org gets the same answer as for an
+  id no org has. Each org holds at most 1024 samples per server.
 - Sampling options: `max_tokens` (1–256), `num_samples` (1–16), `seed`, `temperature`
   (≥ 0), `top_k` (-1 or ≥ 1), `top_p` (0, 1], `stop` (at most 64 strings or token ids),
-  and `prompt_logprobs`, with prompts of 1–4096 nonnegative token IDs. Other values
-  return 400, as do top-k logprobs, target or alternative prompt logprobs,
+  and `prompt_logprobs`, each taking Tinker's default when left out or null, with a
+  nonempty prompt of nonnegative token IDs that, with `max_tokens`, fits the base's
+  `max_context_length` as `get_server_capabilities` reports it. Other values return
+  400, as do top-k logprobs, target or alternative prompt logprobs,
   `prompt_logprobs_last_n`, and stability info. Sampled logprobs are under the
   distribution the token was drawn from, after temperature, `top_k`, and `top_p`; prompt
   logprobs are under the model's own distribution. An engine's rejection, such as a
@@ -76,37 +91,52 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   the weights (base name, or adapter digest) and the tokens before. A seed reproduces
   samples, and no seed draws a fresh one. It has no tokenizer and no end-of-sequence
   token, so only token-id stops end a sequence early, and prompt logprobs need prompt
-  IDs below 256. It keeps the 8 most recently used adapters, and requests that arrive
-  while one loads wait for that load.
+  IDs below 256. Like every sampler, it keeps the `cached_adapters` (`worker.toml`,
+  default 8) most recently used adapters, and requests that arrive while one loads wait
+  for that load.
 - Task log: every server renews its model leases every 3s and runs one actor per owned
-  model; it stops all of them when no renewal was sent for 7s. A model belongs to the
+  model; it stops all of them when no renewal was sent for 7s, and its next renewal
+  advances `models.generation` even if its lease has not lapsed yet, fencing any write
+  still in flight from those stopped actors. A model belongs to the
   live server in `servers` it ranks first for (rendezvous hashing, computed in the
   renewal). A server takes a free or expired lease only when it ranks first among the
   servers other than the lease's last owner, which counts only when it is the server
   renewing, or when the lease has been free for one TTL, as when the server it ranks
   first stopped with its row still live. An owner hands a model that ranks another live
-  server first to that server, and runs it until that server takes it; the trainer
-  keeps the model's state, so the new owner binds without replay. On shutdown a server
-  releases its leases, so its models move within one renewal. A server whose view is
-  stale (30s without a heartbeat) renews nothing, so its models move to a server whose
-  stream works. Every fenced write and trainer record is bounded by 5s. An actor runs
+  server first to that server, and runs it until that server takes it; the trainer keeps
+  the model's state, so the new owner binds without replay. On shutdown a server
+  releases its leases, so its models move within one renewal; its system port, gauge
+  sampling, sweeps, and session heartbeats run until its API and models have drained,
+  and it waits for them to stop before it exits. A server whose view is stale (30s
+  without a heartbeat) renews nothing, so its models move to a server whose stream
+  works. Every fenced write and trainer record is bounded by 5s. An actor runs
   `scheduler::model` over the tasks CDC delivers. It binds a trainer that serves the
-  base, records it in `models.worker_id`, sends `Execute` for `applied + 1`, and
-  commits the outcome and `applied` fenced by generation. Workers keep each model's
-  last response, so an owner that repeats a seq after a takeover gets the earlier
-  result instead of a second step; the owner binds before it resolves the task, so a
-  load or save the trainer already ran keeps its outcome even if its checkpoint or
-  storage changed. After every 20th optimizer step since the last one, the owner has the
-  trainer write an auto checkpoint (`Checkpoint`, outside the log) and records it in
-  `auto_checkpoints`, keeping the newest 2. When the recorded trainer is no longer
-  registered, the owner binds another one with the newest auto checkpoint, or the
-  model's source or seed before the first, and that trainer drops any state it still
-  held for the model; `Bind` answers with the last seq the
-  trainer's state reflects, and the owner sends every applied task after it again with
-  `replay` set, skipping saves and failed tasks. A replay writes no output and records
-  nothing; a replayed task that fails now fails the task being dispatched. Forward-backward inputs and outputs are Tinker protobufs in the object
-  store; the worker decodes them into `TensorData`, which crosses to Python through
-  the buffer protocol.
+  base, records it in `models.worker_id`, sends `Execute` for `applied + 1`, and commits
+  the outcome and `applied` fenced by generation. Workers report their idle held
+  `(model_id, generation)` pairs on every registration and drop any that the server
+  finds deleted, ended, or superseded on another trainer, cleaning up orphaned state
+  from an in-flight `Bind` whose owner never recorded it. Workers keep each model's last
+  response, so an owner that repeats a seq after a takeover gets the earlier result
+  instead of a second step; the owner binds before it checks storage, so a save the
+  trainer already ran keeps its outcome even if storage changed. After every 20th
+  optimizer step since the last one, the owner has the trainer write an auto checkpoint
+  (`Checkpoint`, outside the log) and records it in `auto_checkpoints`, keeping the
+  newest 2; the worker keeps the saved checkpoint until the next task runs, and the
+  owner retries transient call failures (including a call that outlasts the 30s timeout)
+  and database errors while the trainer stays registered, so a slow save finishes and
+  records instead of timing out again. When the recorded trainer is no longer
+  registered, the owner binds another
+  one with the newest auto checkpoint, or the model's source or seed before the first,
+  and that trainer drops any state it still held for the model; `Bind` answers with the
+  last seq the trainer's state reflects, and the owner sends every applied task after it
+  again with `replay` set, skipping saves and failed tasks. If tasks to replay were
+  already swept past the trainer's seq, replay checks Postgres and rebinds from the
+  newer auto checkpoint. A replay writes no output
+  and records nothing; a replayed task that fails drops the trainer's state and fails
+  the task being dispatched, and the next task's Bind rebuilds the state.
+  Forward-backward inputs and outputs are Tinker protobufs in the object store; the
+  worker decodes them into `TensorData`, which crosses to Python through the buffer
+  protocol.
 - Mock trainer: `cross_entropy` (`target_tokens`, `weights`) and `importance_sampling`
   (`target_tokens`, sampler `logprobs`, `advantages`; loss `-Σ exp(logprob − sampler
   logprob) · advantage`), both returning `logprobs` and `loss:sum`. Logprobs come from
@@ -116,164 +146,165 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   tests can tell whether each step applied exactly once.
 - MLX engine (Apple silicon): loads each base with `mlx_lm` once for both roles; its
   revision is a digest of the loaded weights and config, and its `tokenizer_id` is the
-  Hugging Face repository it loaded, or the name for a local directory. LoRA of rank
-  up to 64 covers every attention and MLP linear (not the unembedding yet), scaled by
-  32 / rank as in Tinker, and trains with AdamW (bias-corrected, global grad-norm
-  clipping); losses as on the mock, with logprobs in float32. All models share the
-  resident base: each call installs its own low-rank deltas first. Sampling decodes all
-  samples of a request as one batch over the prompt's KV cache; without `stop` it ends
-  at the tokenizer's end-of-sequence tokens, and stop strings end a sequence once its
-  decoded completion contains one. Inputs shorter than 9 tokens are padded for training,
-  since MLX 0.32's short-query attention kernels have no backward pass.
-- Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which
-  the SDK also derives itself, so a retry with the same session and `model_seq_id`
-  finds the model the first call created, even on another server. `create_model`
-  checks the base and rank against a registered trainer, stores the model with a
-  request id of its own, and answers with that request as a finished future. `forward_backward` (also `forward`) and
-  `optim_step` append to the task log as described in Training path. `get_info` and
-  `retrieve_future` read Postgres or the view. The mock base reports the
-  `Qwen/Qwen3-0.6B` tokenizer so that SDK tokenizer calls work, and LoRA rank up to 64.
+  Hugging Face repository it loaded, or the name for a local directory. LoRA of rank up
+  to 64 covers every attention and MLP linear and the unembedding, as Tinker's default
+  `train_unembed` asks (a tied embedding only as the output projection), scaled by 32 /
+  rank as in Tinker, and trains with AdamW (bias-corrected, global grad-norm clipping);
+  losses as on the mock, with logprobs in float32. All models share the resident base:
+  each call installs its own low-rank deltas first. Sampling decodes all samples of a
+  request as one batch over the prompt's KV cache; without `stop` it ends at the
+  tokenizer's end-of-sequence tokens, and stop strings end a sequence once its decoded
+  completion contains one. Inputs shorter than 9 tokens are padded for training, since
+  MLX 0.32's short-query attention kernels have no backward pass.
+- Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which the
+  SDK also derives itself, so a retry with the same session and `model_seq_id` finds the
+  model the first call created, even on another server. `create_model` checks the base
+  and rank against a registered trainer, stores the model with a request id of its own,
+  and answers with that request as a finished future. It takes LoRA on every layer kind
+  (`train_unembed`, `train_mlp`, and `train_attn` true, as Tinker defaults them) and
+  AdamW. `forward_backward` (also `forward`) and `optim_step` append to the task log as
+  described in Training path; a datum longer than the base's `max_context_length`, or
+  with provenance spans, which no engine reads, and a request with head losses (Tinker
+  0.43) fail their task as a user error, and `adam_params` fields left out take
+  Tinker's defaults. `get_info` and `retrieve_future` read Postgres or the view. The
+  mock base reports the `Qwen/Qwen3-0.6B` tokenizer so that SDK tokenizer calls work,
+  and LoRA rank up to 64.
 - Sampler saves: `save_weights_for_sampler` is a task. The trainer writes
   `adapter_model.safetensors`, `adapter_config.json`, then `manifest.json` under
   `orgs/{org}/models/{model}/sampler_weights/{request}/g{generation}/`, and the owner
-  inserts the `checkpoints` row in the statement that commits the outcome. A named
-  save answers with `tinker://{model}/sampler_weights/{name}`, and a name already
-  used by the model fails the task as a user error. An unnamed save answers with the
-  checkpoint's id as a sampling session; without a `ttl_seconds` it expires after 24h,
-  since Tinker treats it as backing one sampling client and RL loops make one per step. `create_sampling_session` and `asample`
-  find a checkpoint in the view, or in Postgres when the view lags a save that
-  `retrieve_future` already answered from Postgres. `GET /samplers/{id}` answers
-  with the session's base model and, for a named save, its `tinker://` path; the SDK
-  calls it when it creates a sampling client from a path.
+  inserts the `checkpoints` row in the statement that commits the outcome. A named save
+  answers with `tinker://{model}/sampler_weights/{name}`, and a name already used by the
+  model fails the task as a user error. An unnamed save answers with the checkpoint's id
+  as a sampling session; its `ttl_seconds` defaults to and is capped at 24h, since
+  Tinker treats it as backing one sampling client and RL loops make one per step.
+  `create_sampling_session` and `asample` find a checkpoint in the view, or in Postgres
+  when the view lags a save that `retrieve_future` already answered from Postgres.
+  `GET /samplers/{id}` answers with the session's base model and, for a named save, its
+  `tinker://` path; the SDK calls it when it creates a sampling client from a path.
 - Inflight saves: an unnamed save with `kind: "inflight"` is a checkpoint like any
-  other, marked `inflight`. Its sampling session samples the newest inflight save of
-  the model that the receiving server's view holds, if newer than its own, so a session
-  never samples weights older than the ones it was created on, and each server moves
-  it once its view applies the save. Every save's session is new, and engines keep no
-  KV cache across samples, so sessions share no cached state. A sample keeps the
-  adapter it started on, and its retry returns its request even after the session
-  moved. Snapshot sessions never move. A session lives as long as its own save, 24h by
-  default; files of superseded saves stay until then.
+  other, marked `inflight`, and refuses `ttl_seconds`. Its sampling session samples the
+  newest inflight save of the model that the receiving server's view holds, if newer
+  than its own, so a session never samples weights older than the ones it was created
+  on, and each server moves it once its view applies the save. Every save's session is
+  new, and engines keep no KV cache across samples, so sessions share no cached state.
+  A sample keeps the adapter it started on, and its retry returns its request even after
+  the session moved. Snapshot sessions never move. A session lives as long as its own
+  save, 24h; files of superseded saves stay until then.
 - Training saves: `save_weights` is a task. The trainer writes `weights.safetensors`,
   `optimizer.safetensors`, then `manifest.json` under
   `orgs/{org}/models/{model}/weights/{request}/g{generation}/`, and the owner records a
   `training` checkpoint as for sampler saves; training and sampler checkpoints are
   named apart. It answers with `tinker://{model}/weights/{name}`. A taken name fails
   the task unless the save sets `overwrite`, which replaces the row. `load_weights`
-  addressed by `model_id` and `seq_id` is a task that loads a training checkpoint of
-  the same org, base, and rank into the model, with or without its optimizer state;
-  the owner resolves the path when it dispatches the load, and fails the task as a
-  user error when no such checkpoint fits. Submission does not check it: the SDK
-  sends the model's next seqs even after a refused load, and the log never runs past
-  a missing seq. Addressed by `session_id`
-  and `model_seq_id`, as `create_training_client_from_state*` sends it, `load_weights`
-  creates the model on the checkpoint's base and rank and records the checkpoint's
-  files as the model's source; the first trainer to bind the model loads them instead
-  of initializing from the seed, so a later save over the name does not change it.
+  takes `session_id` and `model_seq_id`, as `create_training_client_from_state*`
+  sends it; Tinker 0.41 dropped loads into an existing model, so `model_id` and
+  `seq_id` address none. It creates the model on the checkpoint's base and rank and
+  records the checkpoint's files as the model's source; the first trainer to bind the
+  model loads them, with or without the optimizer state, instead of initializing from
+  the seed, so a later save over the name does not change it. As in Tinker 0.42, it
+  also loads sampler and external weights checkpoints, as weights alone with a fresh
+  optimizer (`Trainer.load_adapter`); asking for their optimizer state is 400.
   `weights_info` reports a checkpoint's base and rank. Samplers never read training
   checkpoints. A save's name holds at most 128 bytes and its `user_metadata` at most
   512 bytes of JSON, so its task and checkpoint rows stay inline (0009).
-- Storage: an org's named checkpoints count against its `orgs.max_storage_bytes`, set
-  with `metrl-server org set-storage-limit --org <org> [--max-bytes <n>]` (none by
-  default). Unnamed sampler saves and auto checkpoints do not count. A named save that
-  would run while the org's checkpoints hold at least the limit fails as a user error
-  before it writes anything, so the log moves past it; saves running at once may pass
-  the limit together. `DELETE /training_runs/{model}/checkpoints/{kind}/{name}`
+- External weights: `save_weights_external` is a task that writes the files of a
+  sampler save under
+  `orgs/{org}/models/{model}/external_weights/{request}/g{generation}/` and records a
+  named `external` checkpoint, `tinker://{model}/external_weights/{name}`.
+  `GET /training_runs/{model}/checkpoints/{kind}/{name}/external_weights_urls` of an
+  external weights checkpoint answers with URLs signed for an hour to download
+  `adapter_model.safetensors` and `adapter_config.json`. `tinker checkpoint download`
+  of another kind loads it into a new model, exports that to a temporary checkpoint,
+  renews its ttl with `PUT /training_runs/{model}/checkpoints/{kind}/{name}/ttl`, and
+  deletes it.
+  `external_weights_upload_start` checks the base, rank, storage limit, and per-org
+  unfinished upload limit (16), records an `uploads` row, and answers with a URL signed
+  for an hour to put `adapter_model.safetensors` under `orgs/{org}/uploads/{upload}/`.
+  `external_weights_upload_finish` checks the upload against the `lora_modules` that
+  the trainer serving its base reports at registration, each module's path and input
+  and output sizes, and answers 503, which the SDK retries, while no trainer serves
+  it. A file whose size cannot hold those modules' F32 `lora_A` and `lora_B` at the
+  upload's rank plus an 8-byte length prefix and a 2-byte to 16 MiB safetensors header
+  is 400 before anything reads it, and the storage limit is checked again against
+  existing live checkpoints. Finish then copies the file under the model
+  `{upload}:train:0`, so a later put cannot change it, checks that its safetensors
+  header holds exactly the `base_model.model.<module>.lora_{A,B}.weight` tensors of
+  those shapes, writes the config with Tinker's `lora_alpha` 32 and the manifest, and
+  in one statement deletes the upload row and records the model, ended at creation and
+  with its checkpoint as its source, with its `external` checkpoint named `upload`. It
+  answers with that checkpoint's path, and a retry answers the same. A copy that fails
+  the check, or that another finish of the same upload beat, is deleted at once. No
+  `create_model` or `load_weights` call returns the upload's model: loading a model's
+  own checkpoint into it is 400.
+  Signed URLs need an S3 store; `[object] public_endpoint` names the endpoint clients
+  reach when it is not `endpoint`: an http or https URL without a query, fragment, or
+  credentials, checked at startup, which names the bucket's host when the store's URL
+  is virtual-hosted, as `endpoint` does. `age_encryption_recipients` is
+  400, and `destination_project_id` is ignored, as Metrl has no projects.
+- Storage: all of an org's live checkpoints (named and unnamed, excluding auto
+  checkpoints) count against its `orgs.max_storage_bytes`, set with
+  `metrl-server org set-storage-limit --org <org> [--max-bytes <n>]` (none by default).
+  A save that would run while the org's other live checkpoints hold at least the limit
+  fails as a user error before it writes anything, so the log moves past it; saves
+  running at once may pass the limit together. A `save_weights` with `overwrite`
+  excludes the checkpoint of that model, kind, and name that it replaces, so an org at
+  its limit can overwrite an existing checkpoint without bypassing the limit for a new
+  name. `DELETE /training_runs/{model}/checkpoints/{kind}/{name}`
   (`RestClient.delete_checkpoint`) deletes a named checkpoint of the caller's org, and
   `GET /billing/usage/checkpoints/current`
-  (`AdminClient.get_current_checkpoint_storage_usage`) reports the org's count and
-  bytes as one item, with no projects, owners, or rates.
+  (`AdminClient.get_current_checkpoint_storage_usage`) reports the org's live
+  checkpoint count and bytes as one item, with no projects, owners, or rates.
 - Retention: a task's result stays readable for `sweep.result_ttl` (1h) after its
   outcome is recorded (`tasks.completed_at`); then `retrieve_future` and retries of the
   seq answer 400. Every server tries to sweep every `sweep.interval` (10 min) under a
-  Postgres advisory lock, and the one that takes it deletes, across every org:
-  `servers` rows dead for 10 minutes; expired tasks that the model's newest auto
-  checkpoint covers; every object under `orgs/` unchanged for `sweep.grace` (1h) that no
-  row names; then sessions ended for over 10 minutes with their sampling sessions, and
-  checkpoints past `expires_at`, even when deleting objects failed, whose files go in
-  the next sweep. An expired checkpoint reads as deleted before then: lookups, storage
-  usage, and a new save of its name ignore it. Rows name task inputs, unexpired
-  forward-backward outputs, checkpoint and auto checkpoint files, the source of a model
-  with no auto checkpoint yet, the files of loads a trainer may replay, and the
-  checkpoints sampling sessions were created on. Deletes reach every view through CDC. A
-  request for a deleted task answers 400 once its UUIDv7 is older than the TTL, and a
-  submit at or below `applied` appends nothing, so a retry cannot leave a task no owner
-  runs. Binding a trainer reads the newest auto checkpoint from Postgres, because the
-  tasks before it may be gone. A model that never reaches an auto checkpoint keeps all
-  its tasks and their inputs.
+  Postgres advisory lock, and the one that takes it deletes, across every org: `servers`
+  and `workers` rows dead for 10 minutes; auto checkpoints of ended models whose trainer
+  dropped their state; expired tasks that the model's newest auto checkpoint covers or
+  whose model ended and released its trainer; retired prefixes of deleted, overwritten,
+  or expired checkpoints and finished uploads past `sweep.grace`; every object under
+  `orgs/` unchanged for `sweep.grace` (1h; at least 10 min, since the rows a sweep reads
+  may be 5 min old and a row commits after its object) that no row names; then sessions
+  ended for over 10 minutes with their sampling sessions, checkpoints and uploads past
+  `expires_at`, and ended released models past `sweep.result_ttl` whose session, tasks,
+  auto checkpoints, and checkpoints are gone, even when deleting objects failed, whose
+  files go in the next sweep. An expired checkpoint reads as deleted before then:
+  lookups, storage usage, and a new save of its name ignore it. Rows name task inputs,
+  unexpired forward-backward outputs, checkpoint, retired-prefix, and auto checkpoint
+  files, the source of a model with no auto checkpoint yet while a trainer may still
+  bind it (its session is live, or its trainer has not dropped its state), the
+  checkpoints sampling sessions were created on, and the files of unfinished uploads.
+  Deletes reach every view through CDC. A request for a deleted task or model answers
+  400 once its UUIDv7 is older than the TTL, and a submit at or below `applied` appends
+  nothing, so a retry cannot leave a task no owner runs. Binding a trainer reads the
+  newest auto checkpoint from Postgres, because the tasks before it may be gone. A live
+  model that never reaches an auto checkpoint keeps its tasks and their inputs until it
+  ends.
 
 Not implemented yet:
 
 - Loss functions other than `cross_entropy` and `importance_sampling`,
-  `loss_fn_config`, optimizers other than AdamW, and zstd request bodies.
-- Model placement by load; revision conflict checks; TLS to Postgres; and authenticated
-  worker registration. A server restart loses the samples it holds.
+  `loss_fn_config`, losses on output heads, optimizers other than AdamW, and zstd
+  request bodies.
+- Model placement by load; TLS to Postgres; and authenticated worker registration. A
+  server restart loses the samples it holds.
 - An org's `max_sampling_inflight` is split evenly over the live servers, so a balancer
   that spreads its samples unevenly can get it 429 below the limit.
 - A sample retried on another server than the one that took it runs again under a new
   request id, since only the holder knows its seqs.
-- Dead-worker detection for workers that exit without unregistering: their models
-  recover only once a worker registers at the same address, and an owner tries to
-  release an ended model there at every renewal until then.
-- A grace period for checkpoints deleted, expired, or overwritten by name: a load that
-  resolved one just before may lose its files to a sweep in between, and a trainer
-  lost before the next auto checkpoint then cannot replay the load.
-- An auto checkpoint whose `Checkpoint` call outlasts the 30s call timeout never
-  records: the owner tries again after every later step, holding the model each time,
-  so sweeps never delete its tasks and recovery replays from the one before.
-- When an owner's actors restart under the same generation, a stopped actor's late
-  auto checkpoint record can land after the new actor bound from the one before; once
-  a sweep deletes the tasks between them, that replay waits for them forever.
-- Unnamed sampler saves may set a ttl of up to ten years and never count against the
-  storage limit, so they can get around it. An org at its limit cannot overwrite a
-  checkpoint either.
-- Request ids carry the submitting server's clock, `completed_at` the database's, and
-  expiry is judged by the answering server's: skew between them can turn a 400 for an
-  expired request into a 404 for a while, and a swept forward-backward output into a
-  failed task.
+- An org may hold up to 16 unfinished uploads at once, and each holds whatever its
+  client put, up to the object store's 5 GiB for one request, for an hour; none counts
+  against the storage limit until it finishes, since its size is unknown before.
+- Request ids carry the submitting server's wall clock, and a deleted task's expiry
+  fallback checks it against the answering server's: clock skew between them can turn a
+  400 for a swept request into a 404 for the skew window.
 - `DELETE` of a checkpoint is not idempotent: a retry after a lost 204 gets 404.
-- Ended models keep two auto checkpoints each, and those that never reached one keep
-  every task and input; nothing reclaims them, and neither counts as storage. Their
-  rows stay too, and each lease renewal scans them: 200k ended models add about 16ms.
-- `[sweep]` settings are not validated: `interval = 0` loops without pause,
-  `grace = 0` may delete a task's input before its row commits, and `result_ttl = 0`
-  expires every result at once.
-- Names `.` and `..` are accepted, though the SDK cannot address them in a `DELETE`
-  path.
-- `checkpoints` has no index on `org_id`, so storage checks scan the table.
-- A `Bind` that the engine rejects as invalid fails the dispatched task as a user
-  error, though the cause is the server's.
-- Replay logs at info on every view change while it waits for the tasks to replay.
-- The mock engine does not check that a loaded state fits the model, as MLX does by
-  its tensor shapes; only the owner's check of the checkpoint's base and rank stops a
-  mismatch.
-- A task that fails a worker-side check after the engine ran it, such as a
-  forward-backward whose outputs do not batch or a step with a non-finite metric,
-  keeps its change to the state, while replay skips failed tasks; a rebuilt trainer
-  then diverges. Today's engines cannot fail this way.
-- Other requests refused at submission, for a name's characters, a ttl, the size
-  caps, or a body that does not parse, leave a seq the log never runs past, as a
-  refused load used to. The owner could fail well-formed but rejected tasks instead.
-- A training request refused with 429 by `max_pending_per_model` for over 5 minutes,
-  as while its model's trainer is gone (`paused_capacity`), leaves a seq the log never
-  runs past: the SDK gives up on it and sends the next seqs anyway. The owner could
-  fail a seq that stays missing while later ones wait.
-- Sessions, sampling sessions, and models created at the same moment can pass their
-  limits together, since each insert counts the rows committed before it.
-- A `Bind` still in flight on a trainer not yet recorded when the owner crashes, fences,
-  or hands the model over can build state on that trainer after a later owner ended the
-  model, and nothing releases it.
-- Server liveness compares the database's `alive_until` with the local clock, so
-  skew of 20s or more makes `max_sampling_inflight` shares and peer reads treat live
-  servers as dead or dead ones as live; so does a view 20s or more behind. Judging
-  liveness by when each row change arrived would avoid both.
-- A sample read from a holder that is briefly unavailable waits for the next view
-  change, up to 5s, instead of retrying the holder after 1s.
-- A `peer_addr` on loopback is accepted, so servers on other hosts would dial
-  themselves and answer 410 for every sample held elsewhere.
-- Lease renewal rewrites and re-ranks every model a server owns (about 300ms for 13k
-  models on one server, Operations), and scans all of `models`; far more models per
-  server, or many ended rows, would outlast the 2s renewal timeout.
+- Training requests refused at submission, for a name's characters, a ttl, the size
+  caps, or a body that does not parse, are not recorded as failed at once, so later
+  seqs wait the 10-minute gap timeout before the owner skips them.
+- Lease renewal rewrites and re-ranks every active model a server owns (about 350ms for
+  13k models on one server, Operations); far more active models per server would outlast
+  the 2s renewal timeout. Ended released models stay out of the scan via
+  `models_active`.
 - The worker gate has no shuttle test: its state changes under one mutex, and its one
   cross-thread race rests on tokio oneshot's close and send contract. A one-off stress
   run of 90k cancellations, not kept in the repository, found no leaked place and no
@@ -281,10 +312,6 @@ Not implemented yet:
 - An org with one call outstanding at a time, as each training model has, gets less
   than its weighted share against an org with many queued calls, since calls already
   let in run first.
-- A sample holds its place in the worker gate while its engine downloads an adapter it
-  has not cached, and so do samples of that adapter waiting for the same download, so
-  one download can take every place and stall every org's calls. The download could
-  run before the place is taken.
 
 The sections below describe the target architecture.
 
@@ -326,7 +353,7 @@ the venv. Both run as uid 65532 with the default configs owned by root and write
 nothing but the server's heap profiles, which compose gives a tmpfs on `/tmp`, so
 compose runs them on a read-only root filesystem. Their health checks run
 `metrl-server health` and `metrl-worker health`, which load the config as `serve` does
-and ask its system port for `/healthz`. CI builds both images on `ubuntu-latest` and
+and ask its system port for `/live`. CI builds both images on `ubuntu-latest` and
 runs them once; nothing is pushed.
 
 `just test` runs the E2E suite: each test clones a migrated template database, uses its
@@ -365,7 +392,8 @@ failure report prints `METRL_TEST_SEED`, which repeats the run.
 - Postgres: control state (orgs, keys, models, tasks, checkpoints, workers, servers,
   sessions).
   Servers keep an in-memory view fed by CDC.
-- object store: task inputs and outputs, checkpoints. Write-once; Postgres is the index.
+- object store: forward-backward inputs and outputs, checkpoints. Write-once; Postgres
+  is the index.
 
 ## Repository
 
@@ -409,11 +437,12 @@ are in decision 0002.
 
 ## Training path
 
-1. The SDK assigns `seq_id` per model. Any server accepts the request, writes
-   `input.pb`, and inserts the task with `ON CONFLICT (model_id, seq) DO NOTHING`; a
-   retry returns the existing `request_id`, and a retry with a different input gets
-   400. Forward-backward bodies are re-encoded with sorted maps, so retries compare
-   byte for byte.
+1. The SDK assigns `seq_id` per model. Any server accepts the request, writes a
+   forward-backward body as `input.pb` (other inputs stay in `tasks.input`), and
+   inserts the task with `ON CONFLICT (model_id, seq) DO NOTHING`; a retry returns the
+   existing `request_id`, and a retry with a different input gets 400. Forward-backward
+   bodies are re-encoded with sorted maps, so retries compare byte for byte, and fields
+   `proto/tinker.proto` lacks are dropped.
 2. CDC delivers the task to the owning server's model actor.
 3. The actor dispatches only `seq == applied + 1` as `Execute{seq, generation, keys}`.
 4. The worker reads the input, runs the engine, writes `g{gen}/output.pb`, and replies.
@@ -428,10 +457,19 @@ are in decision 0002.
    and a sample waits on the server that holds it. Shutdown answers held requests at
    once, so the HTTP drain does not wait for them.
 
-A missing seq that blocks later tasks for 10 minutes fails them with 400, but is never
-skipped itself. A failed task is a no-op in the log: `applied` advances and replay skips
-it. The ordering rules are the pure `scheduler::model` (decision 0005); the actor feeds
-it events and carries out its effects.
+Each time an owner sends a task to a trainer it records an attempt in `task_attempts`,
+while the trainer runs the task: its generation, the worker, when it started and ended,
+and what the trainer answered. `metrl-server task attempts --model <id> [--seq <n>]`
+prints them, so a takeover shows as two attempts at one seq. Replays record none, an
+attempt whose owner stopped waiting has no end, a failed record only logs, and sweeps
+delete attempts with their task.
+
+A missing seq that blocks later tasks for 10 minutes is recorded as a failed
+placeholder task ("seq N was never received") and `applied` advances past it, so
+waiting tasks run; a late submission of that seq answers 400. A failed task is a no-op
+in the log: `applied` advances and replay skips it. The ordering rules are the pure
+`scheduler::model` (decision 0005); the actor feeds it events and carries out its
+effects.
 
 ## Sampling path
 
@@ -443,22 +481,25 @@ their view does not have it; if the holder is gone they return 410 and the SDK
 resubmits. A holder that starts shutting down tells other servers at once that its
 unfinished samples are gone, and they answer 410. A sample whose task ends without a
 result fails. Bases stay resident; LoRA adapters load lazily from immutable paths into
-an LRU of 8.
+an LRU of `cached_adapters` (8).
 
 ## Ownership and recovery
 
 A model has one owner server, held by a 10s lease renewed every 3s on Postgres `now()`:
 the live server it ranks first for, which takes it over from a server that stops,
 crashes, or ranks lower after a join.
-Takeover increments `models.generation`, the only fencing token: stale owners' binds,
+Takeover—or re-acquiring models after a server fenced itself—increments
+`models.generation`, the only fencing token: stale owners' and stopped actors' binds,
 executes, and commits are rejected. The new owner binds the recorded worker; when that
 worker is gone, another loads the newest auto checkpoint and replays the applied tasks
 after it. A rebuild that outlasts the call timeout still runs to the end, and the
 repeated `Bind` finds it done. A forward-backward pass whose output the object store
 refuses still counts for replay, since its gradients are pending; its result reads as
 failed. Recovery is semantically equivalent, not bit-exact.
-Auto checkpoints run every 20 optimizer steps; the latest 2 are kept. Workers do not save
-on SIGTERM.
+Auto checkpoints run every 20 optimizer steps; the latest 2 are kept. A checkpoint that
+outlasts the call timeout still runs to completion on the worker, and retries finish
+any remaining uploads and record it without calling the engine again. Workers do not
+save on SIGTERM.
 
 A model ends with its session, finished or expired. Renewals report that a model's
 session ended, and its owner signals the model's actor to stop starting tasks, wait for
@@ -474,9 +515,11 @@ read, whose engine `delete_model` drops the model's state, and clears `worker_id
 still names that trainer; renewals skip a model that ended without a trainer, so its
 lease lapses and no server takes it again. A trainer recorded since, by a bind that
 finished late, keeps the model taken until the next renewal releases it. A step that
-fails runs again at the next renewal, by whichever server owns the model then. The
-model's row, tasks, and checkpoints stay, so saves outlive the session and load into
-new models. Tasks still pending fail even when they were sent before the finish. Tinker
+fails runs again at the next renewal, by whichever server owns the model then.
+Checkpoints outlive the session and keep their model's row until deleted or expired so
+saves still load into new models, while sweeps reclaim auto checkpoints, expired tasks,
+and ended models without checkpoints. Tasks still pending fail even when they were sent
+before the finish. Tinker
 does not document whether it runs them, so a save sent without awaiting it before
 `close()` may leave a checkpoint on Tinker and leaves none here.
 
@@ -484,9 +527,10 @@ does not document whether it runs them, so a save sent without awaiting it befor
 
 | Data | Where |
 |---|---|
-| Control state, small task results (`outcome jsonb`) | Postgres |
-| Task inputs, fwd/bwd outputs | `orgs/{org}/tasks/{model}/{seq:020}/{request}/…` |
-| Checkpoints | `orgs/{org}/models/{model}/{weights,sampler_weights,checkpoints/auto}/…` |
+| Control state, other tasks' inputs (`input jsonb`), small task results (`outcome jsonb`) | Postgres |
+| Fwd/bwd inputs and outputs | `orgs/{org}/tasks/{model}/{seq:020}/{request}/…` |
+| Checkpoints | `orgs/{org}/models/{model}/{weights,sampler_weights,external_weights,checkpoints/auto}/…` |
+| External weights uploads, until finished | `orgs/{org}/uploads/{upload}/…` |
 | Sample results | server memory |
 
 Files are written first and `manifest.json` last; a checkpoint exists only when its
@@ -498,26 +542,40 @@ once older than the grace period (Retention above).
 
 ## Workers and base models
 
-A worker registers with any server; every server dials it. Registration reports bases
-from `worker.toml` (`name`, `revision`, `arch`, `tokenizer_id`, `max_context_length`,
-`max_lora_rank`, `roles`). Conflicting revisions for the same name are rejected.
-`get_server_capabilities` aggregates live workers. CreateModel returns 400 when no live
-worker serves the base. Models snapshot `base_model` and `base_revision`. One process
-can hold both roles over a shared base, or roles can run separately.
+A worker registers with any server; every server dials it. Registration reports the
+bases of `worker.toml` (`name`, `revision`, `arch`, `tokenizer_id`,
+`max_context_length`, `max_lora_rank`, `roles`, `lora_modules`), each name at most
+once; a base's optional `max_context_length` there lowers the engine's, and one of 0 or
+above the engine's stops the worker at startup. Registered workers serve a name at one
+revision, one `max_context_length`, one `max_lora_rank`, and one set of `lora_modules`,
+so a task one trainer took replays on any other, a sample checked against the limit
+runs on any sampler, and a rank or an upload one worker's base admitted loads on any
+trainer. A worker that differs in any is rejected and keeps trying, so it joins once
+the others leave; its registration still replaces a dead worker's on its address, so
+that worker's models can move.
+`get_server_capabilities` aggregates live workers: a sample whose prompt and
+`max_tokens` exceed the base's `max_context_length` answers 400, as the sampler would
+fail it, and a datum longer than it fails the forward-backward as a user error.
+CreateModel returns 400 when no live trainer serves the base or the rank exceeds its
+`max_lora_rank`. Models snapshot
+`base_model` and `base_revision`. One process can hold both roles over a shared base, or
+roles can run separately.
 
 ## Rust and Python
 
 `metrl-py` exposes `metrl._core`. Python owns the event loop (uvloop); Rust async
 functions are awaitable from Python and run on the pyo3-async-runtimes tokio runtime.
 Tensors cross as `TensorData` through the buffer protocol. An engine package exports
-`load(settings, bases, compute)`, which gets its `[engine.<name>]` table, the configured
-bases, and the worker's one `ComputeThread`, and returns the loaded `Base` for each
-configured base plus a `Trainer` and a `Sampler`. Their async methods follow Tinker
-names (`create_model`, `forward`, `forward_backward`, `optim_step`,
-`save_weights_for_sampler`, `sample`), plus `save_state` and `load_state` for training
-state in engine-specific tensors and `delete_model`, which drops a model's state once
-its session ends. They carry `model_id` and run blocking compute on the compute thread
-with `await compute.run(fn)`, one call at a time. Engines return tensors and adapter
+`load(settings, bases, compute, cached_adapters)`, which gets its `[engine.<name>]`
+table, the configured bases, the worker's one `ComputeThread`, and the size of its
+sampler's adapter cache, and returns the loaded `Base` for each configured base plus a
+`Trainer` and a `Sampler`. Their async methods follow Tinker names (`create_model`,
+`forward`, `forward_backward`, `optim_step`, `save_weights_for_sampler`, `sample`),
+plus `save_state` and `load_state` for training state in engine-specific tensors,
+`load_adapter`, which loads a saved or uploaded adapter as a model's weights, and
+`delete_model`, which drops a model's state once its session ends. They carry
+`model_id` and run blocking compute on the compute thread with
+`await compute.run(fn)`, one call at a time. Engines return tensors and adapter
 metadata only; the worker's Rust runtime encodes and stores them. Each call takes a
 `Context` first, whose `with ctx.span(name):` marks a phase of the call, such as loading
 an adapter or computing, as a span in the call's trace.
@@ -525,11 +583,17 @@ an adapter or computing, as a span in the call's trace.
 ## Tenancy and admission
 
 The org is the isolation boundary: `org_id` on every tenant row and query,
-`orgs/{org_id}/` on every key, 404 across orgs. Shared cluster rows (`workers`) have no
-`org_id`, the CDC scan reads every org's key hashes, and sweeps read and delete every
-org's expired rows and unnamed objects. API keys are stored as sha256
-hashes and cached via CDC. The API key is checked before a body is read. Requests are
-accepted then queued; 413 above 256 MiB for `forward_backward` and 2 MiB elsewhere.
+`orgs/{org_id}/` on every key, 404 across orgs. Shared cluster rows (`workers`,
+`servers`) have no `org_id`. The change stream and its scan bring every org's key
+hashes, quotas, tasks, and checkpoints to every view, lease renewal and release update
+every org's models a server owns or takes, sweeps read and delete every org's expired
+rows and unnamed objects, and operator commands (`metrl-server key`, `task`) read
+across orgs; no tenant reaches any of them. API keys are stored as sha256 hashes and
+cached via CDC. `metrl-server key create --org <org>` creates one,
+`key list [--org <org>]` prints their hashes, and `key revoke --hash <hash>` deletes
+one, which servers refuse once the deletion reaches their views. The API key is
+checked before a body is read. Requests are accepted then queued; 413 above 256 MiB
+for `forward_backward` and 2 MiB elsewhere.
 
 Quotas are columns of `orgs`, which every view follows, set with `metrl-server org
 set-quotas --org <org> [--weight <n>] [--max-models <n>] [--max-pending-per-model <n>]
@@ -546,7 +610,8 @@ quota fails early with 429 instead of queueing, as Tinker does:
 A pending training request answers 408 `paused_capacity` with a reason while no
 registered worker trains its model's base revision, and `active` otherwise, also when
 the reason cannot be looked up; `paused_rate_limit` is never sent. Over its storage
-limit, an org's named saves fail as user errors (Storage above).
+limit, an org's new saves fail as user errors and external uploads return 400 (Storage
+above).
 
 Workers are shared. Each runs at most `max_engine_calls` engine calls at once; the
 others wait in one queue per org, and each place that frees goes to the next org by
@@ -557,8 +622,9 @@ would serve them in arrival order. A sample cancelled while it waits gives up it
 turn, and one cancelled once in the engine keeps its place until the engine returns,
 since the engine runs it to the end; a training call runs to the end either way. A
 training call holds a place only around each engine call, not while the worker reads
-its input or writes outputs and checkpoints; a sample holds its place for its whole
-engine call, which downloads an adapter the engine has not cached. Credit is bounded
+its input or writes outputs and checkpoints; a sample checks `Sampler.has_adapter` and
+downloads an uncached adapter once across concurrent misses before taking a place,
+holding the decoded weights only until those calls finish. Credit is bounded
 by twice the total weight waiting, so an org owed by a heavy one that left does not
 hold off an org that arrives, and an org that rejoins with one call at a time, its
 debt forgotten each time, still gets no more than its share.
@@ -578,24 +644,38 @@ loopback by default; other servers dial it at `peer_addr`, which defaults to
 
 ## Observability
 
-Each process's system port serves Prometheus metrics at `/metrics` and `/healthz`,
-which answers while the process runs, through its shutdown drain. A server on Linux
-also serves `/debug/pprof/heap` there (see Operations). A scrape drains
-histogram samples into buckets, and so does an upkeep task every 5s, so they do not pile
-up while nothing scrapes. Labels are limited to `kind`, `role`, and `status`; the names
-and label values are documented in `crates/common/telemetry/src/metric.rs`. The server
-exports HTTP request counts and durations by route (cancelled requests included), task
-submissions, queue and run durations by task kind, replays, auto checkpoints, models
-owned (ended ones still being released included), leases acquired (new or taken over),
-renewal durations and fences, CDC lag, staleness, resyncs, samples in flight, sample
-durations, peer reads, admission rejections by limit, and the byte gauges below. Gauges
-no request updates, such as CDC lag and held samples, are sampled every 5s. Counters
-whose label values are known (all but the HTTP ones) and the task-duration histograms
-are exported at 0 from startup, since Prometheus counts no increase for a series that
-first appears at 1. The worker exports engine calls in flight, gate waiting and wait
-durations, and engine-call durations by status, each by `kind` (`sample` or `train`),
-and its model slots: bound models, and those a call is binding or releasing. Both
-export three tokio runtime gauges: workers, alive tasks, and global queue depth.
+Each process's system port serves Prometheus metrics at `/metrics`, `/live`, which
+answers from when the port opens through the shutdown drain, and `/ready`, which answers
+200 only while the process can do its work and 503 otherwise. A worker opens its port
+once its engine has loaded, which may take minutes. A server is ready while its view is
+fresh (which also proves Postgres answers) and a worker while a server accepted its
+latest registration, which it retries every second after a failure; neither is ready
+once shutdown starts. A server on Linux also serves `/debug/pprof/heap` there (see
+Operations). A scrape drains histogram samples into buckets, and so does an upkeep task
+every 5s, so they do not pile up while nothing scrapes. Labels are limited to `kind`,
+`role`, and `status`; the names and label values are documented in
+`crates/common/telemetry/src/metric.rs`. The server exports HTTP request counts and
+durations by route (cancelled requests included), task submissions, queue and run
+durations by task kind, replays, auto checkpoints, models owned (ended ones still being
+released included), leases acquired (new or taken over), renewal durations and fences,
+CDC lag, staleness, resyncs, samples in flight, sample durations, peer reads, admission
+rejections by limit, and the byte gauges below. Gauges no request updates, such as CDC
+lag and held samples, are sampled every 5s. Counters whose label values are known (all
+but the HTTP ones) and the task-duration histograms are exported at 0 from startup,
+since Prometheus counts no increase for a series that first appears at 1. The worker
+exports engine calls in flight, gate waiting and wait durations, and engine-call
+durations by status, each by `kind` (`sample` or `train`), its model slots: bound
+models, and those a call is binding or releasing, the adapters its sampler loaded on
+a cache miss, by `status`, and its registration attempts, by `status`. Both export
+three tokio runtime gauges: workers, alive tasks, and global queue depth.
+
+Both processes log to stdout through one `tracing` subscriber, filtered by `METRL_LOG`
+in `EnvFilter` syntax (default `info`) and written as text or, with
+`METRL_LOG_FORMAT=jsonl`, one JSON object per line; any other format fails startup. A
+worker installs it before its engine loads and routes Python's `logging`, warnings
+included, into it with target `python`, so `METRL_LOG=info,python=debug` turns up
+Python's logs, the engine's and its libraries', and leaves Rust's at `info`. A filter
+without a default level, such as `python=debug` alone, turns every other log off.
 
 Spans are exported over OTLP gRPC in batches when `[telemetry] otlp_endpoint` is set
 to a plain `http://` address (`METRL_TELEMETRY__OTLP_ENDPOINT`; empty exports none), on
@@ -608,6 +688,8 @@ warning and one error and is dropped. Each span carries `service.name`
 
 A trace starts where a request enters: the API opens a server span per request, named
 `METHOD route`, and samples every one, except health probes and paths no route matches.
+Once the API key is checked, the span carries its org as `metrl.org_id`; metric labels
+never do.
 A caller's W3C `traceparent` is linked, not continued, so no client decides whether a
 request is traced or under which trace id. Every span below follows its parent's
 decision, so the background loops, whose spans last as long as their process, start no
@@ -616,9 +698,10 @@ that receives a task stores it in `tasks.trace_ctx`, so the owner's `task` span
 continues the request's trace wherever the request entered; a retry of a taken seq
 links to that trace. On the worker, each engine call is a span named after its
 Protocol method, such as `Trainer.forward_backward`, with the engine's `ctx.span`
-phases below it, and the download of an adapter below the call that started it.
-Requests answered 5xx, tasks failed by the server, engine calls that fail other than by
-rejecting the request, and failed phases and downloads read as errors.
+phases below it, and the download of an adapter below the worker call that started it.
+Requests answered 5xx, tasks failed by the server, engine calls and phases that fail
+other than by rejecting the request (a `ValueError`), and failed downloads read as
+errors.
 
 A span that may outlive the one it belongs under, such as a sample that runs on after
 its request is answered, a worker call the server gave up on, or a phase an engine
@@ -650,18 +733,19 @@ JSON model into the file.
 - Benchmarks: `just bench` builds release binaries and runs the scenarios in
   `tests/bench.py` on real processes and the mock engine, each sized to about 300ms and
   reported as the median of 5 runs, after one to warm up, in integer milliseconds. It
-  is not part of `check`. Results on an Apple M5 Pro with Postgres 18 in OrbStack, on
-  2026-11-24:
+  is not part of `check`. Results on an Apple M5 Pro with Postgres 18.7 in OrbStack, on
+  2026-12-10, each the median of five passes. A single pass ran up to 44% slower, and
+  one `gate_orgs` pass took 756ms:
 
 | Scenario | What it times | ms |
 |---|---|---|
-| `train_round_trip` | 15 rounds of one model's forward_backward and optim_step (auto checkpoints included), one server | 308 |
-| `task_delivery` | log-to-dispatch wait of 200 tasks sent one at a time through 3 servers, summed by the owner | 305 |
-| `cross_server_sample` | 76 samples one at a time through 3 servers, most read from another server than the one that took them | 308 |
-| `lease_renewal` | one renewal round of a server that owns 13,000 models | 291 |
-| `gate_orgs` | 4 orgs × 2 models × 9 rounds at once, on a worker that runs one engine call at a time | 292 |
+| `train_round_trip` | 15 rounds of one model's forward_backward and optim_step (auto checkpoints included), one server | 304 |
+| `task_delivery` | log-to-dispatch wait of 200 tasks sent one at a time through 3 servers, summed by the owner | 269 |
+| `cross_server_sample` | 76 samples one at a time through 3 servers, most read from another server than the one that took them | 309 |
+| `lease_renewal` | one renewal round of a server that owns 13,000 models | 352 |
+| `gate_orgs` | 4 orgs × 2 models × 9 rounds at once, on a worker that runs one engine call at a time | 341 |
 
-A renewal round grows faster than the models a server owns (199ms at 10,000, 355ms at
+A renewal round grows faster than the models a server owns (204ms at 10,000, 392ms at
 15,000), and a round past the 2s renewal timeout makes the server fence itself.
 
 The long run drove the compose cluster, three servers and one mock worker, for an hour

@@ -15,20 +15,27 @@ pub enum Event {
     /// This server no longer holds the lease; nothing runs until it wins it
     /// again.
     OwnershipLost,
-    /// A task in the log, from the takeover scan or CDC. Tasks may repeat
-    /// and arrive out of order. `waited` is how long ago it entered the log,
-    /// so a gap's age survives a takeover.
+    /// A pending task in the log, from the takeover scan or CDC. Tasks may
+    /// repeat and arrive out of order. `waited` is how long ago it entered the
+    /// log, so a gap's age survives a takeover.
     TaskArrived {
         seq: Seq,
         request: RequestId,
         waited: Duration,
     },
-    /// A task the log already records as failed before it ran. The log
-    /// passes over it once every earlier task is applied.
-    TaskFailed { seq: Seq, waited: Duration },
     /// The task dispatched by [`Effect::Execute`] finished, and its result,
     /// success or failure, is recorded.
     Executed { seq: Seq, generation: Generation },
+    /// The missing seq named by [`Effect::FailMissing`] is recorded as failed
+    /// in the log and `applied` advanced to it.
+    MissingFailed { seq: Seq, generation: Generation },
+    /// [`Effect::FailMissing`] found that `seq` had already entered the log,
+    /// so it was not failed and must run as `request`.
+    MissingArrived {
+        seq: Seq,
+        request: RequestId,
+        generation: Generation,
+    },
     /// Time passed; the actor sends it at
     /// [`next_deadline`](super::next_deadline).
     Tick,
@@ -44,12 +51,9 @@ pub enum Effect {
         request: RequestId,
         generation: Generation,
     },
-    /// Record the task as failed without running it, fenced by
-    /// `generation`: `missing` did not arrive in time, and tasks never skip
-    /// a seq.
-    Fail {
-        seq: Seq,
-        generation: Generation,
-        missing: Seq,
-    },
+    /// Record `seq`, which never arrived while later tasks waited, as a failed
+    /// task together with `applied = seq`, fenced by `generation`, and report
+    /// [`Event::MissingFailed`]. If `seq` entered the log first, leave it and
+    /// report [`Event::MissingArrived`] once it is in the view.
+    FailMissing { seq: Seq, generation: Generation },
 }

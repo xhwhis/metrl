@@ -58,24 +58,29 @@ lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo +{{hawk_toolchain}} hawk check -D warnings --exclude-crate metrl_proto
+    deslop-please --all-features --allow .deslop-please.allow
     uv run --no-sync ruff check .
     uv run --no-sync ruff format --check .
     uv run --no-sync ty check
 
-test: up
-    cargo nextest run --workspace --all-targets --all-features --no-tests=pass
-    cargo build -p metrl-bin --bin metrl-server --features failpoints
+# metrl._core with fail points and its stubs, as the tests use it; `check` builds it before
+# `lint`, so `ty` checks the current stubs
+_wheel:
     uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
+
+test: up _wheel
+    cargo nextest run --workspace --all-targets --all-features --no-tests=pass
+    RUSTFLAGS="--cfg shuttle" cargo nextest run -p metrl-worker --lib
+    cargo build -p metrl-bin --bin metrl-server --features failpoints
     uv run --no-sync pytest -q
 
 # E2E on the MLX engine with a tiny Qwen3; macOS only, outside `check`
-test-mlx: up
+test-mlx: up _wheel
     cargo build -p metrl-bin --bin metrl-server --features failpoints
-    uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
     uv run --no-sync pytest -q tests/test_mlx.py
 
 # Everything CI checks except the stable toolchain, image build, and macOS MLX job
-check: lint test
+check: _wheel lint test
 
 # Regenerate proto/tinker.proto from the locked tinker SDK
 tinker-proto:

@@ -53,15 +53,30 @@ impl Store {
     pub async fn create_session(
         &self, id: SessionId, org: &OrgId, ttl: Duration, max: u32,
     ) -> Result<bool, Report<MetaError>> {
-        self.client()
-            .await?
+        let mut client = self.client().await?;
+        let transaction = client
+            .transaction()
+            .await
+            .change_context(MetaError::QUERY)?;
+        transaction
+            .execute(
+                include_str!("../sql/lock_org_quota.sql"),
+                &[&"metrl_org_sessions", &org.0],
+            )
+            .await
+            .change_context(MetaError::QUERY)?;
+        let inserted = transaction
             .execute(
                 include_str!("../sql/insert_session.sql"),
                 &[&id.0, &org.0, &ttl.as_secs_f64(), &i64::from(max)],
             )
             .await
-            .change_context(MetaError::Query)
-            .map(|inserted| inserted > 0)
+            .change_context(MetaError::QUERY)?;
+        transaction
+            .commit()
+            .await
+            .change_context(MetaError::QUERY)?;
+        Ok(inserted > 0)
     }
 
     /// Extends the session to expire `ttl` from now if it is the org's and
@@ -77,7 +92,7 @@ impl Store {
                 &[&id.0, &org.0, &ttl.as_secs_f64()],
             )
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
         let Some(row) = row else {
             return Ok(SessionState::Unknown);
         };
@@ -97,7 +112,7 @@ impl Store {
             .await?
             .query_opt(include_str!("../sql/finish_session.sql"), &[&id.0, &org.0])
             .await
-            .change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)
             .map(|row| row.is_some())
     }
 
@@ -119,7 +134,7 @@ impl Store {
                     &[&ids, &orgs, &ttl.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)?
+                .change_context(MetaError::QUERY)?
                 .iter()
                 .map(|row| Columns::get(row, "id").map(SessionId))
                 .collect()
@@ -134,9 +149,19 @@ impl Store {
         &self, sampler: &Sampler, max: u32,
     ) -> Result<bool, Report<MetaError>> {
         let checkpoint = sampler.checkpoint.as_ref();
-        let row = self
-            .client()
-            .await?
+        let mut client = self.client().await?;
+        let transaction = client
+            .transaction()
+            .await
+            .change_context(MetaError::QUERY)?;
+        transaction
+            .execute(
+                include_str!("../sql/lock_org_quota.sql"),
+                &[&"metrl_org_samplers", &sampler.org.0],
+            )
+            .await
+            .change_context(MetaError::QUERY)?;
+        let row = transaction
             .query_one(
                 include_str!("../sql/insert_sampler.sql"),
                 &[
@@ -154,8 +179,13 @@ impl Store {
                 ],
             )
             .await
-            .change_context(MetaError::Query)?;
-        Columns::get(&row, "live")
+            .change_context(MetaError::QUERY)?;
+        let live: bool = Columns::get(&row, "live")?;
+        transaction
+            .commit()
+            .await
+            .change_context(MetaError::QUERY)?;
+        Ok(live)
     }
 
     /// The sampling session the session created at `seq`, which is below
@@ -170,7 +200,7 @@ impl Store {
                 &[&session.0, &(seq as i64), &org.0],
             )
             .await
-            .change_context(MetaError::Query)?
+            .change_context(MetaError::QUERY)?
             .as_ref()
             .map(sampler)
             .transpose()
@@ -184,7 +214,7 @@ impl Store {
             .await?
             .query_opt(include_str!("../sql/select_sampler.sql"), &[&id.0, &org.0])
             .await
-            .change_context(MetaError::Query)?
+            .change_context(MetaError::QUERY)?
             .as_ref()
             .map(sampler)
             .transpose()

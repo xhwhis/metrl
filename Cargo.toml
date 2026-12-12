@@ -31,6 +31,7 @@ redundant_imports = "warn"
 single_use_lifetimes = "warn"
 trivial_casts = "warn"
 trivial_numeric_casts = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(shuttle)'] }
 unit_bindings = "warn"
 unreachable_pub = "warn"
 unused = "warn"
@@ -86,6 +87,7 @@ unwrap_used = "warn"
 # workspace crates
 metrl-api = { path = "crates/api" }
 metrl-config = { path = "crates/common/config" }
+metrl-error = { path = "crates/common/error" }
 metrl-meta = { path = "crates/meta" }
 metrl-object = { path = "crates/object" }
 metrl-proto = { path = "crates/common/proto" }
@@ -102,15 +104,16 @@ backtrace = "0.3"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 config = { version = "0.15", default-features = false, features = ["toml"] }
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 error-stack = { version = "0.8", default-features = false, features = ["std"] }
 fail = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 insta = "1"
 jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std"] }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 object_store = { version = "0.14", default-features = false, features = [
   "aws",
   "fs",
@@ -123,6 +126,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
   "internal-logs",
   "trace",
 ] }
+opentelemetry-semantic-conventions = { version = "0.33", default-features = false }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
   "internal-logs",
   "trace",
@@ -135,9 +139,12 @@ proptest = "1"
 prost = "0.14"
 pyo3 = "0.30"
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
-serde = { version = "1", features = ["derive"] }
+safetensors = "0.8"
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
+shuttle = "0.9"
+shuttle-tokio = { version = "1", features = ["rt", "shuttle", "sync", "time"] }
 thiserror = "2"
 tikv-jemallocator = { version = "0.7", features = [
   "profiling",
@@ -157,11 +164,12 @@ tokio-postgres = { version = "0.7", features = [
 ] }
 tokio-util = "0.7"
 tonic = "0.14"
+tonic-health = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v7", "v8"] }
 

@@ -2,8 +2,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ModelId;
-
 /// Position of a task in its model's log: the SDK's `seq_id`, starting at 1.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Seq(pub u64);
@@ -41,19 +39,19 @@ pub enum TaskInput {
         ttl_seconds: Option<u64>,
         user_metadata: BTreeMap<String, String>,
     },
-    /// Loads the training checkpoint that `model`, a model of the same org,
-    /// saved as `name`.
-    LoadWeights {
-        model: ModelId,
+    SaveWeightsExternal {
         name: String,
-        /// Restores the optimizer state too; without it the optimizer starts
-        /// fresh.
-        optimizer: bool,
+        /// `None` never expires.
+        ttl_seconds: Option<u64>,
     },
+    /// Placeholder written by the owner once a missing seq timed out, so later
+    /// tasks can run past it; never dispatched to a trainer.
+    Missing,
 }
 
-/// Tinker `AdamParams`.
+/// Tinker `AdamParams`. Fields left out take Tinker's defaults.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
 pub struct AdamParams {
     pub learning_rate: f64,
     pub beta1: f64,
@@ -61,6 +59,19 @@ pub struct AdamParams {
     pub eps: f64,
     pub weight_decay: f64,
     pub grad_clip_norm: f64,
+}
+
+impl Default for AdamParams {
+    fn default() -> Self {
+        Self {
+            learning_rate: 1e-4,
+            beta1: 0.9,
+            beta2: 0.95,
+            eps: 1e-12,
+            weight_decay: 0.0,
+            grad_clip_norm: 0.0,
+        }
+    }
 }
 
 /// How a task ended.
@@ -77,8 +88,9 @@ pub enum Outcome {
     /// The training state's files are under `prefix`, and the task's
     /// checkpoint row points to them.
     SaveWeights { prefix: String, size_bytes: u64 },
-    /// The trainer loaded the state under `prefix`.
-    LoadWeights { prefix: String },
+    /// The adapter's files are under `prefix`, and the task's checkpoint row
+    /// points to them.
+    SaveWeightsExternal { prefix: String, size_bytes: u64 },
     Failed {
         category: ErrorCategory,
         message: String,

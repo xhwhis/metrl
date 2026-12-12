@@ -1,33 +1,90 @@
+use std::borrow::Cow;
+
+use metrl_error::ErrorKind;
+
 #[derive(Debug, thiserror::Error)]
-pub enum ServerError {
-    #[error("invalid request: {0}")]
-    Invalid(&'static str),
-    #[error("resource not found")]
-    NotFound,
-    #[error("sampling result expired")]
-    Gone,
+#[error("{message}")]
+pub struct ServerError {
+    pub kind: ErrorKind,
+    message: Cow<'static, str>,
+}
+
+impl ServerError {
+    pub fn invalid(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::InvalidArgument,
+            message: Cow::Owned(format!("invalid request: {detail}")),
+        }
+    }
+
+    pub(crate) const fn not_found() -> Self {
+        Self {
+            kind: ErrorKind::NotFound,
+            message: Cow::Borrowed("resource not found"),
+        }
+    }
+
+    pub(crate) const fn gone() -> Self {
+        Self {
+            kind: ErrorKind::Gone,
+            message: Cow::Borrowed("sampling result expired"),
+        }
+    }
+
     /// A session that expired or finished, until a sweep deletes it, or a
     /// model whose session ended. The SDK stops heartbeating a session
     /// answered so.
-    #[error("session ended")]
-    SessionEnded,
+    pub(crate) const fn session_ended() -> Self {
+        Self {
+            kind: ErrorKind::Gone,
+            message: Cow::Borrowed("session ended"),
+        }
+    }
+
     /// A task result past its retention, or a request for a task whose
     /// result expired and that a sweep deleted since.
-    #[error("result expired")]
-    Expired,
-    #[error("invalid API key")]
-    Unauthorized,
+    pub(crate) const fn expired() -> Self {
+        Self {
+            kind: ErrorKind::Expired,
+            message: Cow::Borrowed("result expired"),
+        }
+    }
+
+    pub(crate) const fn unauthorized() -> Self {
+        Self {
+            kind: ErrorKind::Unauthorized,
+            message: Cow::Borrowed("invalid API key"),
+        }
+    }
+
     /// A quota or a limit that clears once requests finish; the SDK retries
     /// it.
-    #[error("capacity exhausted: {0}")]
-    Capacity(&'static str),
-    #[error("unavailable: {0}")]
-    Unavailable(&'static str),
+    pub(crate) fn capacity(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Overloaded,
+            message: Cow::Owned(format!("capacity exhausted: {detail}")),
+        }
+    }
+
+    pub(crate) fn unavailable(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Unavailable,
+            message: Cow::Owned(format!("unavailable: {detail}")),
+        }
+    }
+
     /// A failure a retry cannot get past, such as a deployment whose object
     /// store denies access.
-    #[error("internal error: {0}")]
-    Internal(&'static str),
+    pub(crate) fn internal(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Internal,
+            message: Cow::Owned(format!("internal error: {detail}")),
+        }
+    }
 }
 
 /// A Postgres failure as the API reports it; the SDK retries it.
-pub(crate) const DATABASE: ServerError = ServerError::Unavailable("database unavailable");
+pub(crate) const DATABASE: ServerError = ServerError {
+    kind: ErrorKind::Unavailable,
+    message: Cow::Borrowed("unavailable: database unavailable"),
+};

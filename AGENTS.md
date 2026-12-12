@@ -25,7 +25,8 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 ## Commands
 
 Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `just`, `prek`,
-`taplo`, `typos`, `cargo-shear`, `cargo-nextest`, Docker, `psql`; `samply` for profiling.
+`taplo`, `typos`, `cargo-shear`, `deslop-please`, `cargo-nextest`, Docker, `psql`;
+`samply` for profiling.
 
 `just setup | up | db-reset | dev | worker | cluster | key | rl | fmt | lint | test |
 test-mlx | check | tinker-proto | bench | profile`
@@ -54,15 +55,22 @@ and the macOS job, which `just test-mlx` runs.
   version and recent maintenance. Use caret ranges and commit lockfiles.
 - Multi-tenancy: every tenant row carries `org_id`, every tenant query filters by it,
   cross-org access returns 404, and object keys start with `orgs/{org_id}/`. Shared
-  cluster rows (`workers`) have no `org_id`.
+  cluster rows (`workers`, `servers`) have no `org_id`. Cluster-wide work no tenant
+  reaches, such as the change stream and its scan, lease renewal, sweeps, and
+  `metrl-server` operator commands, may read and write across orgs.
 - Lint and type-check levels live only in the root config: `[workspace.lints]` in
-  `Cargo.toml` and `clippy.toml`, and `[tool.ruff]` / `[tool.ty]` in `pyproject.toml`.
-  Do not add suppressions to source code: no `#[allow]`, `#[expect]`, `#[warn]`,
-  `#[deny]`, `#[forbid]` or their `cfg_attr` forms in Rust; no `# noqa`,
-  `# type: ignore` or `# ty: ignore` in Python. When a check fires, fix the code;
-  silencing it to make `just check` pass is not a fix. If a rule is wrong for this
-  project, propose a root config change and stop for review. The only exception is
-  the module that includes generated protobuf code.
+  `Cargo.toml` and `clippy.toml`, `[tool.ruff]` / `[tool.ty]` in `pyproject.toml`, and
+  `.deslop-please.allow`. Do not add suppressions to source code: no `#[allow]`,
+  `#[expect]`, `#[warn]`, `#[deny]`, `#[forbid]` or their `cfg_attr` forms in Rust; no
+  `# noqa`, `# type: ignore` or `# ty: ignore` in Python. When a check fires, fix the
+  code; silencing it to make `just check` pass is not a fix. Fix `deslop-please`
+  findings from first principles (layering for `module-cycle`/`tangle`, narrower
+  interfaces for `field-leak`/`shallow-module`, cohesive domain splits for
+  `wide-directory`/`long-file`, waiting on the event or injecting the clock for
+  `time-in-test`), not mechanical moves. If a rule does not fit a module without
+  artificial indirection, propose a root config or `.deslop-please.allow` change
+  (with a `#` comment explaining why) and stop for review. The only source-level
+  exception is a module that includes generated protobuf code.
 - Code must build on stable Rust. Nightly is used only for rustfmt options.
 
 ## Code style
@@ -72,6 +80,8 @@ and the macOS job, which `just test-mlx` runs.
 - Prefer more modules over large files. Non-leaf modules hold only `mod` declarations
   and re-exports.
 - IDs are newtypes in `common/types`, never bare `String` or `Uuid`.
+- Time is `std::time` (`SystemTime`, `Instant`, `Duration`). A time Metrl formats or
+  parses is a `jiff::Timestamp`; never chrono.
 - Use structs with named fields instead of tuples; single-field newtypes are fine.
 - A `bool` parameter is fine for a true two-sided flag; use an enum when the meaning is
   not obvious at the call site.

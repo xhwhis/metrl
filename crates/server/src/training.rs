@@ -7,12 +7,13 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
-use metrl_meta::{Append, Checkpoint, Created, StorageUsage, Store, Task, View};
+use metrl_error::ErrorKind;
+use metrl_meta::{Append, Checkpoint, Created, NewTask, StorageUsage, Store, Task, View};
 use metrl_object::ObjectError;
 use metrl_telemetry::metric;
 use metrl_types::{
-    CheckpointKind, ErrorCategory, Model, ModelId, OrgId, Outcome, RequestId, Role, Seq, Source,
-    TaskInput,
+    Base, CheckpointKind, ErrorCategory, Model, ModelId, OrgId, Outcome, RequestId, Restore, Role,
+    Seq, Source, TaskInput,
 };
 use uuid::Uuid;
 
@@ -24,12 +25,10 @@ use crate::{ServerError, Sessions, Workers, checkpoint};
 /// because it needs an operator. The SDK retries both alike, so neither
 /// ends a submission; `retrieve` reports an unreadable output as a failed
 /// task instead.
-fn object_store(report: Report<ObjectError>) -> Report<ServerError> {
-    let context = match report.current_context() {
-        ObjectError::Rejected => ServerError::Internal("object store rejected the request"),
-        ObjectError::Config | ObjectError::Request => {
-            ServerError::Unavailable("object store unavailable")
-        }
+pub(crate) fn object_store(report: Report<ObjectError>) -> Report<ServerError> {
+    let context = match report.current_context().kind {
+        ErrorKind::Internal => ServerError::internal("object store rejected the request"),
+        _ => ServerError::unavailable("object store unavailable"),
     };
     report.change_context(context)
 }
@@ -43,8 +42,8 @@ pub enum NewModel {
         /// Picked by the server when `None`.
         seed: Option<u64>,
     },
-    /// `load_weights` addressed by session: the training checkpoint `path`
-    /// names, on its base and rank.
+    /// `load_weights`: the checkpoint `path` names, on its base and rank.
+    /// Only a training checkpoint restores the optimizer.
     Loaded {
         path: String,
         optimizer: bool,
@@ -72,11 +71,15 @@ impl NewModel {
                 optimizer,
                 base,
             } => {
-                model
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| source.path == *path && source.optimizer == *optimizer)
-                    && base.as_ref().is_none_or(|base| *base == model.base)
+                model.source.as_ref().is_some_and(|source| {
+                    source.path == *path
+                        && match source.restore {
+                            Restore::State {
+                                optimizer: restored,
+                            } => restored == *optimizer,
+                            Restore::Adapter => !*optimizer,
+                        }
+                }) && base.as_ref().is_none_or(|base| *base == model.base)
             }
         }
     }
@@ -100,6 +103,12 @@ pub enum TrainingResult {
     SamplingSession(RequestId),
     /// A training save's `tinker://` path.
     WeightsPath(String),
+    /// An external weights save's `tinker://` path, and the size of its
+    /// files.
+    ExternalPath {
+        path: String,
+        size_bytes: u64,
+    },
     /// The `tinker://` path a load read, and the model it loaded into.
     Loaded {
         path: String,
@@ -111,12 +120,20 @@ pub enum TrainingResult {
     },
 }
 
+/// The validated base, rank, and optional checkpoint source for a new
+/// model.
+struct ModelSpec {
+    base: Base,
+    lora_rank: u32,
+    source: Option<Source>,
+}
+
 #[derive(Clone)]
 pub struct Training {
-    store: Store,
-    view: View,
-    workers: Workers,
-    object: metrl_object::Store,
+    pub(crate) store: Store,
+    pub(crate) view: View,
+    pub(crate) workers: Workers,
+    pub(crate) object: metrl_object::Store,
     /// How long a task's result stays readable after it is recorded.
     result_ttl: Duration,
 }
@@ -154,10 +171,19 @@ impl Training {
         &self, org: &OrgId, sessions: &Sessions, id: ModelId, request: NewModel,
     ) -> Result<Model, Report<ServerError>> {
         let changed = || {
-            Report::new(ServerError::Invalid(
+            Report::new(ServerError::invalid(
                 "model creation retry changed the model",
             ))
         };
+        // Only a finished upload's model names its own checkpoint as its
+        // source, and no call created it, so none may return it.
+        if let NewModel::Loaded { path, .. } = &request
+            && checkpoint::parse(path).is_some_and(|parsed| parsed.model == id)
+        {
+            return Err(Report::new(ServerError::invalid(
+                "a model cannot load its own checkpoint",
+            )));
+        }
         let existing = self
             .store
             .model(org, id)
@@ -168,35 +194,11 @@ impl Training {
             return request.created(&model).then_some(model).ok_or_else(changed);
         }
         sessions.heartbeat(org, id.session).await?;
-        let (base, lora_rank, source) = match &request {
-            NewModel::Created {
-                base, lora_rank, ..
-            } => (base.clone(), *lora_rank, None),
-            NewModel::Loaded {
-                path,
-                optimizer,
-                base,
-            } => {
-                let checkpoint = self.loaded(org, path, base.as_deref()).await?;
-                let source = Source {
-                    path: path.clone(),
-                    prefix: checkpoint.prefix,
-                    optimizer: *optimizer,
-                };
-                (checkpoint.base, checkpoint.lora_rank, Some(source))
-            }
-        };
-        let base = self.workers.base(&base, Role::Trainer).ok_or_else(|| {
-            Report::new(ServerError::Invalid(
-                "base model is not served by a registered trainer",
-            ))
-        })?;
-        if !(1..=base.max_lora_rank).contains(&lora_rank) {
-            return Err(Report::new(ServerError::Invalid(
-                "lora rank must be between 1 and the base's max_lora_rank",
-            ))
-            .attach(format!("max_lora_rank {}", base.max_lora_rank)));
-        }
+        let ModelSpec {
+            base,
+            lora_rank,
+            source,
+        } = self.resolve_model(org, &request).await?;
         let request_id = RequestId(Uuid::now_v7());
         let seed = match &request {
             NewModel::Created {
@@ -238,32 +240,111 @@ impl Training {
             Created::AtLimit => {
                 metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_models")
                     .increment(1);
-                Err(Report::new(ServerError::Capacity(
+                Err(Report::new(ServerError::capacity(
                     "the org holds its max_models models with a live session",
                 ))
                 .attach(format!("org {}", org.0)))
             }
-            Created::SessionEnded => Err(Report::new(ServerError::SessionEnded)),
+            Created::SessionEnded => Err(Report::new(ServerError::session_ended())),
         }
     }
 
-    /// The training checkpoint `path` names for a `load_weights` call, which
-    /// must be on `base` when it names one.
+    /// Resolves and validates the base, rank, revision, and checkpoint source
+    /// for a new model.
+    async fn resolve_model(
+        &self, org: &OrgId, request: &NewModel,
+    ) -> Result<ModelSpec, Report<ServerError>> {
+        let (base, expected_revision, lora_rank, source) = match request {
+            NewModel::Created {
+                base, lora_rank, ..
+            } => (base.clone(), None, *lora_rank, None),
+            NewModel::Loaded {
+                path,
+                optimizer,
+                base,
+            } => {
+                let checkpoint = self.loaded(org, path, *optimizer, base.as_deref()).await?;
+                let restore = match checkpoint.kind {
+                    CheckpointKind::Training => {
+                        Restore::State {
+                            optimizer: *optimizer,
+                        }
+                    }
+                    CheckpointKind::Sampler | CheckpointKind::External => Restore::Adapter,
+                };
+                let source = Source {
+                    path: path.clone(),
+                    prefix: checkpoint.prefix,
+                    restore,
+                };
+                (
+                    checkpoint.base,
+                    Some(checkpoint.base_revision),
+                    checkpoint.lora_rank,
+                    Some(source),
+                )
+            }
+        };
+        let base = self.trained_base(&base, lora_rank)?;
+        if let Some(revision) = expected_revision
+            && revision != base.revision
+        {
+            return Err(Report::new(ServerError::invalid(
+                "no registered trainer serves the checkpoint's base revision",
+            ))
+            .attach(format!(
+                "base {} expected revision {} registered revision {}",
+                base.name, revision, base.revision
+            )));
+        }
+        Ok(ModelSpec {
+            base,
+            lora_rank,
+            source,
+        })
+    }
+
+    /// The base a registered trainer serves as `name`, which must take
+    /// adapters of `lora_rank`.
+    pub(crate) fn trained_base(
+        &self, name: &str, lora_rank: u32,
+    ) -> Result<Base, Report<ServerError>> {
+        let base = self.workers.base(name, Role::Trainer).ok_or_else(|| {
+            Report::new(ServerError::invalid(
+                "base model is not served by a registered trainer",
+            ))
+        })?;
+        if !(1..=base.max_lora_rank).contains(&lora_rank) {
+            return Err(Report::new(ServerError::invalid(
+                "lora rank must be between 1 and the base's max_lora_rank",
+            ))
+            .attach(format!("max_lora_rank {}", base.max_lora_rank)));
+        }
+        Ok(base)
+    }
+
+    /// The checkpoint `path` names for a `load_weights` call, which must be
+    /// on `base` when it names one. Only a training checkpoint holds the
+    /// optimizer state that `optimizer` restores.
     async fn loaded(
-        &self, org: &OrgId, path: &str, base: Option<&str>,
+        &self, org: &OrgId, path: &str, optimizer: bool, base: Option<&str>,
     ) -> Result<Checkpoint, Report<ServerError>> {
-        let parsed = checkpoint::parse(path)
-            .filter(|parsed| parsed.kind == CheckpointKind::Training)
-            .ok_or_else(|| {
-                Report::new(ServerError::Invalid(
-                    "path must be tinker://<model_id>/weights/<name>",
-                ))
-            })?;
+        let parsed = checkpoint::parse(path).ok_or_else(|| {
+            Report::new(ServerError::invalid(
+                "path must be tinker://<model_id>/{weights,sampler_weights,external_weights}/<name>",
+            ))
+        })?;
+        if optimizer && parsed.kind != CheckpointKind::Training {
+            return Err(Report::new(ServerError::invalid(
+                "only a training checkpoint holds optimizer state; load a sampler or external \
+                 weights checkpoint without the optimizer",
+            )));
+        }
         let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &parsed)
             .await?
-            .ok_or_else(|| Report::new(ServerError::NotFound))?;
+            .ok_or_else(|| Report::new(ServerError::not_found()))?;
         if base.is_some_and(|base| base != checkpoint.base) {
-            return Err(Report::new(ServerError::Invalid(
+            return Err(Report::new(ServerError::invalid(
                 "base_model must be the checkpoint's base model",
             ))
             .attach(format!("checkpoint base {}", checkpoint.base)));
@@ -277,7 +358,7 @@ impl Training {
             .await
             .change_context(DATABASE)
             .attach(format!("model {id}"))?
-            .ok_or_else(|| Report::new(ServerError::NotFound))
+            .ok_or_else(|| Report::new(ServerError::not_found()))
     }
 
     /// What the SDK needs to create a model for the checkpoint `path` names.
@@ -286,13 +367,13 @@ impl Training {
         &self, org: &OrgId, path: &str,
     ) -> Result<WeightsInfo, Report<ServerError>> {
         let path = checkpoint::parse(path).ok_or_else(|| {
-            Report::new(ServerError::Invalid(
-                "tinker_path must be tinker://<model_id>/{weights,sampler_weights}/<name>",
+            Report::new(ServerError::invalid(
+                "tinker_path must be tinker://<model_id>/{weights,sampler_weights,external_weights}/<name>",
             ))
         })?;
         let checkpoint = checkpoint::by_path(&self.view, &self.store, org, &path)
             .await?
-            .ok_or_else(|| Report::new(ServerError::NotFound))?;
+            .ok_or_else(|| Report::new(ServerError::not_found()))?;
         Ok(WeightsInfo {
             base: checkpoint.base,
             lora_rank: checkpoint.lora_rank,
@@ -308,14 +389,35 @@ impl Training {
             .attach(format!("org {}", org.0))
     }
 
+    /// Sets the checkpoint `path` names to expire `ttl_seconds` from now, or
+    /// never. Another org's checkpoint is not found.
+    pub async fn set_checkpoint_ttl(
+        &self, org: &OrgId, path: &str, ttl_seconds: Option<u64>,
+    ) -> Result<(), Report<ServerError>> {
+        let path = checkpoint::parse(path).ok_or_else(|| {
+            Report::new(ServerError::invalid(
+                "checkpoint must be {weights,sampler_weights,external_weights}/<name> of a model",
+            ))
+        })?;
+        let updated = self
+            .store
+            .set_checkpoint_ttl(org, path.model, path.kind, path.name, ttl_seconds)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("model {}, checkpoint {}", path.model, path.name))?;
+        updated
+            .then_some(())
+            .ok_or_else(|| Report::new(ServerError::not_found()))
+    }
+
     /// Deletes the checkpoint `path` names; sweeps delete its files once no
     /// row names them. Another org's checkpoint is not found.
     pub async fn delete_checkpoint(
         &self, org: &OrgId, path: &str,
     ) -> Result<(), Report<ServerError>> {
         let path = checkpoint::parse(path).ok_or_else(|| {
-            Report::new(ServerError::Invalid(
-                "checkpoint must be {weights,sampler_weights}/<name> of a model",
+            Report::new(ServerError::invalid(
+                "checkpoint must be {weights,sampler_weights,external_weights}/<name> of a model",
             ))
         })?;
         let deleted = self
@@ -326,30 +428,7 @@ impl Training {
             .attach(format!("model {}, checkpoint {}", path.model, path.name))?;
         deleted
             .then_some(())
-            .ok_or_else(|| Report::new(ServerError::NotFound))
-    }
-
-    /// Appends a task that loads the training checkpoint `path` names into
-    /// `model`. The task fails when it runs unless the checkpoint belongs to
-    /// the same org and matches the model's base and rank: the SDK sends the
-    /// model's next seqs even after a load it sent was refused, and the log
-    /// never runs past a seq it lacks.
-    pub async fn load_weights(
-        &self, org: &OrgId, model: ModelId, seq: Seq, path: &str, optimizer: bool,
-    ) -> Result<RequestId, Report<ServerError>> {
-        let path = checkpoint::parse(path)
-            .filter(|path| path.kind == CheckpointKind::Training)
-            .ok_or_else(|| {
-                Report::new(ServerError::Invalid(
-                    "path must be tinker://<model_id>/weights/<name>",
-                ))
-            })?;
-        let input = TaskInput::LoadWeights {
-            model: path.model,
-            name: path.name.to_owned(),
-            optimizer,
-        };
-        self.submit(org, model, seq, input, None).await
+            .ok_or_else(|| Report::new(ServerError::not_found()))
     }
 
     /// Appends a task to the model's log. `body` is the forward-backward
@@ -360,7 +439,7 @@ impl Training {
     ) -> Result<RequestId, Report<ServerError>> {
         // Seqs are stored as bigint.
         if seq == Seq(0) || i64::try_from(seq.0).is_err() {
-            return Err(Report::new(ServerError::Invalid(
+            return Err(Report::new(ServerError::invalid(
                 "seq_id must be between 1 and 2^63 - 1",
             )));
         }
@@ -377,7 +456,7 @@ impl Training {
         if self.view.pending_tasks(model) >= max && !self.runs_next(org, model, seq).await? {
             metrics::counter!(metric::ADMISSION_REJECTED_TOTAL, "kind" => "max_pending_per_model")
                 .increment(1);
-            return Err(Report::new(ServerError::Capacity(
+            return Err(Report::new(ServerError::capacity(
                 "the model holds its max_pending_per_model pending tasks",
             ))
             .attach(format!("model {model}, {max} pending")));
@@ -391,16 +470,14 @@ impl Training {
                 .map_err(object_store)
                 .attach(format!("model {}, seq {}", model, seq.0))?;
         }
-        let task = Task {
+        let trace_ctx = metrl_telemetry::trace::traceparent();
+        let task = NewTask {
             model,
             seq,
             request,
-            org: org.clone(),
-            input,
-            outcome: None,
-            created_at: SystemTime::now(),
-            completed_at: None,
-            trace_ctx: metrl_telemetry::trace::traceparent(),
+            org,
+            input: &input,
+            trace_ctx: trace_ctx.as_deref(),
         };
         let appended = self
             .store
@@ -409,7 +486,7 @@ impl Training {
             .change_context(DATABASE)
             .attach(format!("model {}, seq {}", model, seq.0))?;
         if appended == Append::Appended {
-            metrics::counter!(metric::TASKS_SUBMITTED_TOTAL, "kind" => metric::task_kind(&task.input))
+            metrics::counter!(metric::TASKS_SUBMITTED_TOTAL, "kind" => metric::task_kind(&input))
                 .increment(1);
             return Ok(request);
         }
@@ -423,12 +500,12 @@ impl Training {
             .change_context(DATABASE)
             .attach(format!("model {}, seq {}", model, seq.0))?;
         match (taken, appended) {
-            (Some(taken), _) => self.retried(org, taken, &task.input, body.as_ref()).await,
+            (Some(taken), _) => self.retried(org, taken, &input, body.as_ref()).await,
             (None, Append::Ended) => {
-                Err(Report::new(ServerError::SessionEnded).attach(format!("model {model}")))
+                Err(Report::new(ServerError::session_ended()).attach(format!("model {model}")))
             }
             (None, _) => {
-                Err(Report::new(ServerError::Expired)
+                Err(Report::new(ServerError::expired())
                     .attach(format!("model {}, seq {}", model, seq.0)))
             }
         }
@@ -462,17 +539,26 @@ impl Training {
         &self, org: &OrgId, existing: Task, input: &TaskInput, body: Option<&Bytes>,
     ) -> Result<RequestId, Report<ServerError>> {
         if existing.org != *org {
-            return Err(Report::new(ServerError::NotFound));
+            return Err(Report::new(ServerError::not_found()));
         }
         // Ties this request's trace to the one that submitted the task.
         if let Some(traceparent) = &existing.trace_ctx {
             metrl_telemetry::trace::link(&tracing::Span::current(), traceparent);
         }
-        if existing.completed_at.is_some_and(|at| self.expired(at)) {
-            return Err(Report::new(ServerError::Expired)
+        if existing
+            .completed_at
+            .is_some_and(|at| at.elapsed() > self.result_ttl)
+        {
+            return Err(Report::new(ServerError::expired())
                 .attach(format!("model {}, seq {}", existing.model, existing.seq.0)));
         }
-        let changed = || Report::new(ServerError::Invalid("task retry changed input"));
+        if existing.input == TaskInput::Missing {
+            return Err(Report::new(ServerError::invalid(
+                "seq did not arrive in time and was skipped",
+            ))
+            .attach(format!("model {}, seq {}", existing.model, existing.seq.0)));
+        }
+        let changed = || Report::new(ServerError::invalid("task retry changed input"));
         if existing.input != *input {
             return Err(changed());
         }
@@ -534,14 +620,17 @@ impl Training {
             let issued = request.issued();
             return Err(Report::new(
                 if issued.is_some_and(|issued| self.expired(issued)) {
-                    ServerError::Expired
+                    ServerError::expired()
                 } else {
-                    ServerError::NotFound
+                    ServerError::not_found()
                 },
             ));
         };
-        if task.completed_at.is_some_and(|at| self.expired(at)) {
-            return Err(Report::new(ServerError::Expired)
+        if task
+            .completed_at
+            .is_some_and(|at| at.elapsed() > self.result_ttl)
+        {
+            return Err(Report::new(ServerError::expired())
                 .attach(format!("model {}, seq {}", task.model, task.seq.0)));
         }
         self.result(task).await
@@ -577,7 +666,7 @@ impl Training {
                     Ok(output) => TrainingResult::ForwardBackward(output),
                     // The SDK retries a failed retrieve without limit, so an
                     // output that cannot be read answers as a failed task.
-                    Err(report) if matches!(report.current_context(), ObjectError::Rejected) => {
+                    Err(report) if report.current_context().kind == ErrorKind::Internal => {
                         tracing::error!(
                             error = ?report,
                             model_id = %task.model,
@@ -613,29 +702,29 @@ impl Training {
                     TrainingResult::SamplingSession(task.request)
                 }
             }
-            Some(Outcome::SaveWeights { .. } | Outcome::LoadWeights { .. }) => {
-                match &task.input {
-                    TaskInput::SaveWeights { name, .. } => {
-                        TrainingResult::WeightsPath(checkpoint::format(
-                            task.model,
-                            CheckpointKind::Training,
-                            name,
-                        ))
-                    }
-                    TaskInput::LoadWeights { model, name, .. } => {
-                        TrainingResult::Loaded {
-                            path: checkpoint::format(*model, CheckpointKind::Training, name),
-                            model: task.model,
-                        }
-                    }
-                    TaskInput::ForwardBackward
-                    | TaskInput::OptimStep(_)
-                    | TaskInput::SaveWeightsForSampler { .. } => {
-                        return Err(Report::new(ServerError::Internal(
-                            "the task's outcome does not match its input",
-                        ))
-                        .attach(format!("model {}, seq {}", task.model, task.seq.0)));
-                    }
+            Some(Outcome::SaveWeights { .. }) => {
+                let TaskInput::SaveWeights { name, .. } = &task.input else {
+                    return Err(Report::new(ServerError::internal(
+                        "the task's outcome does not match its input",
+                    ))
+                    .attach(format!("model {}, seq {}", task.model, task.seq.0)));
+                };
+                TrainingResult::WeightsPath(checkpoint::format(
+                    task.model,
+                    CheckpointKind::Training,
+                    name,
+                ))
+            }
+            Some(Outcome::SaveWeightsExternal { size_bytes, .. }) => {
+                let TaskInput::SaveWeightsExternal { name, .. } = &task.input else {
+                    return Err(Report::new(ServerError::internal(
+                        "the task's outcome does not match its input",
+                    ))
+                    .attach(format!("model {}, seq {}", task.model, task.seq.0)));
+                };
+                TrainingResult::ExternalPath {
+                    path: checkpoint::format(task.model, CheckpointKind::External, name),
+                    size_bytes,
                 }
             }
             Some(Outcome::Failed { category, message }) => {

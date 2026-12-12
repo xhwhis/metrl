@@ -4,12 +4,14 @@
 -- stopped renewing it. The last owner counts only when it is this server,
 -- which renews now and so is running. A lease free for longer than one TTL
 -- goes to any server, so a model does not wait on a ranked-first server that
--- stopped with its row still live. Taking a model over starts a new
--- generation, which fences the previous owner's writes. Each lease this server
--- then holds is handed to the live server the model ranks first for, when that
--- is another; this server runs the model until that one takes it, so a model
--- handed to a server that never renews stays where it is. A model that ended
--- after its session did is taken only until its trainer dropped its state.
+-- stopped with its row still live. Taking a model over—or re-acquiring it
+-- after this server fenced itself (`$3`)—starts a new generation, which fences
+-- any writes still in flight from the previous owner or its stopped actors.
+-- Each lease this server then holds is handed to the live server the model
+-- ranks first for, when that is another; this server runs the model until that
+-- one takes it, so a model handed to a server that never renews stays where it
+-- is. A model that ended after its session did is taken only until its trainer
+-- dropped its state.
 -- `ended` tells the owner a model's session ended, so it ends the model.
 WITH live AS (SELECT id FROM servers WHERE alive_until > now())
 UPDATE models
@@ -17,7 +19,7 @@ SET
     owner_server = $1,
     lease_until = now() + make_interval(secs => $2),
     generation = CASE
-        WHEN owner_server = $1 AND lease_until > now() THEN generation
+        WHEN owner_server = $1 AND lease_until > now() AND NOT $3::boolean THEN generation
         ELSE generation + 1
     END,
     handoff_to = nullif(
@@ -48,7 +50,7 @@ WHERE
     )
 RETURNING
     id, org_id, base, base_revision, lora_rank, seed, generation, applied, worker_id,
-    source_prefix, source_optimizer,
+    source_prefix, source_adapter, source_optimizer,
     ended_at IS NOT NULL OR NOT EXISTS (
         SELECT FROM sessions s
         WHERE s.id = models.session_id AND s.org_id = models.org_id AND s.expires_at > now()

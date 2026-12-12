@@ -20,8 +20,14 @@ class Engine:
 class Load(Protocol):
     """`metrl.engines.<name>.load`: builds the engine from its `[engine.<name>]`
     settings and loads every configured base, running blocking work on
-    `compute`. Raise `ValueError` for settings the engine does not accept."""
+    `compute`. Its sampler keeps at most `cached_adapters` adapters loaded in
+    its `AdapterCache`. Raise `ValueError` for settings the engine does not
+    accept."""
 
     async def __call__(
-        self, settings: Mapping[str, object], bases: Sequence[BaseConfig], compute: ComputeThread
+        self,
+        settings: Mapping[str, object],
+        bases: Sequence[BaseConfig],
+        compute: ComputeThread,
+        cached_adapters: int,
     ) -> Engine: ...

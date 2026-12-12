@@ -67,9 +67,9 @@ pub(crate) struct AdamParams {
     grad_clip_norm: f64,
 }
 
-/// What `Trainer.save_weights_for_sampler` returns and `Adapter.load`
-/// reads back: a low-rank adapter in PEFT layout, with tensors named as in
-/// `adapter_model.safetensors`.
+/// What `Trainer.save_weights_for_sampler` returns, and `Adapter.load` and
+/// `Trainer.load_adapter` read back: a low-rank adapter in PEFT layout, with
+/// tensors named as in `adapter_model.safetensors`.
 #[pyclass(frozen, module = "metrl._core")]
 pub(crate) struct AdapterWeights(pub(crate) metrl_worker::AdapterWeights);
 
@@ -281,6 +281,20 @@ impl metrl_worker::Trainer for PythonTrainer {
             .call("load_state", |py, ctx| {
                 let state = Py::new(py, TrainingState(state))?;
                 Ok((ctx, model.to_string(), state).into_pyobject(py)?.unbind())
+            })
+            .await
+            .map(drop)
+    }
+
+    async fn load_adapter(
+        &self, model: ModelId, weights: metrl_worker::AdapterWeights,
+    ) -> Result<(), Report<WorkerError>> {
+        self.0
+            .call("load_adapter", |py, ctx| {
+                let weights = Py::new(py, AdapterWeights(weights))?;
+                Ok((ctx, model.to_string(), weights)
+                    .into_pyobject(py)?
+                    .unbind())
             })
             .await
             .map(drop)

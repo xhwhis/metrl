@@ -1,7 +1,7 @@
 //! The `servers` table: which servers run, where their peer service listens,
 //! and which tag their sample request ids carry.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use error_stack::{Report, ResultExt};
 use metrl_types::ServerId;
@@ -22,7 +22,7 @@ impl Store {
                     &[&id.0, &i64::from(tag), &peer_addr, &ttl.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|inserted| inserted > 0)
         })
         .await
@@ -41,7 +41,7 @@ impl Store {
                     &[&id.0, &ttl.as_secs_f64()],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|extended| extended > 0)
         })
         .await
@@ -49,16 +49,17 @@ impl Store {
 
     /// The server whose sample request ids carry `tag`, if its row remains.
     pub async fn server_by_tag(&self, tag: u32) -> Result<Option<Server>, Report<MetaError>> {
-        self.client()
-            .await?
+        let client = self.client().await?;
+        let at = Instant::now();
+        client
             .query_opt(
                 include_str!("../sql/select_server_by_tag.sql"),
                 &[&i64::from(tag)],
             )
             .await
-            .change_context(MetaError::Query)?
+            .change_context(MetaError::QUERY)?
             .as_ref()
-            .map(view::server)
+            .map(|row| view::scanned_server(row, at))
             .transpose()
     }
 
@@ -68,7 +69,7 @@ impl Store {
                 .await?
                 .execute(include_str!("../sql/delete_server.sql"), &[&id.0])
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|_| ())
         })
         .await

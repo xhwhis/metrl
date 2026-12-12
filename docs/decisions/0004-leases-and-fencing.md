@@ -26,7 +26,8 @@ corrupt state after another server takes over.
 - A server releases its leases on shutdown, so its models move at the next renewal.
 - A server that has not sent a renewal for 7s stops its model actors. A renewal sent
   before then gives up after 2s, so it lands before the lease it extends lapses.
-- Taking over increments `models.generation`. Generation is the only fencing token.
+- Taking over—or renewing after this server fenced itself, even before its lease
+  lapsed—increments `models.generation`. Generation is the only fencing token.
 - Binds, executes, and commits carry the generation; workers and Postgres reject any
   older generation. A commit locks the model row with `FOR NO KEY UPDATE`, so it
   serializes with takeovers but not with task inserts.

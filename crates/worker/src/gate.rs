@@ -17,10 +17,9 @@ use error_stack::Report;
 use metrl_proto::worker;
 use metrl_telemetry::metric;
 use metrl_types::OrgId;
-use parking_lot::Mutex;
-use tokio::sync::oneshot;
 
 use crate::WorkerError;
+use crate::sync::{Mutex, oneshot};
 
 /// What an engine call does, the `kind` label on the gate's metrics.
 #[derive(Clone, Copy)]
@@ -60,6 +59,17 @@ struct Queue {
     calls: VecDeque<oneshot::Sender<()>>,
 }
 
+/// How a [`Place`] ended when dropped.
+enum Outcome {
+    /// Passed to [`Place::finish`] with `Ok`.
+    Ok,
+    /// Passed to [`Place::finish`] with `Err`, or dropped without calling
+    /// `finish` or `release`.
+    Error,
+    /// Returned via [`Place::release`] before starting an engine call.
+    Released,
+}
+
 /// A place in the engine, which goes to the next waiting call when dropped.
 /// It owns its gate, so a call can keep it after the request that took it is
 /// cancelled, for as long as the engine still runs the call. While it is held
@@ -68,31 +78,45 @@ pub(crate) struct Place {
     gate: Arc<Gate>,
     kind: Kind,
     started: Instant,
-    /// The call succeeded; a place dropped without [`Place::finish`] counts
-    /// its call as an error.
-    ok: bool,
+    outcome: Outcome,
 }
 
 impl Place {
     /// Passes on the place once the engine call it was taken for returned
     /// `result`, which it records.
     pub(crate) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
-        self.ok = result.is_ok();
+        self.outcome = if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Error
+        };
         result
+    }
+
+    /// Gives up the place before starting an engine call, passing it on
+    /// without recording an engine call duration or error.
+    pub(crate) fn release(mut self) {
+        self.outcome = Outcome::Released;
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         let kind = self.kind.label();
-        let status = if self.ok { "ok" } else { "error" };
         metrics::gauge!(metric::ENGINE_CALLS_INFLIGHT, "kind" => kind).decrement(1.0);
-        metrics::histogram!(
-            metric::ENGINE_CALL_DURATION_SECONDS,
-            "kind" => kind,
-            "status" => status,
-        )
-        .record(self.started.elapsed());
+        let status = match self.outcome {
+            Outcome::Ok => Some("ok"),
+            Outcome::Error => Some("error"),
+            Outcome::Released => None,
+        };
+        if let Some(status) = status {
+            metrics::histogram!(
+                metric::ENGINE_CALL_DURATION_SECONDS,
+                "kind" => kind,
+                "status" => status,
+            )
+            .record(self.started.elapsed());
+        }
         self.gate.pass();
     }
 }
@@ -154,7 +178,7 @@ impl Gate {
             gate: Arc::clone(self),
             kind,
             started: Instant::now(),
-            ok: false,
+            outcome: Outcome::Error,
         }
     }
 
@@ -254,14 +278,14 @@ pub(crate) fn tenant(
     match tenant {
         Some(tenant) if tenant.weight > 0 => Ok(tenant),
         Some(tenant) => {
-            Err(Report::new(WorkerError::Failed)
+            Err(Report::new(WorkerError::failed())
                 .attach(format!("org {} has weight 0", tenant.org_id)))
         }
-        None => Err(Report::new(WorkerError::Failed).attach("the request names no tenant")),
+        None => Err(Report::new(WorkerError::failed()).attach("the request names no tenant")),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(shuttle)))]
 mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
@@ -374,5 +398,116 @@ mod tests {
             "an org owed by one that left held off a newcomer: {order:?}"
         );
         drop((light, heavy, new));
+    }
+}
+
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use metrl_proto::worker;
+
+    use super::{Gate, Kind};
+
+    fn tenant(org: &str, weight: u32) -> worker::Tenant {
+        worker::Tenant {
+            org_id: org.to_owned(),
+            weight,
+        }
+    }
+
+    // Catches place leaks when a waiting call is cancelled while another call
+    // passes its place through the oneshot, over-admission past the gate limit,
+    // and deadlocks that leave uncancelled waiters stranded.
+    #[test]
+    fn concurrent_enter_cancel_and_release_never_oversubscribe_or_leak_places() {
+        let limit = NonZeroUsize::new(2).expect("2 is nonzero");
+        shuttle::check_random(
+            move || {
+                shuttle::future::block_on(async move {
+                    let gate = Arc::new(Gate::new(limit));
+                    let inflight = Arc::new(AtomicUsize::new(0));
+                    let mut handles = Vec::new();
+
+                    // Three uncancelled calls across two orgs with different
+                    // weights, using finish(Ok), finish(Err), and release().
+                    for (index, who) in [
+                        tenant("alpha", 3),
+                        tenant("beta", 1),
+                        tenant("alpha", 3),
+                        tenant("beta", 1),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let gate = Arc::clone(&gate);
+                        let inflight = Arc::clone(&inflight);
+                        handles.push(shuttle::future::spawn(async move {
+                            let place = gate.enter(Kind::Sample, &who).await;
+                            let active = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(
+                                active <= limit.get(),
+                                "gate admitted {active} callers above limit {}",
+                                limit.get()
+                            );
+                            shuttle::future::yield_now().await;
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            match index % 3 {
+                                0 => drop(place.finish::<(), ()>(Ok(()))),
+                                1 => drop(place.finish::<(), ()>(Err(()))),
+                                _ => place.release(),
+                            }
+                        }));
+                    }
+
+                    // Two waiters aborted at arbitrary scheduling points so
+                    // Waiting::drop races with Gate::pass sending on oneshot.
+                    let mut cancelled = Vec::new();
+                    for who in [tenant("alpha", 3), tenant("gamma", 2)] {
+                        let gate = Arc::clone(&gate);
+                        let inflight = Arc::clone(&inflight);
+                        let task = shuttle::future::spawn(async move {
+                            let place = gate.enter(Kind::Train, &who).await;
+                            let active = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(
+                                active <= limit.get(),
+                                "gate admitted {active} callers above limit {}",
+                                limit.get()
+                            );
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            place.release();
+                        });
+                        let abort = task.abort_handle();
+                        let aborter = shuttle::future::spawn(async move {
+                            abort.abort();
+                        });
+                        cancelled.push((task, aborter));
+                    }
+
+                    for handle in handles {
+                        handle.await.expect("uncancelled gate caller must complete");
+                    }
+                    for (task, aborter) in cancelled {
+                        drop(task.await);
+                        aborter.await.expect("aborter must complete");
+                    }
+
+                    let state = gate.state.lock();
+                    assert_eq!(
+                        state.free,
+                        limit.get(),
+                        "every gate place must return once all callers finish"
+                    );
+                    assert!(
+                        state.waiting.is_empty(),
+                        "no waiting queue may remain once all callers finish"
+                    );
+                    drop(state);
+                });
+            },
+            500,
+        );
     }
 }

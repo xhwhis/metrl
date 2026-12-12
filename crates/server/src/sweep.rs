@@ -1,6 +1,6 @@
 //! Sweeps: every server tries each interval, and the one that takes the lock
-//! deletes the rows of dead servers, expired sessions, tasks, and
-//! checkpoints, and the objects no row names.
+//! deletes the rows of dead servers, expired sessions, tasks, checkpoints,
+//! and uploads, and the objects no row names.
 
 use std::time::{Duration, SystemTime};
 
@@ -15,7 +15,7 @@ use crate::error::DATABASE;
 /// starts. Never returns.
 pub async fn sweep(config: SweepConfig, store: Store, object: metrl_object::Store) {
     loop {
-        tokio::time::sleep(Duration::from_secs(config.interval)).await;
+        tokio::time::sleep(Duration::from_secs(config.interval.get())).await;
         if let Err(report) = round(&config, &store, &object).await {
             tracing::warn!(error = ?report, "sweep failed");
         }
@@ -28,15 +28,28 @@ async fn round(
     let Some(mut sweep) = store.try_sweep().await.change_context(DATABASE)? else {
         return Ok(());
     };
-    let ttl = Duration::from_secs(config.result_ttl);
-    // Long past their last renewal, so a server that only paused records
-    // itself again first.
+    let ttl = Duration::from_secs(config.result_ttl.get());
+    let grace = Duration::from_secs(config.grace);
+    // Long past their last renewal, so a server or worker that only paused
+    // records itself again first.
     let servers = sweep
         .delete_dead_servers(Duration::from_secs(600))
         .await
         .change_context(DATABASE)?;
+    let workers = sweep
+        .delete_dead_workers(Duration::from_secs(600))
+        .await
+        .change_context(DATABASE)?;
+    let auto_checkpoints = sweep
+        .delete_ended_auto_checkpoints()
+        .await
+        .change_context(DATABASE)?;
     let tasks = sweep
         .delete_expired_tasks(ttl)
+        .await
+        .change_context(DATABASE)?;
+    let retired = sweep
+        .delete_retired_prefixes(grace)
         .await
         .change_context(DATABASE)?;
     let retained = sweep.retained(ttl).await.change_context(DATABASE)?;
@@ -50,27 +63,22 @@ async fn round(
             })
             .flatten()
             .collect(),
-        prefixes: retained
-            .tasks
-            .iter()
-            .filter_map(|task| task.loaded.clone())
-            .chain(retained.prefixes)
-            .collect(),
+        prefixes: retained.prefixes.into_iter().collect(),
     };
     // Objects are written before the rows that name them, so a younger one
     // may be named soon.
     let before = SystemTime::now()
-        .checked_sub(Duration::from_secs(config.grace))
+        .checked_sub(grace)
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let objects = object
         .sweep(&referenced, before)
         .await
-        .change_context(ServerError::Unavailable("object store unavailable"));
-    // After the objects, so that a checkpoint a load or a new model resolved,
-    // or the save a sample resolved through a sampling session, just before
-    // keeps its files until the next round, which sees the row that names
-    // them. Even when deleting objects failed, so that one object the store
-    // keeps refusing cannot keep expired rows forever.
+        .change_context_lazy(|| ServerError::unavailable("object store unavailable"));
+    // After the objects, so that a checkpoint a new model resolved, or the
+    // save a sample resolved through a sampling session, just before keeps
+    // its files until the next round, which sees the row that names them.
+    // Even when deleting objects failed, so that one object the store keeps
+    // refusing cannot keep expired rows forever.
     // Kept past their end, so retried finishes answer 200 and heartbeats
     // answer 410 instead of 404.
     let sessions = sweep
@@ -81,7 +89,27 @@ async fn round(
         .delete_expired_checkpoints()
         .await
         .change_context(DATABASE)?;
+    let uploads = sweep
+        .delete_expired_uploads()
+        .await
+        .change_context(DATABASE)?;
+    let models = sweep
+        .delete_ended_models(ttl)
+        .await
+        .change_context(DATABASE)?;
     let objects = objects?;
-    tracing::info!(servers, sessions, tasks, checkpoints, objects, "swept");
+    tracing::info!(
+        servers,
+        workers,
+        auto_checkpoints,
+        tasks,
+        retired,
+        sessions,
+        checkpoints,
+        uploads,
+        models,
+        objects,
+        "swept"
+    );
     Ok(())
 }

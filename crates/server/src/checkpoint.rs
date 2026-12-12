@@ -23,6 +23,7 @@ fn segment(kind: CheckpointKind) -> &'static str {
     match kind {
         CheckpointKind::Training => "weights",
         CheckpointKind::Sampler => "sampler_weights",
+        CheckpointKind::External => "external_weights",
     }
 }
 
@@ -39,9 +40,13 @@ pub(crate) fn parse(path: &str) -> Option<Path<'_>> {
         return None;
     };
     let model = model.parse().ok()?;
-    let kind = [CheckpointKind::Training, CheckpointKind::Sampler]
-        .into_iter()
-        .find(|known| segment(*known) == kind)?;
+    let kind = [
+        CheckpointKind::Training,
+        CheckpointKind::Sampler,
+        CheckpointKind::External,
+    ]
+    .into_iter()
+    .find(|known| segment(*known) == kind)?;
     (!name.is_empty()).then_some(Path { model, kind, name })
 }
 

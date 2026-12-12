@@ -6,18 +6,56 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, MatchedPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
 use metrl_server::{Sampling, Sessions, Training};
 use metrl_telemetry::metric;
 use serde::Serialize;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
-use crate::{futures, sampling, training};
+use crate::{external, futures, sampling, training};
 
 /// Larger request bodies get 413.
 const MAX_BODY: usize = 256 << 20;
+
+/// Routes the Tinker SDK calls that Metrl does not implement. They answer
+/// 400 saying so, instead of 404, so a client tells them from an unknown id.
+/// Left out: `/telemetry`, which the SDK posts to on its own, keeps answering
+/// 404.
+const NOT_IMPLEMENTED: [&str; 20] = [
+    "/audit",
+    "/auth/apikey/me",
+    "/auth/token",
+    "/billing/usage/events",
+    "/cancel_future",
+    "/checkpoints",
+    "/checkpoints/search",
+    "/copy_weights",
+    "/create_custom_loss",
+    "/join_sampling_session",
+    "/retrieve_futures",
+    "/sessions",
+    "/sessions/search",
+    "/sessions/{session_id}",
+    "/sessions/{session_id}/project",
+    "/sessions/{session_id}/trace_export",
+    "/training_runs",
+    "/training_runs/{model_id}",
+    "/training_runs/{model_id}/checkpoints",
+    "/training_runs/{model_id}/checkpoints/{kind}/{name}/publish",
+];
+
+/// Not 501: the SDK's clients retry every 5xx for 5 minutes, whatever
+/// `x-should-retry` says, and nothing here changes on a retry.
+async fn not_implemented() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": "Metrl does not implement this route"})),
+    )
+        .into_response()
+}
 
 /// Counts each request by route and status and times it, and gauges the
 /// bytes read from its body while it is handled. The route is the matched
@@ -64,23 +102,9 @@ async fn trace(matched: Option<MatchedPath>, request: Request, next: Next) -> Re
     else {
         return next.run(request).await;
     };
-    let method = request.method().clone();
-    let span = tracing::info_span!(
-        parent: None,
-        "request",
-        otel.name = %format_args!("{method} {route}"),
-        otel.kind = "server",
-        otel.status_code = tracing::field::Empty,
-        http.request.method = %method,
-        http.route = route,
-        http.response.status_code = tracing::field::Empty,
-    );
-    metrl_telemetry::trace::link_from_headers(&span, request.headers());
+    let span = metrl_telemetry::trace::http_span(request.method(), route, request.headers());
     let response = next.run(request).instrument(span.clone()).await;
-    span.record("http.response.status_code", response.status().as_u16());
-    if response.status().is_server_error() {
-        span.record("otel.status_code", "error");
-    }
+    metrl_telemetry::trace::record_http_status(&span, response.status());
     response
 }
 
@@ -164,6 +188,10 @@ pub fn router(
     let api = Router::new()
         .route("/healthz", routing::get(healthz))
         .route("/client/config", routing::post(sampling::config))
+        .route(
+            "/client/dynamic_config",
+            routing::post(sampling::dynamic_config),
+        )
         .route("/create_session", routing::post(sampling::create_session))
         .route("/session_heartbeat", routing::post(sampling::heartbeat))
         .route(
@@ -192,6 +220,10 @@ pub fn router(
             routing::post(training::save_weights_for_sampler),
         )
         .route("/save_weights", routing::post(training::save_weights))
+        .route(
+            "/save_weights_external",
+            routing::post(training::save_weights_external),
+        )
         .route("/load_weights", routing::post(training::load_weights))
         .route("/weights_info", routing::post(training::weights_info))
         .route(
@@ -199,10 +231,31 @@ pub fn router(
             routing::delete(training::delete_checkpoint),
         )
         .route(
+            "/training_runs/{model_id}/checkpoints/{kind}/{name}/ttl",
+            routing::put(training::set_checkpoint_ttl),
+        )
+        .route(
+            "/training_runs/{model_id}/checkpoints/{kind}/{name}/external_weights_urls",
+            routing::get(external::urls),
+        )
+        .route(
+            "/external_weights_upload_start",
+            routing::post(external::upload_start),
+        )
+        .route(
+            "/external_weights_upload_finish",
+            routing::post(external::upload_finish),
+        )
+        .route(
             "/billing/usage/checkpoints/current",
             routing::get(training::checkpoint_storage_usage),
         )
-        .route("/retrieve_future", routing::post(futures::retrieve))
+        .route("/retrieve_future", routing::post(futures::retrieve));
+    let api = NOT_IMPLEMENTED
+        .into_iter()
+        .fold(api, |api, path| {
+            api.route(path, routing::any(not_implemented))
+        })
         .with_state(Services {
             sampling,
             sessions,

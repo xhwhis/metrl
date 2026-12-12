@@ -1,11 +1,20 @@
 #[derive(Debug, thiserror::Error)]
-pub enum MetaError {
-    #[error("invalid database configuration")]
-    Config,
-    #[error("database unavailable")]
-    Unavailable,
-    #[error("database query failed")]
-    Query,
-    #[error("change stream failed")]
-    Cdc,
+#[error("{message}")]
+pub struct MetaError {
+    message: &'static str,
+}
+
+impl MetaError {
+    pub(crate) const CDC: Self = Self {
+        message: "change stream failed",
+    };
+    pub(crate) const CONFIG: Self = Self {
+        message: "invalid database configuration",
+    };
+    pub(crate) const QUERY: Self = Self {
+        message: "database query failed",
+    };
+    pub(crate) const UNAVAILABLE: Self = Self {
+        message: "database unavailable",
+    };
 }

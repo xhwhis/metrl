@@ -118,6 +118,22 @@ def test_sampling_sdk_and_isolation(cluster: Cluster) -> None:
             "error": "the mock engine has no tokenizer; stop must be token ids",
             "category": "user",
         }
+        # Fields left out or null take Tinker's defaults, as its server does.
+        defaults = sample | {
+            "seq_id": 8,
+            "num_samples": None,
+            "prompt_logprobs": None,
+            "record_stability_info": None,
+            "sampling_params": {"max_tokens": 4, "seed": 3},
+        }
+        response = client.post("/api/v1/asample", headers=alpha, json=defaults)
+        assert response.json()["sample_sequence_ids"] == [f"{response.json()['request_id']}-0"]
+        # The prompt and max_tokens together fit the base's 4096 tokens.
+        for seq, length, status in ((6, 4092, 200), (7, 4093, 400)):
+            prompt = {"chunks": [{"type": "encoded_text", "tokens": [2] * length}]}
+            request = sample | {"seq_id": seq, "prompt": prompt}
+            response = client.post("/api/v1/asample", headers=alpha, json=request)
+            assert response.status_code == status, (length, response.text)
         cluster.worker.terminate()
         cluster.worker.wait(timeout=5)
         assert (
@@ -377,3 +393,104 @@ def test_a_sample_its_server_gave_up_on_keeps_its_engine_place(cluster: Cluster)
         assert time.monotonic() - held >= HOLD, (
             "a sample ran beside one whose server was killed, past max_engine_calls"
         )
+
+
+@pytest.mark.parametrize(
+    "worker_extra_env",
+    [{"METRL_MAX_ENGINE_CALLS": "1", "FAILPOINTS": "adapter_download_delay_ms=return(4000)"}],
+)
+def test_adapter_download_does_not_hold_a_worker_gate_place(cluster: Cluster) -> None:
+    """Uncached adapter downloads run before taking a worker gate place and
+    share one download across concurrent misses, so another org's sample is not
+    stalled while an adapter downloads and subsequent cache hits skip it."""
+    alpha_key, beta_key = cluster.key("alpha"), cluster.key("beta")
+
+    async def run() -> None:
+        alpha = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        beta = tinker.ServiceClient(base_url=cluster.url, api_key=beta_key)
+        training = await alpha.create_lora_training_client(base_model="mock")
+        adapted = await training.save_weights_and_get_sampling_client()
+        bare = await beta.create_sampling_client(base_model="mock")
+        prompt = tinker.ModelInput.from_ints([2, 7, 11])
+        params = tinker.SamplingParams(max_tokens=4, seed=3)
+
+        miss_start = time.monotonic()
+        misses = [adapted.sample(prompt, 1, params) for _ in range(3)]
+        # Wait until all three misses are in flight on the server and inside the
+        # worker's pre-gate download, then confirm the worker gate stays empty.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            server_metrics = await asyncio.to_thread(
+                cluster.metrics, cluster.server_metrics_urls[0]
+            )
+            if (
+                server_metrics.get('metrl_http_requests_total{kind="/api/v1/asample",status="200"}')
+                == 3
+            ):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("all three adapter misses did not reach the server")
+        await asyncio.sleep(0.2)
+        worker_metrics = await asyncio.to_thread(cluster.metrics, cluster.worker_metrics_url)
+        assert worker_metrics.get('metrl_engine_calls_inflight{kind="sample"}', 0) == 0, (
+            "adapter download held an engine place"
+        )
+        assert worker_metrics.get('metrl_gate_waiting{kind="sample"}', 0) == 0, (
+            "concurrent adapter misses queued in the worker gate while downloading"
+        )
+        beta_start = time.monotonic()
+        beta_result = await bare.sample(prompt, 1, params)
+        beta_elapsed = time.monotonic() - beta_start
+        assert beta_elapsed < 1.5, (
+            f"beta sample waited {beta_elapsed:.2f}s behind alpha's adapter download"
+        )
+
+        alpha_results = await asyncio.gather(*misses)
+        miss_elapsed = time.monotonic() - miss_start
+        assert miss_elapsed >= 4.0, (
+            f"adapter_download_delay_ms failpoint did not take effect ({miss_elapsed:.2f}s)"
+        )
+        expected = alpha_results[0].sequences[0].tokens
+        assert all(result.sequences[0].tokens == expected for result in alpha_results)
+        assert beta_result.sequences[0].tokens != expected
+
+        loads = cluster.metrics(cluster.worker_metrics_url)[
+            'metrl_adapter_loads_total{status="ok"}'
+        ]
+        assert loads == 1, f"three concurrent misses triggered {loads} downloads instead of 1"
+
+        hit_start = time.monotonic()
+        hit = await adapted.sample(prompt, 1, params)
+        hit_elapsed = time.monotonic() - hit_start
+        assert hit_elapsed < 1.5, f"cached adapter sample took {hit_elapsed:.2f}s"
+        assert hit.sequences[0].tokens == expected
+        loads_after = cluster.metrics(cluster.worker_metrics_url)[
+            'metrl_adapter_loads_total{status="ok"}'
+        ]
+        assert loads_after == 1, f"cache hit triggered another download ({loads_after})"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mock_fault", ["error:sample:1:sampler-oom-secret"])
+def test_sampler_engine_runtime_error_is_redacted(cluster: Cluster) -> None:
+    """A non-ValueError raised by a Python sampler engine is reported as a
+    server error without leaking the internal exception text, and later calls
+    continue cleanly."""
+    client = tinker.ServiceClient(base_url=cluster.url, api_key=cluster.key("alpha"))
+    prompt = tinker.ModelInput.from_ints([2, 7, 11])
+    params = tinker.SamplingParams(max_tokens=4, seed=1)
+
+    async def run() -> None:
+        sampler = await client.create_sampling_client(base_model="mock")
+        with pytest.raises(tinker.RequestFailedError) as exc_info:
+            await sampler.sample(prompt, 1, params)
+        assert exc_info.value.category == tinker.types.RequestErrorCategory.Server
+        assert "worker sampling failed" in str(exc_info.value)
+        assert "sampler-oom-secret" not in str(exc_info.value)
+
+        recovered = await sampler.sample(prompt, 1, params)
+        assert len(recovered.sequences) == 1 and len(recovered.sequences[0].tokens) == 4
+
+    asyncio.run(run())

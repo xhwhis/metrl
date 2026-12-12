@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use error_stack::Report;
-use metrl_object::ObjectError;
+use metrl_error::ErrorKind;
 use serde_json::json;
 
 use crate::adapter::File;
@@ -17,7 +17,7 @@ const MANIFEST: &str = "manifest.json";
 /// The state's files in the order they must be written.
 pub(crate) fn files(state: &TrainingState, base: &str) -> Result<Vec<File>, Report<WorkerError>> {
     let optimizer = state.optimizer.as_ref().ok_or_else(|| {
-        Report::new(WorkerError::Failed).attach("engine saved a state without its optimizer")
+        Report::new(WorkerError::failed()).attach("engine saved a state without its optimizer")
     })?;
     let manifest = json!({
         "base": base,
@@ -39,27 +39,30 @@ pub(crate) fn files(state: &TrainingState, base: &str) -> Result<Vec<File>, Repo
     ])
 }
 
-/// The state saved under `prefix`, without its optimizer unless `optimizer`.
-/// Its checkpoint row is committed only after every file was written, so a
-/// missing file is a failure, not a save still in progress. `Unavailable`
-/// only for an object store failure that a retry may get past; a missing or
-/// forbidden file is `Failed`, so it cannot block the model behind retries.
+/// A file of a checkpoint that a bind starts from. Its row is committed only
+/// after every file was written, so a missing file is a failure, not a save
+/// still in progress. `Unavailable` only for an object store failure that a
+/// retry may get past; a missing or forbidden file is `Failed`, so it cannot
+/// block the model behind retries.
+pub(crate) async fn fetch(
+    object: &metrl_object::Store, key: String,
+) -> Result<Bytes, Report<WorkerError>> {
+    object.get(&key).await.map_err(|report| {
+        let context = match report.current_context().kind {
+            ErrorKind::Internal => WorkerError::failed(),
+            _ => WorkerError::unavailable(),
+        };
+        report.change_context(context)
+    })
+}
+
+/// The state saved under `prefix`, without its optimizer unless `optimizer`,
+/// failing as [`fetch`] does.
 pub(crate) async fn load(
     object: &metrl_object::Store, prefix: &str, optimizer: bool,
 ) -> Result<TrainingState, Report<WorkerError>> {
     use error_stack::ResultExt;
-    let get = |name: &str| {
-        let key = format!("{prefix}{name}");
-        async move {
-            object.get(&key).await.map_err(|report| {
-                let context = match report.current_context() {
-                    ObjectError::Rejected => WorkerError::Failed,
-                    _ => WorkerError::Unavailable,
-                };
-                report.change_context(context)
-            })
-        }
-    };
+    let get = |name: &str| fetch(object, format!("{prefix}{name}"));
     let decode = |file: Bytes, name: &str| {
         safetensors::decode(&file).attach_with(|| format!("decode {prefix}{name}"))
     };

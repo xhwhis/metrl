@@ -62,7 +62,8 @@ where
     fn from_request_parts(
         parts: &mut Parts, state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        let org = org(&Sampling::from_ref(state), &parts.headers);
+        let org = org(&Sampling::from_ref(state), &parts.headers)
+            .inspect(metrl_telemetry::trace::record_org);
         std::future::ready(org.map(Self).map_err(ApiError::from))
     }
 }

@@ -1,28 +1,30 @@
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use error_stack::Report;
 use metrl_config::ObjectConfig;
 use metrl_proto::server::server_service_client::ServerServiceClient;
-use metrl_proto::server::{RegisterRequest, UnregisterRequest};
+use metrl_proto::server::{self, RegisterRequest, UnregisterRequest};
 use metrl_proto::worker;
 use metrl_proto::worker::worker_service_server::WorkerServiceServer;
-use metrl_types::WorkerId;
+use metrl_types::{Generation, ModelId, WorkerId};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic::transport::server::TcpIncoming;
 
+use crate::adapter::Downloads;
 use crate::gate::Gate;
 use crate::service::Worker;
 use crate::training::Training;
 use crate::{Sampler, Trainer, WorkerError};
 
-/// How often a worker re-registers. Registration is idempotent, so this
-/// restores a worker that a server removed, for example after Postgres was
-/// reset.
+/// How often a worker re-registers. Each call extends the worker's liveness
+/// lease and restores a worker that a server removed, for example after
+/// Postgres was reset.
 const REGISTER_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Bounds each call to a server. Longer than the server's own registration
@@ -51,7 +53,8 @@ pub struct Identity {
 pub struct Serving {
     /// The gRPC port servers dial.
     pub grpc_addr: SocketAddr,
-    /// The system port serving `/metrics` and `/healthz`.
+    /// The system port serving `/metrics`, `/live`, and the `/ready` that
+    /// [`serve`] adds.
     pub system_addr: SocketAddr,
     pub system: axum::Router,
 }
@@ -80,13 +83,15 @@ pub async fn serve<S: Sampler, T: Trainer>(
         system,
     } = serving;
     let object = metrl_object::open(object)
-        .change_context(WorkerError::Failed)
+        .change_context(WorkerError::failed())
         .attach_with(|| format!("open object store {object:?}"))?;
     let listener = TcpListener::bind(addr)
         .await
-        .change_context(WorkerError::Failed)
+        .change_context(WorkerError::failed())
         .attach_with(|| format!("bind {addr}"))?;
-    let bound = listener.local_addr().change_context(WorkerError::Failed)?;
+    let bound = listener
+        .local_addr()
+        .change_context(WorkerError::failed())?;
     let advertise = identity
         .advertise_addr
         .clone()
@@ -97,7 +102,7 @@ pub async fn serve<S: Sampler, T: Trainer>(
         .parse::<SocketAddr>()
         .is_ok_and(|addr| addr.ip().is_unspecified())
     {
-        return Err(Report::new(WorkerError::Failed).attach(format!(
+        return Err(Report::new(WorkerError::failed()).attach(format!(
             "cannot advertise wildcard address {advertise}; set advertise_addr"
         )));
     }
@@ -105,22 +110,34 @@ pub async fn serve<S: Sampler, T: Trainer>(
     // learns of this worker.
     let system_listener = TcpListener::bind(system_addr)
         .await
-        .change_context(WorkerError::Failed)
+        .change_context(WorkerError::failed())
         .attach_with(|| format!("bind system {system_addr}"))?;
     tracing::info!(%bound, %advertise, worker_id = %identity.id.0, "worker listening");
 
+    let gate = Arc::new(Gate::new(max_engine_calls));
+    let training = Arc::new(Training::new(trainer, object.clone(), Arc::clone(&gate)));
+
     // Cancelled once the worker has unregistered, or if registration panics.
     let unregistered = CancellationToken::new();
+    let registered = Arc::new(AtomicBool::new(false));
     let registration = tokio::spawn(
         stay_registered(
             identity.id,
             advertise,
             identity.servers,
+            Arc::clone(&training),
+            Arc::clone(&registered),
             shutdown.clone(),
             unregistered.clone(),
         )
         .instrument(tracing::info_span!("register")),
     );
+    // Ready while a server accepted its latest registration, so servers
+    // route to it, and until shutdown starts.
+    let system = system.merge(metrl_telemetry::ready({
+        let shutdown = shutdown.clone();
+        move || !shutdown.is_cancelled() && registered.load(Ordering::Relaxed)
+    }));
     // Stopped only after the drain, so health checks and scrapes answer while
     // requests finish.
     let system_stop = CancellationToken::new();
@@ -138,20 +155,18 @@ pub async fn serve<S: Sampler, T: Trainer>(
         }
         .instrument(tracing::info_span!("system")),
     );
-    let gate = Arc::new(Gate::new(max_engine_calls));
-    let listening = tonic::transport::Server::builder()
-        .trace_fn(metrl_telemetry::trace::grpc_span)
-        .add_service(WorkerServiceServer::new(Worker {
-            id: identity.id,
-            bases: identity.bases,
-            sampler: Arc::new(sampler),
-            training: Arc::new(Training::new(trainer, object.clone(), Arc::clone(&gate))),
-            object,
-            gate,
-        }))
-        .serve_with_incoming_shutdown(TcpIncoming::from(listener), unregistered.cancelled());
+    let worker = Worker {
+        id: identity.id,
+        bases: identity.bases,
+        sampler: Arc::new(sampler),
+        training,
+        object,
+        downloads: Downloads::default(),
+        gate,
+    };
+    let listening = serve_grpc(listener, worker, shutdown.clone(), unregistered.clone());
     let served = tokio::select! {
-        result = listening => result.change_context(WorkerError::Failed),
+        result = listening => result,
         () = async {
             unregistered.cancelled().await;
             tokio::time::sleep(DRAIN_TIMEOUT).await;
@@ -167,18 +182,71 @@ pub async fn serve<S: Sampler, T: Trainer>(
     served
 }
 
-/// Registers until `shutdown`, then unregisters and cancels `unregistered`.
-async fn stay_registered(
-    id: WorkerId, addr: String, servers: Vec<String>, shutdown: CancellationToken,
+/// Serves the worker gRPC API and health service until `unregistered` cancels,
+/// marking the worker not serving as soon as `shutdown` starts.
+async fn serve_grpc<S: Sampler, T: Trainer>(
+    listener: TcpListener, worker: Worker<S, T>, shutdown: CancellationToken,
     unregistered: CancellationToken,
-) {
-    let _unregistered = unregistered.drop_guard();
-    let request = RegisterRequest {
-        worker_id: id.0.to_string(),
-        addr: addr.clone(),
+) -> Result<(), Report<WorkerError>> {
+    use error_stack::ResultExt;
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<WorkerServiceServer<Worker<S, T>>>()
+        .await;
+    let stop = async {
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                health_reporter
+                    .set_service_status("", tonic_health::ServingStatus::NotServing)
+                    .await;
+                health_reporter
+                    .set_not_serving::<WorkerServiceServer<Worker<S, T>>>()
+                    .await;
+                unregistered.cancelled().await;
+            }
+            () = unregistered.cancelled() => {
+                health_reporter
+                    .set_service_status("", tonic_health::ServingStatus::NotServing)
+                    .await;
+                health_reporter
+                    .set_not_serving::<WorkerServiceServer<Worker<S, T>>>()
+                    .await;
+            }
+        }
     };
-    let mut registered = false;
+    tonic::transport::Server::builder()
+        .trace_fn(metrl_telemetry::trace::grpc_span)
+        .add_service(health_service)
+        .add_service(WorkerServiceServer::new(worker))
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), stop)
+        .await
+        .change_context(WorkerError::failed())
+}
+
+/// Registers until `shutdown`, then unregisters and cancels `unregistered`.
+/// `registered_now` says whether a server accepted the latest registration.
+async fn stay_registered<T: Trainer>(
+    id: WorkerId, addr: String, servers: Vec<String>, training: Arc<Training<T>>,
+    registered_now: Arc<AtomicBool>, shutdown: CancellationToken, unregistered: CancellationToken,
+) {
+    use tracing::Instrument;
+    let _unregistered = unregistered.drop_guard();
     loop {
+        let held_models = training
+            .held_models()
+            .into_iter()
+            .map(|held| {
+                server::HeldModel {
+                    model_id: held.model.to_string(),
+                    generation: held.generation.0,
+                }
+            })
+            .collect();
+        let request = RegisterRequest {
+            worker_id: id.0.to_string(),
+            addr: addr.clone(),
+            held_models,
+        };
         // Never cancelled midway: a dropped call could still commit on the
         // server after the unregistration below.
         let accepted = first_server(&servers, |mut client| {
@@ -186,15 +254,48 @@ async fn stay_registered(
             async move { client.register(request).await }
         })
         .await;
-        match (&accepted, registered) {
-            (Ok(server), false) => tracing::info!(%server, "registered"),
-            (Err(status), _) => {
+        let status = match &accepted {
+            Ok(_) => "ok",
+            Err(status) if status.code() == tonic::Code::InvalidArgument => "rejected",
+            Err(_) => "error",
+        };
+        metrics::counter!(metrl_telemetry::metric::WORKER_REGISTRATIONS_TOTAL, "status" => status)
+            .increment(1);
+        let was_registered = registered_now.swap(accepted.is_ok(), Ordering::Relaxed);
+        match accepted {
+            Ok(answered) => {
+                if !was_registered {
+                    tracing::info!(server = %answered.server, "registered");
+                }
+                if !shutdown.is_cancelled() {
+                    for held in answered.response.into_inner().release_models {
+                        let Ok(model) = held.model_id.parse::<ModelId>() else {
+                            tracing::warn!(
+                                model_id = %held.model_id,
+                                "server asked to release an invalid model id"
+                            );
+                            continue;
+                        };
+                        let training = Arc::clone(&training);
+                        let generation = Generation(held.generation);
+                        tokio::spawn(
+                            async move { training.release_stale(model, generation).await }
+                                .instrument(tracing::info_span!(
+                                    "release_orphan",
+                                    model_id = %model,
+                                    generation = generation.0
+                                )),
+                        );
+                    }
+                }
+            }
+            Err(status) => {
                 tracing::warn!(?servers, %status, "no server accepted the registration");
             }
-            (Ok(_), true) => {}
         }
-        registered |= accepted.is_ok();
-        let delay = if registered {
+        // Soon after a failure, so `/ready` answers 200 again within a second
+        // of a server accepting the worker.
+        let delay = if registered_now.load(Ordering::Relaxed) {
             REGISTER_INTERVAL
         } else {
             Duration::from_secs(1)
@@ -214,17 +315,22 @@ async fn stay_registered(
     })
     .await;
     match removed {
-        Ok(server) => tracing::info!(%server, "unregistered"),
+        Ok(answered) => tracing::info!(server = %answered.server, "unregistered"),
         Err(status) => tracing::warn!(%status, "no server accepted the unregistration"),
     }
     tokio::time::sleep(UNREGISTER_GRACE).await;
+}
+
+struct Answered<'a, T> {
+    server: &'a str,
+    response: T,
 }
 
 /// Calls the servers in order and returns the first that answered, or the
 /// last failure.
 async fn first_server<F, T>(
     servers: &[String], call: impl Fn(ServerServiceClient<tonic::transport::Channel>) -> F,
-) -> Result<&str, Status>
+) -> Result<Answered<'_, T>, Status>
 where
     F: Future<Output = Result<T, Status>>,
 {
@@ -240,12 +346,12 @@ where
             continue;
         };
         let result = match endpoint.connect().await {
-            Ok(channel) => call(ServerServiceClient::new(channel)).await.map(|_| ()),
+            Ok(channel) => call(ServerServiceClient::new(channel)).await,
             // `Display` of a transport error omits its cause.
             Err(error) => Err(Status::unavailable(format!("{error:?}"))),
         };
         match result {
-            Ok(()) => return Ok(server),
+            Ok(response) => return Ok(Answered { server, response }),
             Err(status) => {
                 tracing::debug!(%server, %status, "server call failed");
                 failure = status;

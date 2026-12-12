@@ -1,7 +1,7 @@
 //! Every key starts with `orgs/{org}/`. The zero-padded seq keeps a model's
 //! tasks in log order when listed.
 
-use metrl_types::{Generation, ModelId, OrgId, RequestId, Seq};
+use metrl_types::{Generation, ModelId, OrgId, RequestId, Seq, UploadId};
 
 /// The task's request body, written once by the server that accepted it.
 pub fn task_input(org: &OrgId, model: ModelId, seq: Seq, request: RequestId) -> String {
@@ -40,6 +40,34 @@ pub fn weights(org: &OrgId, model: ModelId, request: RequestId, generation: Gene
     format!(
         "orgs/{}/models/{}/weights/{}/g{}/",
         org.0, model, request.0, generation.0
+    )
+}
+
+/// The prefix of a `save_weights_external` call's adapter files. Each
+/// generation writes its own, like [`sampler_weights`].
+pub fn external_weights(
+    org: &OrgId, model: ModelId, request: RequestId, generation: Generation,
+) -> String {
+    format!(
+        "orgs/{}/models/{}/external_weights/{}/g{}/",
+        org.0, model, request.0, generation.0
+    )
+}
+
+/// Where clients put an upload's files. Finishing the upload copies them to
+/// [`uploaded`], so a put after it cannot change the checkpoint.
+pub fn upload(org: &OrgId, upload: UploadId) -> String {
+    format!("orgs/{}/uploads/{}/", org.0, upload.0)
+}
+
+/// The prefix that the `external_weights_upload_finish` call `request`
+/// copies an upload's files to, under the model the upload becomes. Each call
+/// copies to its own, so a call that loses a race to another never changes
+/// the files of the checkpoint the other recorded.
+pub fn uploaded(org: &OrgId, model: ModelId, request: RequestId) -> String {
+    format!(
+        "orgs/{}/models/{}/external_weights/upload/{}/",
+        org.0, model, request.0
     )
 }
 

@@ -3,6 +3,7 @@
 mod base;
 mod config;
 mod engine;
+mod logs;
 mod runtime;
 mod sampler;
 mod tensor;
@@ -18,6 +19,8 @@ mod _core {
     use crate::config::{BaseConfig, Config};
     #[pymodule_export]
     use crate::engine::{Context, Phase};
+    #[pymodule_export]
+    use crate::logs::{init_telemetry, log};
     #[pymodule_export]
     use crate::runtime::{check_health, serve};
     #[pymodule_export]

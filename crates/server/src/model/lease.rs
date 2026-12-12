@@ -41,11 +41,15 @@ pub async fn own_models(
     server: ServerId, store: Store, view: View, workers: Workers, shutdown: CancellationToken,
 ) {
     let mut actors: HashMap<ModelId, Actor> = HashMap::new();
-    // The generation each owned model last started an actor at here, kept
-    // across the fence, so an actor restarted at the same generation is not
-    // counted as acquiring the model again.
+    // The generation each owned model last started an actor at here, so a
+    // finished end task retried within the same generation is not counted as
+    // acquiring the model again.
     let mut started: HashMap<ModelId, Generation> = HashMap::new();
     let mut renewed: Option<Instant> = None;
+    // Set when this server stops its actors on the fence, so the next renewal
+    // advances `generation` even if its lease has not lapsed yet and fences
+    // any write still in flight from those stopped actors.
+    let mut fenced = false;
     let mut interval = tokio::time::interval(RENEW_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -55,6 +59,7 @@ pub async fn own_models(
             () = fence(renewed) => {
                 stop_all(&mut actors);
                 renewed = None;
+                fenced = true;
                 continue;
             }
             () = shutdown.cancelled() => break,
@@ -70,7 +75,8 @@ pub async fn own_models(
         // The lease runs from when the database applies the renewal, which
         // is after this.
         let sent = Instant::now();
-        let renewal = tokio::time::timeout(RENEW_TIMEOUT, store.renew_leases(server, LEASE_TTL));
+        let renewal =
+            tokio::time::timeout(RENEW_TIMEOUT, store.renew_leases(server, LEASE_TTL, fenced));
         // The fence also holds while a renewal is in flight, so actors stop at
         // `FENCE_AFTER` even when the renewal that would extend it stalls.
         let renewal = tokio::select! {
@@ -78,6 +84,7 @@ pub async fn own_models(
             () = fence(renewed) => {
                 stop_all(&mut actors);
                 renewed = None;
+                fenced = true;
                 continue;
             }
             renewal = renewal => renewal,
@@ -85,6 +92,7 @@ pub async fn own_models(
         let status = match renewal {
             Ok(Ok(leases)) => {
                 renewed = Some(sent);
+                fenced = false;
                 reconcile(&mut actors, &mut started, leases, &store, &view, &workers);
                 "ok"
             }

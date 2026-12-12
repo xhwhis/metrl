@@ -10,10 +10,14 @@ bases are gigabytes and must not be reloaded per adapter.
 - `save_weights_for_sampler` writes an immutable, manifest-complete adapter path that
   sampling sessions reference.
 - Samplers keep bases resident and load adapters lazily from the object store into an
-  LRU of 8. The engine owns the cache: the worker hands it an `Adapter` whose `key` is
-  the checkpoint's immutable prefix and whose `load()` downloads and decodes the files
-  in Rust, so engines never touch storage. Requests that miss while the adapter loads
-  wait for that load, so a burst of samples after a save downloads it once.
+  LRU of the worker's `cached_adapters` (8). The engine owns the cache and exposes a
+  fast `has_adapter(key)` check. Before taking a worker gate place, the worker checks
+  `has_adapter` and, on a miss, downloads and decodes the adapter in Rust once across
+  concurrent misses, holding only weak references so nothing stays in Rust memory once
+  those calls finish. The worker then hands the engine an `Adapter` whose `key` is the
+  checkpoint's immutable prefix and whose `load()` returns the preloaded weights (or
+  downloads them on a fallback miss if evicted while waiting in the gate), so engines
+  never touch storage and downloads never hold a gate place.
 - Sampler choice: rendezvous hashing over the workers that serve the base revision,
   keyed by the checkpoint id, or by the sampling session for a bare base. Every server
   picks the same worker without coordinating, and a worker joining or leaving moves only

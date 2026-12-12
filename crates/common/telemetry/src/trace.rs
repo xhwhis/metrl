@@ -10,11 +10,13 @@
 
 use std::collections::HashMap;
 
-use axum::http::{self, HeaderMap};
+use axum::http::{self, HeaderMap, Method, StatusCode};
+use metrl_types::OrgId;
 pub use opentelemetry::Context;
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_semantic_conventions as semconv;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const TRACEPARENT: &str = "traceparent";
@@ -58,14 +60,44 @@ pub fn link(span: &tracing::Span, traceparent: &str) {
     }
 }
 
-/// Links `span` to the caller's span that `headers` name in `traceparent`,
-/// if they name one. A request entering the cluster is linked to its caller
-/// rather than continuing its trace, so no client decides whether a request
-/// is traced or under which trace id.
-pub fn link_from_headers(span: &tracing::Span, headers: &HeaderMap) {
+/// A server span for an HTTP request, starting a trace of its own. A caller's
+/// `traceparent` is linked rather than continued, so no client decides whether
+/// a request is traced or under which trace id.
+pub fn http_span(method: &Method, route: &str, headers: &HeaderMap) -> tracing::Span {
+    let span = tracing::info_span!(
+        parent: None,
+        "request",
+        otel.name = %format_args!("{method} {route}"),
+        otel.kind = "server",
+        otel.status_code = tracing::field::Empty,
+    );
+    span.set_attribute(
+        semconv::trace::HTTP_REQUEST_METHOD,
+        method.as_str().to_owned(),
+    );
+    span.set_attribute(semconv::trace::HTTP_ROUTE, route.to_owned());
     if let Some(linked) = remote(&Headers(headers)) {
         span.add_link(linked.span().span_context().clone());
     }
+    span
+}
+
+/// Records the response status on an HTTP server span, marking 5xx responses
+/// as errors.
+pub fn record_http_status(span: &tracing::Span, status: StatusCode) {
+    span.set_attribute(
+        semconv::trace::HTTP_RESPONSE_STATUS_CODE,
+        i64::from(status.as_u16()),
+    );
+    if status.is_server_error() {
+        span.record("otel.status_code", "error");
+    }
+}
+
+/// Records on the current span, an HTTP request's once its API key is
+/// checked, the org the key belongs to as `metrl.org_id`.
+pub fn record_org(org: &OrgId) {
+    tracing::Span::current().set_attribute("metrl.org_id", org.0.clone());
 }
 
 /// A span for a gRPC request that continues the caller's trace. A request

@@ -2,6 +2,8 @@ grpc_addr = "127.0.0.1:7590"
 system_addr = "0.0.0.0:7591"
 servers = ["http://127.0.0.1:7581"]
 max_engine_calls = 4
+# Adapters the sampler keeps loaded, least recently used evicted first.
+# cached_adapters = 8
 
 [engine]
 name = "mlx"
@@ -16,6 +18,9 @@ access_key_id = "metrl"
 name = "Qwen/Qwen3-0.6B"
 path = "mlx-community/Qwen3-0.6B-bf16"
 roles = ["trainer", "sampler"]
+# Tokens a sequence may hold, at most the model's `max_position_embeddings`,
+# which it defaults to. Every worker serving the base must end up alike.
+# max_context_length = 8192
 
 # Spans go to this OTLP gRPC endpoint over plain HTTP; unset or empty exports none.
 [telemetry]

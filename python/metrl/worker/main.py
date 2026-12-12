@@ -11,13 +11,19 @@ from typing import cast
 import uvloop
 from metrl import _core
 from metrl.worker import ComputeThread, Load
+from metrl.worker.logs import forward_logs
 
 
 async def run(config: _core.Config) -> None:
+    worker_id = str(uuid.uuid7())
+    # Before the engine loads, so its logs and its libraries' go to Rust too.
+    forward_logs(_core.init_telemetry(worker_id, config))
     load = cast(Load, importlib.import_module(f"metrl.engines.{config.engine}").load)
-    engine = await load(config.engine_settings(), config.bases, ComputeThread())
+    engine = await load(
+        config.engine_settings(), config.bases, ComputeThread(), config.cached_adapters
+    )
     task = asyncio.create_task(
-        _core.serve(str(uuid.uuid7()), config, engine.bases, engine.sampler, engine.trainer)
+        _core.serve(worker_id, config, engine.bases, engine.sampler, engine.trainer)
     )
     loop = asyncio.get_running_loop()
     signals = (signal.SIGINT, signal.SIGTERM)
@@ -43,7 +49,7 @@ def main() -> None:
         nargs="?",
         choices=("serve", "health"),
         default="serve",
-        help="serve (default), or health: exit nonzero unless this worker answers /healthz "
+        help="serve (default), or health: exit nonzero unless this worker answers /live "
         "on its system port, the image's health check",
     )
     args = parser.parse_args()

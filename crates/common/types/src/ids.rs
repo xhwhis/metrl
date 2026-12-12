@@ -140,6 +140,13 @@ impl RequestId {
     }
 }
 
+/// An external weights upload. Finishing it creates the model
+/// `{upload}:train:0`, which holds the uploaded checkpoint and takes no
+/// tasks, and the checkpoint's id is the upload's.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct UploadId(pub Uuid);
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ServerId(pub Uuid);
 

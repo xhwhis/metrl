@@ -1,7 +1,11 @@
+use std::convert::Infallible;
+use std::num::NonZeroU32;
+
 use metrl_proto::worker;
 use metrl_types::{Role, WorkerId};
 use pyo3::coroutine::CancelHandle;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::inspect::PyStaticExpr;
 use pyo3::prelude::*;
 use tokio_util::sync::CancellationToken;
 
@@ -11,12 +15,42 @@ use crate::engine::Engine;
 use crate::sampler::PythonSampler;
 use crate::trainer::PythonTrainer;
 
+/// An engine's sampler, any object, which the stub types as the
+/// `metrl.worker.Sampler` Protocol it must implement. A string annotation
+/// would name a module the stub does not import, and type checkers would
+/// ignore it.
+pub(crate) struct SamplerObject(Py<PyAny>);
+
+impl FromPyObject<'_, '_> for SamplerObject {
+    type Error = Infallible;
+
+    const INPUT_TYPE: PyStaticExpr = pyo3::type_hint_identifier!("metrl.worker", "Sampler");
+
+    fn extract(object: Borrowed<'_, '_, PyAny>) -> Result<Self, Infallible> {
+        Ok(Self(object.to_owned().unbind()))
+    }
+}
+
+/// An engine's trainer, typed in the stub as `metrl.worker.Trainer`, as
+/// [`SamplerObject`] is.
+pub(crate) struct TrainerObject(Py<PyAny>);
+
+impl FromPyObject<'_, '_> for TrainerObject {
+    type Error = Infallible;
+
+    const INPUT_TYPE: PyStaticExpr = pyo3::type_hint_identifier!("metrl.worker", "Trainer");
+
+    fn extract(object: Borrowed<'_, '_, PyAny>) -> Result<Self, Infallible> {
+        Ok(Self(object.to_owned().unbind()))
+    }
+}
+
 /// Serves the worker gRPC API and keeps it registered until cancelled.
 /// `bases` holds what the engine loaded for each configured base, in order.
 #[pyfunction]
 pub(crate) async fn serve(
-    worker_id: String, config: Py<Config>, bases: Vec<Py<Base>>, sampler: Py<PyAny>,
-    trainer: Py<PyAny>, #[pyo3(cancel_handle)] mut cancel: CancelHandle,
+    worker_id: String, config: Py<Config>, bases: Vec<Py<Base>>, sampler: SamplerObject,
+    trainer: TrainerObject, #[pyo3(cancel_handle)] mut cancel: CancelHandle,
 ) -> PyResult<()> {
     use tracing::Instrument;
     let id = uuid::Uuid::parse_str(&worker_id)
@@ -24,14 +58,15 @@ pub(crate) async fn serve(
         .map_err(|error| PyValueError::new_err(format!("worker_id must be a UUID: {error}")))?;
     let config = config.get().0.clone();
     let bases = resolve_bases(&config.bases, &bases)?;
-    // Installs the log subscriber, span exporter, and metrics recorder on the
-    // first call. Entered so its tasks and the exporter's channel run on the
-    // worker's runtime.
+    // Installs the log subscriber, span exporter, and metrics recorder unless
+    // `init_telemetry` did. Entered so its tasks and the exporter's channel
+    // run on the worker's runtime.
     let telemetry = {
         let _enter = pyo3_async_runtimes::tokio::get_runtime().enter();
         metrl_telemetry::init("metrl-worker", &worker_id, &config.telemetry)
             .map_err(|report| PyRuntimeError::new_err(format!("{report:?}")))?
     };
+    metrl_telemetry::metric::zero_worker_counters();
     let locals = Python::attach(pyo3_async_runtimes::tokio::get_current_locals)?;
     let identity = metrl_worker::Identity {
         id,
@@ -45,12 +80,12 @@ pub(crate) async fn serve(
     let _guard = shutdown.clone().drop_guard();
     let sampler = PythonSampler(Engine {
         protocol: "Sampler",
-        object: sampler,
+        object: sampler.0,
         locals: locals.clone(),
     });
     let trainer = PythonTrainer(Engine {
         protocol: "Trainer",
-        object: trainer,
+        object: trainer.0,
         locals,
     });
     let stop = shutdown.clone();
@@ -101,7 +136,7 @@ pub(crate) async fn serve(
     }
 }
 
-/// Fails unless the worker `config` describes answers `/healthz` on its system
+/// Fails unless the worker `config` describes answers `/live` on its system
 /// port; `metrl-worker health` runs it as the image's health check.
 #[pyfunction]
 pub(crate) fn check_health(config: &Bound<'_, Config>) -> PyResult<()> {
@@ -113,7 +148,8 @@ pub(crate) fn check_health(config: &Bound<'_, Config>) -> PyResult<()> {
 }
 
 /// The worker `Base` for each configured base, paired with what the engine
-/// loaded for it in order. Fails if their counts or names do not line up.
+/// loaded for it in order. Fails if their counts or names do not line up, or
+/// a configured context length exceeds the engine's.
 fn resolve_bases(
     configured: &[metrl_config::BaseConfig], loaded: &[Py<Base>],
 ) -> PyResult<Vec<worker::Base>> {
@@ -135,13 +171,35 @@ fn resolve_bases(
                     loaded.name, configured.name
                 )));
             }
+            let max_context_length = match configured.max_context_length.map(NonZeroU32::get) {
+                Some(length) if length > loaded.max_context_length => {
+                    return Err(PyValueError::new_err(format!(
+                        "base {:?} sets max_context_length {length}, above the {} the engine \
+                         supports",
+                        configured.name, loaded.max_context_length
+                    )));
+                }
+                Some(length) => length,
+                None => loaded.max_context_length,
+            };
             Ok(worker::Base {
                 name: loaded.name.clone(),
                 revision: loaded.revision.clone(),
                 arch: loaded.arch.clone(),
                 tokenizer_id: loaded.tokenizer_id.clone(),
-                max_context_length: loaded.max_context_length,
+                max_context_length,
                 max_lora_rank: loaded.max_lora_rank,
+                lora_modules: loaded
+                    .lora_modules
+                    .iter()
+                    .map(|(path, [input_dims, output_dims])| {
+                        let module = worker::LoraModule {
+                            input_dims: *input_dims,
+                            output_dims: *output_dims,
+                        };
+                        (path.clone(), module)
+                    })
+                    .collect(),
                 roles: configured
                     .roles
                     .iter()

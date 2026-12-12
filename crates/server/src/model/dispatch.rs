@@ -4,21 +4,26 @@
 //! after it again. A trainer that already ran the task for an earlier
 //! generation answers with the response it kept.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use error_stack::Report;
 use metrl_meta::{
-    AutoCheckpoint, Lease, MetaError, NewCheckpoint, SaveRecord, Store, Task, TaskRecord, View,
+    Answer, AutoCheckpoint, Lease, MetaError, MissingTask, NewCheckpoint, ReplacedCheckpoint,
+    SaveRecord, Store, Task, TaskRecord, View,
 };
 use metrl_proto::worker::{
-    self, BindRequest, CheckpointRequest, ExecuteRequest, execute_request, execute_response,
+    self, BindRequest, CheckpointRequest, ExecuteRequest, bind_request, execute_request,
+    execute_response,
 };
 use metrl_telemetry::metric;
 use metrl_types::{
-    AdamParams, CheckpointKind, ErrorCategory, Outcome, Role, Seq, TaskInput, WorkerId,
+    AdamParams, CheckpointKind, ErrorCategory, Outcome, RequestId, Restore, Role, Seq, TaskInput,
+    WorkerId,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status};
+use uuid::Uuid;
 
 use crate::Workers;
 use crate::registry::Live;
@@ -92,17 +97,14 @@ impl Binding {
 pub(super) enum Finished {
     /// The task's outcome is recorded and `applied` advanced to it.
     Executed { seq: Seq, binding: Binding },
+    /// The missing seq is recorded as failed and `applied` advanced to it.
+    MissingFailed { seq: Seq },
+    /// The missing seq had already entered the log and is now in the view.
+    MissingArrived { seq: Seq, request: RequestId },
     /// The model's session ended, and any Bind in flight recorded its trainer.
     Ended,
     /// A newer generation owns the model.
     Fenced,
-}
-
-/// What failing a task before it ran came to.
-pub(super) enum Fail {
-    Recorded,
-    Fenced,
-    Ended,
 }
 
 /// What recording a task's outcome came to.
@@ -128,7 +130,7 @@ enum Attempt {
 
 /// What the trainer is sent for the task.
 enum Sent {
-    /// Not resolved yet. Resolving reads checkpoints and storage, which may
+    /// Not resolved yet. Resolving reads the org's storage usage, which may
     /// have changed since a trainer ran the task for an earlier generation,
     /// so it waits until the bound trainer is known not to have run it.
     Unresolved,
@@ -140,8 +142,8 @@ enum Sent {
 
 /// Runs the task on the model's trainer until its outcome is recorded.
 pub(super) async fn execute(owner: Owner, task: Task, mut binding: Binding) -> Finished {
-    let queued = task.created_at.elapsed().unwrap_or_default();
-    let dispatched = std::time::Instant::now();
+    let queued = task.created_at.elapsed();
+    let dispatched = Instant::now();
     let mut sent = Sent::Unresolved;
     let outcome = loop {
         match attempt(&owner, &task, &mut sent, &mut binding).await {
@@ -241,46 +243,67 @@ async fn end_dispatch(owner: &Owner, binding: Binding) -> Finished {
 }
 
 /// Saves the trainer's state after the task as the model's newest auto
-/// checkpoint. A save that fails is tried again after the next optimizer
-/// step. False once a newer generation owns the model.
+/// checkpoint. Retries transient call failures, including a save that outlasts
+/// the worker call timeout, and database errors while the trainer stays
+/// registered and this generation still owns the model. False once a newer
+/// generation owns the model.
 async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> bool {
     let lease = &owner.lease;
-    let Some(mut live) = binding
-        .worker
-        .filter(|_| binding.bound)
-        .and_then(|id| owner.workers.get(id))
-    else {
+    let Some(worker) = binding.worker.filter(|_| binding.bound) else {
         return true;
     };
     let prefix = metrl_object::auto_checkpoint(&task.org, lease.model, task.seq, lease.generation);
     let request = CheckpointRequest {
-        worker_id: live.id.0.to_string(),
+        worker_id: worker.0.to_string(),
         model_id: lease.model.to_string(),
         generation: lease.generation.0,
         seq: task.seq.0,
         prefix: prefix.clone(),
         tenant: Some(tenant(owner)),
     };
-    if let Err(status) = live.client.checkpoint(request).await {
-        tracing::warn!(%status, "cannot save an auto checkpoint");
-        metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed").increment(1);
-        return true;
+    loop {
+        let Some(mut live) = owner.workers.get(worker) else {
+            return true;
+        };
+        match live.client.checkpoint(request.clone()).await {
+            Ok(_) => break,
+            Err(status) if status.code() == Code::Aborted => return false,
+            Err(status)
+                if matches!(
+                    status.code(),
+                    Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
+                ) =>
+            {
+                tracing::warn!(%status, "retrying auto checkpoint");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(status) => {
+                if status.code() == Code::FailedPrecondition {
+                    binding.bound = false;
+                }
+                tracing::warn!(%status, "cannot save an auto checkpoint");
+                metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed")
+                    .increment(1);
+                return true;
+            }
+        }
     }
     let checkpoint = AutoCheckpoint {
         seq: task.seq,
         prefix,
     };
-    match owner.store.record_auto_checkpoint(lease, &checkpoint).await {
-        Ok(true) => {
-            binding.steps = 0;
-            metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "saved").increment(1);
-            true
-        }
-        Ok(false) => false,
-        Err(report) => {
-            tracing::warn!(error = ?report, "cannot record an auto checkpoint");
-            metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed").increment(1);
-            true
+    loop {
+        match owner.store.record_auto_checkpoint(lease, &checkpoint).await {
+            Ok(true) => {
+                binding.steps = 0;
+                metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "saved").increment(1);
+                return true;
+            }
+            Ok(false) => return false,
+            Err(report) => {
+                tracing::warn!(error = ?report, "cannot record an auto checkpoint");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 }
@@ -299,8 +322,18 @@ async fn request(owner: &Owner, task: &Task) -> Result<execute_request::Task, Ou
         TaskInput::ForwardBackward => forward_backward(owner, task),
         TaskInput::OptimStep(params) => optim_step(params),
         TaskInput::SaveWeightsForSampler { .. } => {
-            execute_request::Task::SaveWeightsForSampler(worker::SaveWeightsForSampler {
+            execute_request::Task::SaveWeightsForSampler(worker::SaveAdapter {
                 prefix: metrl_object::sampler_weights(
+                    &task.org,
+                    task.model,
+                    task.request,
+                    owner.lease.generation,
+                ),
+            })
+        }
+        TaskInput::SaveWeightsExternal { .. } => {
+            execute_request::Task::SaveWeightsExternal(worker::SaveAdapter {
+                prefix: metrl_object::external_weights(
                     &task.org,
                     task.model,
                     task.request,
@@ -318,70 +351,42 @@ async fn request(owner: &Owner, task: &Task) -> Result<execute_request::Task, Ou
                 ),
             })
         }
-        TaskInput::LoadWeights {
-            model,
-            name,
-            optimizer,
-        } => {
-            // Resolved here, not at submission: a load refused there would
-            // leave a seq the log never runs past. The lookup filters by the
-            // task's org, so another org's checkpoint is not found.
-            let checkpoint = loop {
-                match owner
-                    .store
-                    .named_checkpoint(&task.org, *model, CheckpointKind::Training, name)
-                    .await
-                {
-                    Ok(checkpoint) => break checkpoint,
-                    Err(report) => {
-                        tracing::warn!(error = ?report, "cannot look up the checkpoint to load");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            };
-            let checkpoint = checkpoint.ok_or_else(|| {
-                Outcome::Failed {
-                    category: ErrorCategory::User,
-                    message: "the checkpoint to load does not exist".to_owned(),
-                }
-            })?;
-            // Engines only check that the tensors fit the model; a base of
-            // another name may share its shapes.
-            if checkpoint.base != owner.lease.base || checkpoint.lora_rank != owner.lease.lora_rank
-            {
-                return Err(Outcome::Failed {
-                    category: ErrorCategory::User,
-                    message: format!(
-                        "the checkpoint's base model and LoRA rank ({}, {}) must match the \
-                         model's ({}, {})",
-                        checkpoint.base,
-                        checkpoint.lora_rank,
-                        owner.lease.base,
-                        owner.lease.lora_rank
-                    ),
-                });
-            }
-            execute_request::Task::LoadState(worker::LoadState {
-                prefix: checkpoint.prefix,
-                optimizer: *optimizer,
-            })
+        TaskInput::Missing => {
+            return Err(Outcome::Failed {
+                category: ErrorCategory::User,
+                message: format!("seq {} was never received", task.seq.0),
+            });
         }
     };
     Ok(sent)
 }
 
-/// Whether the task is a named save and the org's named checkpoints already
-/// hold its storage limit. Checked before the save runs, so its size is not
-/// known yet and saves running at once may pass the limit together.
+/// Whether the task is a save and the org's live checkpoints already hold its
+/// storage limit, excluding a checkpoint the save is overwriting. Checked
+/// before the save runs, so its size is not known yet and saves running at
+/// once may pass the limit together.
 async fn storage_full(owner: &Owner, task: &Task) -> bool {
-    if !matches!(
-        &task.input,
-        TaskInput::SaveWeights { .. } | TaskInput::SaveWeightsForSampler { name: Some(_), .. }
-    ) {
-        return false;
-    }
+    let replacing = match &task.input {
+        TaskInput::SaveWeights {
+            name,
+            overwrite: true,
+            ..
+        } => {
+            Some(ReplacedCheckpoint {
+                model: task.model,
+                kind: CheckpointKind::Training,
+                name,
+            })
+        }
+        TaskInput::SaveWeights { .. }
+        | TaskInput::SaveWeightsExternal { .. }
+        | TaskInput::SaveWeightsForSampler { .. } => None,
+        TaskInput::ForwardBackward | TaskInput::OptimStep(_) | TaskInput::Missing => {
+            return false;
+        }
+    };
     loop {
-        match owner.store.storage_full(&task.org).await {
+        match owner.store.storage_full(&task.org, replacing).await {
             Ok(full) => return full,
             Err(report) => {
                 tracing::warn!(error = ?report, "cannot look up the org's storage usage");
@@ -396,19 +401,15 @@ async fn storage_full(owner: &Owner, task: &Task) -> bool {
 fn replayed(owner: &Owner, task: &Task) -> Option<execute_request::Task> {
     match (&task.input, task.outcome.as_ref()?) {
         (_, Outcome::Failed { .. })
-        | (TaskInput::SaveWeightsForSampler { .. } | TaskInput::SaveWeights { .. }, _) => None,
+        | (
+            TaskInput::SaveWeightsForSampler { .. }
+            | TaskInput::SaveWeights { .. }
+            | TaskInput::SaveWeightsExternal { .. }
+            | TaskInput::Missing,
+            _,
+        ) => None,
         (TaskInput::ForwardBackward, _) => Some(forward_backward(owner, task)),
         (TaskInput::OptimStep(params), _) => Some(optim_step(params)),
-        // The files it loaded, even if the name now holds another save.
-        (TaskInput::LoadWeights { optimizer, .. }, outcome) => {
-            let Outcome::LoadWeights { prefix } = outcome else {
-                return None;
-            };
-            Some(execute_request::Task::LoadState(worker::LoadState {
-                prefix: prefix.clone(),
-                optimizer: *optimizer,
-            }))
-        }
     }
 }
 
@@ -436,12 +437,19 @@ fn optim_step(params: &AdamParams) -> execute_request::Task {
     })
 }
 
-/// Records the outcome of a task that ran. A save that wrote its files also
-/// records its checkpoint, in the same statement.
-async fn record(
-    owner: &Owner, task: &Task, outcome: &Outcome,
-) -> Result<Recorded, Report<MetaError>> {
-    let (checkpoint, taken) = match (&task.input, outcome) {
+/// Tinker's external weights saves take no metadata.
+static NO_METADATA: BTreeMap<String, String> = BTreeMap::new();
+
+/// What a save that wrote its files records.
+struct Save<'a> {
+    checkpoint: NewCheckpoint<'a>,
+    /// The failure recorded instead when the name is taken.
+    taken: &'static str,
+}
+
+/// The save to record for a task's outcome; `None` for every other task.
+fn saved<'a>(task: &'a Task, outcome: &'a Outcome) -> Option<Save<'a>> {
+    let saved = match (&task.input, outcome) {
         (
             TaskInput::SaveWeightsForSampler {
                 name,
@@ -463,10 +471,10 @@ async fn record(
                 ttl_seconds: *ttl_seconds,
                 user_metadata,
             };
-            (
+            Save {
                 checkpoint,
-                "a sampler checkpoint of this model already has this name",
-            )
+                taken: "a sampler checkpoint of this model already has this name",
+            }
         }
         (
             TaskInput::SaveWeights {
@@ -488,26 +496,55 @@ async fn record(
                 ttl_seconds: *ttl_seconds,
                 user_metadata,
             };
-            (
+            Save {
                 checkpoint,
-                "a training checkpoint of this model already has this name; save with overwrite \
-                 to replace it",
-            )
+                taken: "a training checkpoint of this model already has this name; save with \
+                        overwrite to replace it",
+            }
         }
-        _ => {
-            let recorded = owner
-                .store
-                .complete_task(&owner.lease, task.seq, outcome)
-                .await?;
-            return Ok(match recorded {
-                TaskRecord { owned: false, .. } => Recorded::Fenced,
-                TaskRecord {
-                    recorded: false, ..
-                } => Recorded::Already,
-                TaskRecord { .. } if matches!(outcome, Outcome::Failed { .. }) => Recorded::Failed,
-                TaskRecord { .. } => Recorded::Done,
-            });
+        (
+            TaskInput::SaveWeightsExternal { name, ttl_seconds },
+            Outcome::SaveWeightsExternal { prefix, size_bytes },
+        ) => {
+            let checkpoint = NewCheckpoint {
+                id: task.request,
+                kind: CheckpointKind::External,
+                name: Some(name),
+                inflight: false,
+                overwrite: false,
+                prefix,
+                size_bytes: *size_bytes,
+                ttl_seconds: *ttl_seconds,
+                user_metadata: &NO_METADATA,
+            };
+            Save {
+                checkpoint,
+                taken: "an external weights checkpoint of this model already has this name",
+            }
         }
+        _ => return None,
+    };
+    Some(saved)
+}
+
+/// Records the outcome of a task that ran. A save that wrote its files also
+/// records its checkpoint, in the same statement.
+async fn record(
+    owner: &Owner, task: &Task, outcome: &Outcome,
+) -> Result<Recorded, Report<MetaError>> {
+    let Some(Save { checkpoint, taken }) = saved(task, outcome) else {
+        let recorded = owner
+            .store
+            .complete_task(&owner.lease, task.seq, outcome)
+            .await?;
+        return Ok(match recorded {
+            TaskRecord { owned: false, .. } => Recorded::Fenced,
+            TaskRecord {
+                recorded: false, ..
+            } => Recorded::Already,
+            TaskRecord { .. } if matches!(outcome, Outcome::Failed { .. }) => Recorded::Failed,
+            TaskRecord { .. } => Recorded::Done,
+        });
     };
     let name_taken = Outcome::Failed {
         category: ErrorCategory::User,
@@ -529,26 +566,61 @@ async fn record(
     })
 }
 
-/// Records a task as failed without running it, retrying until the database
-/// answers, a newer generation owns the model, or the model's session ended.
-pub(super) async fn fail(owner: &Owner, seq: Seq, outcome: &Outcome) -> Fail {
-    loop {
+/// Records a timed-out missing seq as failed and advances `applied` to it,
+/// retrying on database errors until it commits, a newer generation fences it,
+/// or the model ends. If a task for that seq entered Postgres first, waits for
+/// CDC to deliver it to the view so the scheduler can run it instead.
+pub(super) async fn fail_missing(owner: Owner, seq: Seq) -> Finished {
+    let outcome = Outcome::Failed {
+        category: ErrorCategory::User,
+        message: format!("seq {} was never received", seq.0),
+    };
+    let request = RequestId(Uuid::now_v7());
+    let skipped = loop {
         let result = tokio::select! {
             biased;
-            () = owner.ended.cancelled() => return Fail::Ended,
-            result = owner.store.fail_task(&owner.lease, seq, outcome) => result,
+            () = owner.ended.cancelled() => return Finished::Ended,
+            result = owner.store.fail_missing_task(&owner.lease, seq, request, &outcome) => result,
         };
         match result {
-            Ok(true) => return Fail::Recorded,
-            Ok(false) => return Fail::Fenced,
+            Ok(MissingTask::Skipped) => break true,
+            Ok(MissingTask::Present) => break false,
+            Ok(MissingTask::Fenced) => return Finished::Fenced,
             Err(report) => {
-                tracing::warn!(error = ?report, seq = seq.0, "cannot record the failed task");
+                tracing::warn!(error = ?report, seq = seq.0, "cannot record the missing task");
                 tokio::select! {
                     biased;
-                    () = owner.ended.cancelled() => return Fail::Ended,
+                    () = owner.ended.cancelled() => return Finished::Ended,
                     () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
+        }
+    };
+    if skipped {
+        tracing::info!(seq = seq.0, "failed missing seq after gap timeout");
+        return Finished::MissingFailed { seq };
+    }
+    let mut view = owner.view.clone();
+    loop {
+        if let Some(task) = view.task(owner.lease.model, seq) {
+            if task.outcome.is_some() {
+                // Only another generation or an ended model records an outcome
+                // here while this actor waited on `fail_missing`.
+                return if owner.ended.is_cancelled() {
+                    Finished::Ended
+                } else {
+                    Finished::Fenced
+                };
+            }
+            return Finished::MissingArrived {
+                seq,
+                request: task.request,
+            };
+        }
+        tokio::select! {
+            biased;
+            () = owner.ended.cancelled() => return Finished::Ended,
+            () = view.changed() => {}
         }
     }
 }
@@ -637,7 +709,7 @@ async fn attempt(owner: &Owner, task: &Task, sent: &mut Sent, binding: &mut Bind
                 replay: false,
                 tenant: Some(tenant(owner)),
             };
-            run(&mut live, request, binding).await
+            run_attempt(owner, &mut live, request, binding).await
         } => attempt,
     }
 }
@@ -681,16 +753,21 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
     // it.
     let source = match &checkpoint {
         Some(checkpoint) => {
-            Some(worker::LoadState {
+            Some(bind_request::Source::State(worker::LoadState {
                 prefix: checkpoint.prefix.clone(),
                 optimizer: true,
-            })
+            }))
         }
         None => {
             lease.source.as_ref().map(|source| {
-                worker::LoadState {
-                    prefix: source.prefix.clone(),
-                    optimizer: source.optimizer,
+                let prefix = source.prefix.clone();
+                match source.restore {
+                    Restore::State { optimizer } => {
+                        bind_request::Source::State(worker::LoadState { prefix, optimizer })
+                    }
+                    Restore::Adapter => {
+                        bind_request::Source::Adapter(worker::LoadAdapter { prefix })
+                    }
                 }
             })
         }
@@ -727,6 +804,16 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
             if owner.ended.is_cancelled() {
                 return Err(Attempt::Ended);
             }
+            // Bind arguments were already checked at model creation, so the
+            // engine rejecting them is a server failure, not the dispatched
+            // task's fault.
+            if status.code() == Code::InvalidArgument {
+                tracing::error!(%status, "trainer rejected Bind as invalid");
+                return Err(Attempt::Done(Outcome::Failed {
+                    category: ErrorCategory::Server,
+                    message: "the trainer rejected the model configuration".to_owned(),
+                }));
+            }
             return Err(rejected(&status, binding));
         }
     };
@@ -761,18 +848,42 @@ async fn replay(
     // Every task before `seq` is applied, but the view may not show this
     // generation's latest outcomes yet.
     let mut view = owner.view.clone();
+    let expected = seq.0.saturating_sub(at.0 + 1);
+    let since = Instant::now();
+    let mut logged = false;
     let tasks = loop {
         let tasks: Vec<Task> = view
             .tasks_after(owner.lease.model, at)
             .into_iter()
             .take_while(|task| task.seq < seq)
             .collect();
-        if tasks.len() as u64 == seq.0.saturating_sub(at.0 + 1)
-            && tasks.iter().all(|task| task.outcome.is_some())
-        {
+        if tasks.len() as u64 == expected && tasks.iter().all(|task| task.outcome.is_some()) {
             break tasks;
         }
-        tracing::info!("waiting for the view to show the tasks to replay");
+        // If a sweep already deleted tasks after `at`, a newer auto checkpoint
+        // covers them; rebind from it instead of waiting forever.
+        if (tasks.len() as u64) < expected && view.applied_through(since) {
+            match owner.store.latest_auto_checkpoint(&owner.lease).await {
+                Ok(Some(checkpoint)) if checkpoint.seq > at => {
+                    binding.bound = false;
+                    binding.recorded = None;
+                    binding.steps = 0;
+                    return Some(Attempt::Retry {
+                        after: Duration::from_secs(1),
+                    });
+                }
+                Ok(_) => {}
+                Err(report) => {
+                    tracing::warn!(error = ?report, "cannot look up the newest auto checkpoint");
+                }
+            }
+        }
+        if logged {
+            tracing::debug!("waiting for the view to show the tasks to replay");
+        } else {
+            tracing::info!("waiting for the view to show the tasks to replay");
+            logged = true;
+        }
         view.changed().await;
     };
     if let Some(first) = tasks.first() {
@@ -821,6 +932,49 @@ async fn run(live: &mut Live, request: ExecuteRequest, binding: &mut Binding) ->
         Ok(response) => Attempt::Done(outcome(response.into_inner())),
         Err(status) => rejected(&status, binding),
     }
+}
+
+/// Runs the task on the bound trainer as [`run`] does, and records the
+/// attempt and what the trainer answered. A record that fails is logged and
+/// skipped: the history may miss an attempt, but the task still runs. Sent
+/// one after the other, the two records added about 3ms to a task.
+async fn run_attempt(
+    owner: &Owner, live: &mut Live, request: ExecuteRequest, binding: &mut Binding,
+) -> Attempt {
+    let seq = Seq(request.seq);
+    let worker = live.id;
+    // Recorded while the trainer runs the task, so the record adds no round
+    // trip before it.
+    let (started, executed) = tokio::join!(
+        owner.store.start_attempt(&owner.lease, seq, worker),
+        live.client.execute(request),
+    );
+    let started = started
+        .inspect_err(|report| tracing::warn!(error = ?report, "cannot record the attempt"))
+        .ok();
+    let (attempt, answer) = match executed {
+        Ok(response) => {
+            let outcome = outcome(response.into_inner());
+            let answer = match outcome {
+                Outcome::Failed { .. } => Answer::Failed,
+                _ => Answer::Done,
+            };
+            (Attempt::Done(outcome), answer)
+        }
+        Err(status) => {
+            let answer = Answer::Error(format!("{:?}: {}", status.code(), status.message()));
+            (rejected(&status, binding), answer)
+        }
+    };
+    if let Some(id) = started
+        && let Err(report) = owner
+            .store
+            .end_attempt(&owner.lease, seq, id, &answer)
+            .await
+    {
+        tracing::warn!(error = ?report, "cannot record what the trainer answered");
+    }
+    attempt
 }
 
 /// What a trainer call that returned an error comes to.
@@ -886,9 +1040,10 @@ fn outcome(response: worker::ExecuteResponse) -> Outcome {
                 size_bytes: done.size_bytes,
             }
         }
-        Some(execute_response::Outcome::LoadState(done)) => {
-            Outcome::LoadWeights {
+        Some(execute_response::Outcome::SaveWeightsExternal(done)) => {
+            Outcome::SaveWeightsExternal {
                 prefix: done.prefix,
+                size_bytes: done.size_bytes,
             }
         }
         Some(execute_response::Outcome::Failed(failed)) => {

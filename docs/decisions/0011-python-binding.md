@@ -10,7 +10,9 @@ for the native module.
 - `crates/bindings/python` (`metrl-py`) builds the `metrl` wheel with module
   `metrl._core`.
 - Async Rust functions are exposed as `#[pyfunction] async fn` and awaited from Python.
-  Python cancellation drops the Rust future, which must stop its work.
+  Python cancellation must stop the Rust work. It drops the Rust future, unless the
+  function has to finish cleanly first: `serve` takes a `#[pyo3(cancel_handle)]`,
+  unregisters, drains its calls, and then re-raises the cancellation.
 - Stubs come from `maturin develop --generate-stubs` (pyo3 `experimental-inspect`) and
   are not committed.
 

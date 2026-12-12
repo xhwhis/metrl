@@ -10,8 +10,16 @@ types = ["rust"]
 pass_filenames = false
 
 [[repos.hooks]]
-id = "taplo"
-name = "taplo"
+id = "taplo-check"
+name = "taplo check"
+language = "system"
+entry = "taplo check"
+types = ["toml"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "taplo-fmt"
+name = "taplo fmt"
 language = "system"
 entry = "taplo fmt --check"
 types = ["toml"]
@@ -44,4 +52,12 @@ name = "ty"
 language = "system"
 entry = "uv run --no-sync ty check"
 types_or = ["python", "pyi"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "deslop-please"
+name = "deslop-please"
+language = "system"
+entry = "deslop-please --all-features --allow .deslop-please.allow"
+types_or = ["rust", "python"]
 pass_filenames = false

@@ -9,21 +9,29 @@ I/O for a result the SDK can resubmit.
 ## Decision
 
 - Small training results go in `tasks.outcome jsonb`, with no size cutoff for them.
-- Task inputs and fwd/bwd outputs go to the object store under `orgs/{org}/tasks/...`.
-  Each generation writes its own `g{generation}/output.pb`, so a fenced owner's
-  worker never overwrites the output the next owner records.
+- Other tasks' inputs are small and go in `tasks.input jsonb`; forward-backward
+  bodies and outputs go to the object store under `orgs/{org}/tasks/...`. Each
+  generation writes its own `g{generation}/output.pb`, so a fenced owner's worker
+  never overwrites the output the next owner records.
 - Sample results stay in the receiving server's memory with a 1h TTL, at most 16384
   and 1024 per org on each server; other servers read them through it.
 - Session heartbeats are kept in memory and flushed to Postgres every 30s; one for a
   session a server does not hold in memory extends it at once.
 - Task results expire 1h after their outcome is recorded (`tasks.completed_at`), so a
   task that waited long is still readable for the full hour; then retrieving it or
-  retrying its seq returns 400.
+  retrying its seq returns 400. Task ages (`created_at`, `completed_at`) and checkpoint
+  expiry (`expires_at`) are anchored to each server's monotonic clock from Postgres
+  scan time or CDC commit time, avoiding wall-clock skew between Postgres and servers.
 - Sweeps run on one server at a time, under a Postgres advisory lock. They delete
-  expired tasks that the model's newest auto checkpoint covers, objects no row names
-  once unchanged for a grace period (1h), and checkpoints past `expires_at`.
-- A request whose task is gone returns 400 once its UUIDv7 timestamp is older than the
-  TTL, and 404 before, so an answer never depends on whether a sweep has run yet.
+  auto checkpoints of ended released models, expired tasks covered by the model's newest
+  auto checkpoint or belonging to an ended released model, objects no row names once
+  unchanged for a grace period (1h), checkpoints past `expires_at`, and ended released
+  models past the TTL once their session, tasks, auto checkpoints, and checkpoints are
+  gone.
+- A request whose task or model is gone returns 400 once its UUIDv7 timestamp is older
+  than the TTL, and 404 before, so a task's answer never depends on whether a sweep has
+  run yet (a model's creation future stays readable as long as its row stays, such as
+  while checkpoints keep it alive).
 
 ## Alternatives
 

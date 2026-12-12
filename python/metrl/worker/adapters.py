@@ -16,6 +16,16 @@ class AdapterCache[T]:
         # Holding the task rather than its result lets waiting requests share it.
         self._loads: OrderedDict[str, asyncio.Task[T]] = OrderedDict()
 
+    def __contains__(self, key: str) -> bool:
+        """Whether `key` is loaded in this cache."""
+        loading = self._loads.get(key)
+        return (
+            loading is not None
+            and loading.done()
+            and not loading.cancelled()
+            and loading.exception() is None
+        )
+
     async def get(self, adapter: Adapter, load: Callable[[], Coroutine[object, object, T]]) -> T:
         """`adapter` as `load` returns it, loading it only on a miss."""
         key = adapter.key

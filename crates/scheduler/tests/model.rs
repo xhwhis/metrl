@@ -23,10 +23,18 @@ fn arrive_after(seq: u64, waited: u64) -> Event {
     }
 }
 
-fn failed(seq: u64, waited: u64) -> Event {
-    Event::TaskFailed {
+fn missing_failed(seq: u64, generation: u64) -> Event {
+    Event::MissingFailed {
         seq: Seq(seq),
-        waited: Duration::from_secs(waited),
+        generation: Generation(generation),
+    }
+}
+
+fn missing_arrived(seq: u64, generation: u64) -> Event {
+    Event::MissingArrived {
+        seq: Seq(seq),
+        request: request(seq),
+        generation: Generation(generation),
     }
 }
 
@@ -61,9 +69,16 @@ fn trace(events: Vec<(u64, Event)>) -> String {
                 Event::TaskArrived { seq, waited, .. } => {
                     format!("arrive {}{}", seq.0, ago(*waited))
                 }
-                Event::TaskFailed { seq, waited } => format!("failed {}{}", seq.0, ago(*waited)),
                 Event::Executed { seq, generation } => {
                     format!("executed {}@g{}", seq.0, generation.0)
+                }
+                Event::MissingFailed { seq, generation } => {
+                    format!("missing_failed {}@g{}", seq.0, generation.0)
+                }
+                Event::MissingArrived {
+                    seq, generation, ..
+                } => {
+                    format!("missing_arrived {}@g{}", seq.0, generation.0)
                 }
                 Event::Tick => "tick".to_owned(),
             };
@@ -80,11 +95,9 @@ fn trace(events: Vec<(u64, Event)>) -> String {
                                 assert_eq!(*id, request(seq.0), "a task runs with its own request");
                                 format!("execute {}@g{}", seq.0, generation.0)
                             }
-                            Effect::Fail {
-                                seq,
-                                generation,
-                                missing,
-                            } => format!("fail {}@g{} missing {}", seq.0, generation.0, missing.0),
+                            Effect::FailMissing { seq, generation } => {
+                                format!("fail_missing {}@g{}", seq.0, generation.0)
+                            }
                         }
                     })
                     .collect();
@@ -110,36 +123,63 @@ fn ago(waited: Duration) -> String {
     }
 }
 
-// Catches a gap timer that restarts on every arrival, a late task that waits
-// another ten minutes behind a gap that already timed out, and skipping the
-// missing seq instead of running it when it finally arrives.
+// Catches a gap timer that restarts on every arrival, failing waiting tasks
+// instead of the missing seq, waiting another ten minutes for a second missing
+// seq behind the same waiting task, and carrying an old deadline into a later
+// gap.
 #[test]
-fn gap_fails_waiting_tasks_but_never_skips_the_missing_seq() {
+fn gap_fails_missing_seqs_and_runs_waiting_tasks() {
+    let trace = trace(vec![
+        (0, acquire(1, 0)),
+        (0, arrive(3)),
+        (599, arrive(4)),
+        (600, Event::Tick),
+        (601, missing_failed(1, 1)),
+        (602, missing_failed(2, 1)),
+        (603, executed(3, 1)),
+        (604, executed(4, 1)),
+        (604, arrive(6)),
+    ]);
+    insta::assert_snapshot!(trace, @r"
+    0s acquire g1 at 0: -
+    0s arrive 3: - (tick at 600s)
+    599s arrive 4: - (tick at 600s)
+    600s tick: fail_missing 1@g1
+    601s missing_failed 1@g1: fail_missing 2@g1
+    602s missing_failed 2@g1: execute 3@g1
+    603s executed 3@g1: execute 4@g1
+    604s executed 4@g1: -
+    604s arrive 6: - (tick at 1204s)
+    ");
+}
+
+// Catches dispatching a task while FailMissing is still in flight for the same
+// seq, or failing to run the task once FailMissing reports it had already
+// entered Postgres.
+#[test]
+fn missing_seq_that_arrived_before_fail_runs_instead() {
     let trace = trace(vec![
         (0, acquire(1, 0)),
         (0, arrive(2)),
-        (599, arrive(3)),
         (600, Event::Tick),
-        (700, arrive(4)),
-        (800, arrive(1)),
-        (801, executed(1, 1)),
-        (900, arrive(5)),
+        (600, arrive(1)),
+        (601, missing_arrived(1, 1)),
+        (602, executed(1, 1)),
+        (603, executed(2, 1)),
     ]);
     insta::assert_snapshot!(trace, @r"
     0s acquire g1 at 0: -
     0s arrive 2: - (tick at 600s)
-    599s arrive 3: - (tick at 600s)
-    600s tick: fail 2@g1 missing 1, fail 3@g1 missing 1
-    700s arrive 4: fail 4@g1 missing 1
-    800s arrive 1: execute 1@g1
-    801s executed 1@g1: -
-    900s arrive 5: execute 5@g1
+    600s tick: fail_missing 1@g1
+    600s arrive 1: -
+    601s missing_arrived 1@g1: execute 1@g1
+    602s executed 1@g1: execute 2@g1
+    603s executed 2@g1: -
     ");
 }
 
-// Catches a late result from a lost generation advancing the log while the
-// new owner runs the same task, and running a task after a takeover when the
-// log reports it failed only after it arrived as waiting.
+// Catches a late Executed, MissingFailed, or MissingArrived from a lost
+// generation advancing or replacing the new owner's in-flight work.
 #[test]
 fn takeover_ignores_results_of_the_old_generation() {
     let trace = trace(vec![
@@ -149,13 +189,16 @@ fn takeover_ignores_results_of_the_old_generation() {
         (1, arrive(2)),
         (2, acquire(2, 0)),
         (2, arrive(2)),
-        (2, arrive(3)),
-        (2, failed(3, 0)),
         (2, arrive(1)),
         (3, executed(1, 1)),
         (4, executed(1, 2)),
         (5, executed(2, 2)),
-        (6, arrive(4)),
+        (5, arrive(4)),
+        (605, Event::Tick),
+        (606, missing_failed(3, 1)),
+        (606, missing_arrived(3, 1)),
+        (607, missing_failed(3, 2)),
+        (608, executed(4, 2)),
     ]);
     insta::assert_snapshot!(trace, @r"
     0s acquire g1 at 0: -
@@ -164,13 +207,16 @@ fn takeover_ignores_results_of_the_old_generation() {
     1s arrive 2: -
     2s acquire g2 at 0: -
     2s arrive 2: - (tick at 602s)
-    2s arrive 3: - (tick at 602s)
-    2s failed 3: - (tick at 602s)
     2s arrive 1: execute 1@g2
     3s executed 1@g1: -
     4s executed 1@g2: execute 2@g2
     5s executed 2@g2: -
-    6s arrive 4: execute 4@g2
+    5s arrive 4: - (tick at 605s)
+    605s tick: fail_missing 3@g2
+    606s missing_failed 3@g1: -
+    606s missing_arrived 3@g1: -
+    607s missing_failed 3@g2: execute 4@g2
+    608s executed 4@g2: -
     ");
 }
 
@@ -186,11 +232,11 @@ fn gap_age_survives_takeover() {
         (400, arrive_after(2, 400)),
         (400, arrive(3)),
         (600, Event::Tick),
-        (700, Event::OwnershipLost),
-        (700, acquire(3, 0)),
-        (700, failed(2, 700)),
-        (700, failed(3, 300)),
-        (700, arrive(4)),
+        (601, Event::OwnershipLost),
+        (601, acquire(3, 0)),
+        (601, arrive_after(2, 601)),
+        (601, arrive_after(3, 201)),
+        (602, missing_failed(1, 3)),
     ]);
     insta::assert_snapshot!(trace, @r"
     0s acquire g1 at 0: -
@@ -199,12 +245,12 @@ fn gap_age_survives_takeover() {
     400s acquire g2 at 0: -
     400s arrive 2 from 400s ago: - (tick at 600s)
     400s arrive 3: - (tick at 600s)
-    600s tick: fail 2@g2 missing 1, fail 3@g2 missing 1
-    700s lost: -
-    700s acquire g3 at 0: -
-    700s failed 2 from 700s ago: -
-    700s failed 3 from 300s ago: -
-    700s arrive 4: fail 4@g3 missing 1
+    600s tick: fail_missing 1@g2
+    601s lost: -
+    601s acquire g3 at 0: -
+    601s arrive 2 from 601s ago: fail_missing 1@g3
+    601s arrive 3 from 201s ago: -
+    602s missing_failed 1@g3: execute 2@g3
     ");
 }
 
@@ -273,13 +319,26 @@ proptest! {
         for (event, effects) in &plain {
             if let Some(owner) = &mut owner {
                 match event {
-                    Event::TaskFailed { seq, .. } => {
+                    Event::Executed { seq, generation }
+                        if *generation == owner.generation
+                            && owner.in_flight == Some(InFlight::Execute(*seq)) =>
+                    {
+                        owner.in_flight = None;
                         owner.settled.insert(*seq);
                     }
-                    Event::Executed { seq, generation }
-                        if *generation == owner.generation && owner.running == Some(*seq) =>
+                    Event::MissingFailed { seq, generation }
+                        if *generation == owner.generation
+                            && owner.in_flight == Some(InFlight::FailMissing(*seq)) =>
                     {
-                        owner.running = None;
+                        owner.in_flight = None;
+                        owner.settled.insert(*seq);
+                    }
+                    Event::MissingArrived {
+                        seq, generation, ..
+                    } if *generation == owner.generation
+                        && owner.in_flight == Some(InFlight::FailMissing(*seq)) =>
+                    {
+                        owner.in_flight = None;
                     }
                     _ => {}
                 }
@@ -290,37 +349,54 @@ proptest! {
                 let Some(owner) = &mut owner else {
                     return Err(TestCaseError::fail(format!("{effect:?} while not owning")));
                 };
-                let (Effect::Execute { seq, generation, .. }
-                | Effect::Fail { seq, generation, .. }) = effect;
+                let (Effect::Execute {
+                    seq, generation, ..
+                }
+                | Effect::FailMissing { seq, generation }) = effect;
                 prop_assert_eq!(*generation, owner.generation, "{:?} has the wrong fence", effect);
                 prop_assert!(*seq > owner.applied, "{effect:?} before {:?}", owner.applied);
-                if let Effect::Execute { .. } = effect {
-                    prop_assert!(
-                        (owner.applied.0 + 1..seq.0).all(|seq| owner.settled.contains(&Seq(seq))),
-                        "{effect:?} skipped a seq; settled {:?}", owner.settled
-                    );
-                    prop_assert!(!owner.settled.contains(seq), "{effect:?} repeats a seq");
-                    prop_assert!(owner.running.replace(*seq).is_none(), "{effect:?} ran beside another task");
-                }
-                owner.settled.insert(*seq);
+                prop_assert!(
+                    (owner.applied.0 + 1..seq.0).all(|seq| owner.settled.contains(&Seq(seq))),
+                    "{effect:?} skipped a seq; settled {:?}",
+                    owner.settled
+                );
+                prop_assert!(!owner.settled.contains(seq), "{effect:?} repeats a seq");
+                let started = match effect {
+                    Effect::Execute { seq, .. } => InFlight::Execute(*seq),
+                    Effect::FailMissing { seq, .. } => InFlight::FailMissing(*seq),
+                };
+                prop_assert!(
+                    owner.in_flight.replace(started).is_none(),
+                    "{effect:?} ran beside another effect"
+                );
             }
             match event {
-                Event::OwnershipAcquired { generation, applied } => {
+                Event::OwnershipAcquired {
+                    generation,
+                    applied,
+                } => {
                     owner = Some(Owner {
                         generation: *generation,
                         applied: *applied,
                         settled: BTreeSet::new(),
-                        running: None,
+                        in_flight: None,
                     });
                 }
                 Event::OwnershipLost => owner = None,
                 Event::TaskArrived { .. }
-                | Event::TaskFailed { .. }
                 | Event::Executed { .. }
+                | Event::MissingFailed { .. }
+                | Event::MissingArrived { .. }
                 | Event::Tick => {}
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InFlight {
+    Execute(Seq),
+    FailMissing(Seq),
 }
 
 /// What the property expects of the current owner.
@@ -328,10 +404,10 @@ struct Owner {
     generation: Generation,
     /// The log position it took over at.
     applied: Seq,
-    /// Seqs it ran or failed, or that the log reported failed, since then.
+    /// Seqs it ran or failed as missing since then.
     settled: BTreeSet<Seq>,
-    /// The task it dispatched and has not seen this generation's result for.
-    running: Option<Seq>,
+    /// The effect it dispatched and has not seen this generation's result for.
+    in_flight: Option<InFlight>,
 }
 
 #[derive(Clone, Debug)]
@@ -342,10 +418,13 @@ enum Op {
     Lost,
     /// A task's seq and how many seconds ago it entered the log.
     Arrive(u64, u64),
-    Failed(u64, u64),
-    /// The result of an earlier dispatch, picked by index; possibly late or
-    /// repeated.
-    Reply(usize),
+    /// The result of an earlier effect, picked by index; possibly late or
+    /// repeated. For `FailMissing`, `arrived` reports the seq had entered
+    /// Postgres instead of being failed.
+    Reply {
+        pick: usize,
+        arrived: bool,
+    },
     Tick,
 }
 
@@ -354,8 +433,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0_u64..4).prop_map(|applied| Op::Acquire { applied }),
         1 => Just(Op::Lost),
         6 => (1_u64..10, waited()).prop_map(|(seq, waited)| Op::Arrive(seq, waited)),
-        1 => (1_u64..10, waited()).prop_map(|(seq, waited)| Op::Failed(seq, waited)),
-        4 => any::<usize>().prop_map(Op::Reply),
+        5 => (any::<usize>(), any::<bool>()).prop_map(|(pick, arrived)| Op::Reply { pick, arrived }),
         1 => Just(Op::Tick),
     ]
 }
@@ -391,26 +469,44 @@ fn run(start: Instant, ops: &[(u64, Op)], ticks: &[Option<u64>]) -> Vec<(Event, 
                 }
                 Op::Lost => Event::OwnershipLost,
                 Op::Arrive(seq, waited) => arrive_after(*seq, *waited),
-                Op::Failed(seq, waited) => failed(*seq, *waited),
-                Op::Reply(pick) => {
+                Op::Reply { pick, arrived } => {
                     dispatched
                         .get(pick.checked_rem(dispatched.len()).unwrap_or(0))
-                        .map_or(Event::Tick, |(seq, generation)| {
-                            Event::Executed {
-                                seq: *seq,
-                                generation: *generation,
+                        .map_or(Event::Tick, |(in_flight, generation)| {
+                            match in_flight {
+                                InFlight::Execute(seq) => {
+                                    Event::Executed {
+                                        seq: *seq,
+                                        generation: *generation,
+                                    }
+                                }
+                                InFlight::FailMissing(seq) if *arrived => {
+                                    Event::MissingArrived {
+                                        seq: *seq,
+                                        request: request(seq.0),
+                                        generation: *generation,
+                                    }
+                                }
+                                InFlight::FailMissing(seq) => {
+                                    Event::MissingFailed {
+                                        seq: *seq,
+                                        generation: *generation,
+                                    }
+                                }
                             }
                         })
                 }
                 Op::Tick => Event::Tick,
             };
             effects.extend(model::on_event(&mut state, now, event));
-            dispatched.extend(effects.iter().filter_map(|effect| {
+            dispatched.extend(effects.iter().map(|effect| {
                 match effect {
                     Effect::Execute {
                         seq, generation, ..
-                    } => Some((*seq, *generation)),
-                    Effect::Fail { .. } => None,
+                    } => (InFlight::Execute(*seq), *generation),
+                    Effect::FailMissing { seq, generation } => {
+                        (InFlight::FailMissing(*seq), *generation)
+                    }
                 }
             }));
             (event, effects)

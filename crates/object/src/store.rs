@@ -1,22 +1,34 @@
+use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
 use metrl_config::ObjectConfig;
-use object_store::ObjectStore;
+use metrl_error::ErrorKind;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
+use object_store::signer::{Method, Signer};
+use object_store::{ObjectStore, ObjectStoreScheme};
 use url::Url;
 
 use crate::ObjectError;
 
 /// The object store, rooted at the configured URL's path.
 #[derive(Clone)]
-pub struct Store(pub(crate) Arc<dyn ObjectStore>);
+pub struct Store {
+    pub(crate) objects: Arc<dyn ObjectStore>,
+    /// Signs URLs that clients read and write objects with themselves;
+    /// `None` for a store that cannot, such as a local directory.
+    signer: Option<Arc<dyn Signer>>,
+    /// The configured URL's path, which every key is under.
+    root: Path,
+}
 
 pub fn open(config: &ObjectConfig) -> Result<Store, Report<ObjectError>> {
     let url = Url::parse(&config.url)
-        .change_context(ObjectError::Config)
+        .change_context(ObjectError::CONFIG)
         .attach_with(|| format!("url {}", config.url))?;
     let options = [
         ("endpoint", &config.endpoint),
@@ -35,16 +47,90 @@ pub fn open(config: &ObjectConfig) -> Result<Store, Report<ObjectError>> {
     {
         options.push(("allow_http", "true".to_owned()));
     }
-    let (store, root) = object_store::parse_url_opts(&url, options)
-        .change_context(ObjectError::Config)
+    let (store, root) = object_store::parse_url_opts(&url, options.clone())
+        .change_context(ObjectError::CONFIG)
         .attach_with(|| format!("url {}", config.url))?;
-    Ok(Store(Arc::new(PrefixStore::new(store, root))))
+    // Empty counts as unset, as an environment variable cannot unset it.
+    // The client checks an endpoint only once it signs, so a bad one would
+    // fail every signed URL instead of startup. It appends the bucket and key
+    // as text, so a query or fragment would swallow them and credentials
+    // would show in every URL.
+    let public_endpoint = config
+        .public_endpoint
+        .as_deref()
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(|endpoint| {
+            // `Url::parse` silently strips leading/trailing whitespace and
+            // control characters, so reject them before parsing.
+            if endpoint.trim() != endpoint || endpoint.chars().any(char::is_control) {
+                return Err(Report::new(ObjectError::CONFIG).attach(format!(
+                    "public_endpoint {endpoint:?} must not contain leading/trailing whitespace or \
+                     control characters"
+                )));
+            }
+            let parsed = Url::parse(endpoint)
+                .change_context(ObjectError::CONFIG)
+                .attach_with(|| format!("public_endpoint {endpoint}"))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || !parsed.has_host()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(Report::new(ObjectError::CONFIG).attach(
+                    "public_endpoint must be an http or https URL without a query, fragment, or \
+                     credentials",
+                ));
+            }
+            // Virtual-hosted S3 keeps `S3Endpoint` verbatim and appends
+            // `/<key>`, so strip trailing slashes from the normalized URL.
+            Ok(parsed.as_str().trim_end_matches('/').to_owned())
+        })
+        .transpose()?;
+    let s3 = matches!(
+        ObjectStoreScheme::parse(&url),
+        Ok((ObjectStoreScheme::AmazonS3, _))
+    );
+    let signer: Option<Arc<dyn Signer>> = match (s3, public_endpoint) {
+        (true, public_endpoint) => {
+            let builder = options.into_iter().try_fold(
+                AmazonS3Builder::new().with_url(config.url.clone()),
+                |builder, (key, value)| {
+                    key.parse()
+                        .map(|key| builder.with_config(key, value))
+                        .change_context(ObjectError::CONFIG)
+                },
+            )?;
+            // Signing sends no request, so this client needs only the
+            // endpoint that clients reach. Set as the S3 endpoint, which the
+            // client prefers to `endpoint` and which a URL naming the store,
+            // such as an R2 one, does not override.
+            let builder = match public_endpoint {
+                Some(endpoint) => builder.with_config(AmazonS3ConfigKey::S3Endpoint, endpoint),
+                None => builder,
+            };
+            Some(Arc::new(
+                builder.build().change_context(ObjectError::CONFIG)?,
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(Report::new(ObjectError::CONFIG)
+                .attach("public_endpoint needs an S3 store, the only kind that signs URLs"));
+        }
+        (false, None) => None,
+    };
+    Ok(Store {
+        objects: Arc::new(PrefixStore::new(store, root.clone())),
+        signer,
+        root,
+    })
 }
 
 impl Store {
     pub async fn put(&self, key: &str, bytes: Bytes) -> Result<(), Report<ObjectError>> {
         use object_store::ObjectStoreExt;
-        self.0
+        self.objects
             .put(&Path::from(key), bytes.into())
             .await
             .map_err(report)
@@ -55,7 +141,7 @@ impl Store {
     pub async fn get(&self, key: &str) -> Result<Bytes, Report<ObjectError>> {
         use object_store::ObjectStoreExt;
         let attach = || format!("get {key}");
-        self.0
+        self.objects
             .get(&Path::from(key))
             .await
             .map_err(report)
@@ -65,14 +151,126 @@ impl Store {
             .map_err(report)
             .attach_with(attach)
     }
+
+    pub async fn get_range(
+        &self, key: &str, range: Range<u64>,
+    ) -> Result<Bytes, Report<ObjectError>> {
+        use object_store::ObjectStoreExt;
+        self.objects
+            .get_range(&Path::from(key), range.clone())
+            .await
+            .map_err(report)
+            .attach_with(|| format!("get {key} bytes {range:?}"))
+    }
+
+    /// The object's size, or `None` when it does not exist.
+    pub async fn size(&self, key: &str) -> Result<Option<u64>, Report<ObjectError>> {
+        use object_store::ObjectStoreExt;
+        match self.objects.head(&Path::from(key)).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(report(error)).attach_with(|| format!("head {key}")),
+        }
+    }
+
+    pub async fn delete(&self, key: &str) -> Result<(), Report<ObjectError>> {
+        use object_store::ObjectStoreExt;
+        self.objects
+            .delete(&Path::from(key))
+            .await
+            .map_err(report)
+            .attach_with(|| format!("delete {key}"))
+    }
+
+    pub async fn copy(&self, from: &str, to: &str) -> Result<(), Report<ObjectError>> {
+        use object_store::ObjectStoreExt;
+        self.objects
+            .copy(&Path::from(from), &Path::from(to))
+            .await
+            .map_err(report)
+            .attach_with(|| format!("copy {from} to {to}"))
+    }
+
+    /// Whether [`Self::signed_url`] can sign: only S3 stores do.
+    pub fn signs(&self) -> bool {
+        self.signer.is_some()
+    }
+
+    /// A URL that lets whoever holds it `method` the object at `key` for
+    /// `expires_in`, without credentials.
+    pub async fn signed_url(
+        &self, method: Method, key: &str, expires_in: Duration,
+    ) -> Result<Url, Report<ObjectError>> {
+        let signer = self.signer.as_ref().ok_or_else(|| {
+            Report::new(ObjectError::new(
+                ErrorKind::Internal,
+                "the object store cannot sign URLs; use an S3 store",
+            ))
+        })?;
+        let path = self.root.parts().chain(Path::from(key).parts()).collect();
+        signer
+            .signed_url(method.clone(), &path, expires_in)
+            .await
+            .map_err(report)
+            .attach_with(|| format!("sign {method} {key}"))
+    }
 }
 
 pub(crate) fn report(error: object_store::Error) -> Report<ObjectError> {
     let context = match error {
         object_store::Error::NotFound { .. }
         | object_store::Error::PermissionDenied { .. }
-        | object_store::Error::Unauthenticated { .. } => ObjectError::Rejected,
-        _ => ObjectError::Request,
+        | object_store::Error::Unauthenticated { .. } => ObjectError::REJECTED,
+        _ => ObjectError::REQUEST,
     };
     Report::new(error).change_context(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    fn s3_config(public_endpoint: &str) -> ObjectConfig {
+        ObjectConfig {
+            url: "https://bucket.s3.us-east-1.amazonaws.com".to_owned(),
+            endpoint: None,
+            public_endpoint: Some(public_endpoint.to_owned()),
+            region: Some("us-east-1".to_owned()),
+            access_key_id: Some("test".to_owned()),
+            secret_access_key: Some("test".to_owned()),
+        }
+    }
+
+    // Catches `public_endpoint` passing unnormalized strings or trailing
+    // slashes to virtual-hosted S3 signers, which otherwise fail at sign time
+    // or emit double-slash URLs.
+    #[test]
+    fn public_endpoint_rejects_whitespace_and_trims_trailing_slash() {
+        assert!(
+            open(&s3_config("https://objects.example.com ")).is_err(),
+            "trailing whitespace in public_endpoint must fail startup"
+        );
+        assert!(
+            open(&s3_config("https://objects.example.com\n")).is_err(),
+            "control characters in public_endpoint must fail startup"
+        );
+        let store = open(&s3_config("https://objects.example.com/"))
+            .expect("valid virtual-hosted public_endpoint opens");
+        let signed = store
+            .signed_url(
+                Method::GET,
+                "orgs/alpha/adapter_model.safetensors",
+                Duration::from_secs(60),
+            )
+            .now_or_never()
+            .expect("signing resolves synchronously without I/O")
+            .expect("normalized public_endpoint signs cleanly");
+        assert_eq!(
+            signed.path(),
+            "/orgs/alpha/adapter_model.safetensors",
+            "virtual-hosted signed URL must not contain a double slash"
+        );
+    }
 }

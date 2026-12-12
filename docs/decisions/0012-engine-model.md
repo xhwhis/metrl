@@ -7,10 +7,13 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 
 ## Decision
 
-- An engine package exports `async load(settings, bases, compute) -> Engine`. It gets
-  its `[engine.<name>]` table untouched, the `[[bases]]` entries (`name`, `path`), and
-  the worker's `ComputeThread`, and returns the loaded `Base` for each configured base
-  (revision, arch, tokenizer, limits) with a `Trainer` and a `Sampler`.
+- An engine package exports `async load(settings, bases, compute, cached_adapters) ->
+  Engine`. It gets its `[engine.<name>]` table untouched, the `[[bases]]` entries
+  (`name`, `path`), the worker's `ComputeThread`, and how many adapters its sampler
+  keeps loaded, and returns the loaded `Base` for each configured base
+  (revision, arch, tokenizer, limits, and `lora_modules`, the input and output sizes of
+  each module an adapter adapts by its PEFT path, against which servers check uploaded
+  adapters) with a `Trainer` and a `Sampler`.
 - `Trainer` and `Sampler` are async Protocols whose methods follow Tinker names:
   `create_model`, `forward`, `forward_backward`, `optim_step`,
   `save_weights_for_sampler`, and `sample`. Every call carries `model_id`.
@@ -20,10 +23,13 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
   names and layout only the engine knows. `load_state` takes one back for the same
   base, with or without the optimizer, and drops gradients pending a step. The worker
   stores it as `weights.safetensors` and `optimizer.safetensors`; samplers never read
-  it.
+  it. `load_adapter` takes back `AdapterWeights` that `save_weights_for_sampler`
+  returned, or one uploaded in that layout, as the model's weights with a fresh
+  optimizer.
 - Blocking compute runs on the one `ComputeThread` per worker via
-  `await compute.run(fn)`, in submission order. A cancelled await leaves the call
-  running to the end, so engine state never sees half a call.
+  `await compute.run(fn)`, in submission order. A cancelled await leaves a running
+  call running to the end and drops one still queued, so engine state never sees half
+  a call. The worker never cancels an engine call, so only a closing loop does this.
 - Engines exchange tensors and metadata only: `save_weights_for_sampler` returns
   `AdapterWeights` (rank, alpha, target modules, and `TensorData` by PEFT name), and the
   worker's Rust runtime encodes and stores them; `sample` gets an `Adapter` whose
@@ -45,6 +51,10 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 - All engines in one package: every worker installs every ML stack.
 - Starting with a real engine only: fast deterministic E2E and chaos tests need a mock.
 - Rust parsing engine settings: every engine option would need a Rust field.
+- A call context with request id, seq, deadline, and `cancelled()`: a call that started
+  runs to the end, so an engine has nothing to cut short, and ids would invite engines
+  to key state on them instead of on `model_id`. The `Context` carries only the trace,
+  for `ctx.span` (decision 0016).
 
 ## Consequences
 

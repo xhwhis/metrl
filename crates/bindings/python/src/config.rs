@@ -39,6 +39,12 @@ impl Config {
         Ok(dict)
     }
 
+    /// Adapters the sampler keeps loaded, least recently used evicted first.
+    #[getter]
+    fn cached_adapters(&self) -> usize {
+        self.0.cached_adapters.get()
+    }
+
     /// The `[[bases]]` entries, in file order.
     #[getter]
     fn bases(&self) -> Vec<BaseConfig> {

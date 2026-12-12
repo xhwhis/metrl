@@ -49,9 +49,10 @@ class _Example:
 
 
 class Trainer:
-    """LoRA on the attention and MLP linears, trained with AdamW. Supports
-    `cross_entropy` and `importance_sampling`; each loss is a sum over tokens,
-    and gradients add up over `forward_backward` calls until `optim_step`."""
+    """LoRA on the attention and MLP linears and the unembedding, trained with
+    AdamW. Supports `cross_entropy` and `importance_sampling`; each loss is a
+    sum over tokens, and gradients add up over `forward_backward` calls until
+    `optim_step`."""
 
     def __init__(self, compute: ComputeThread, bases: dict[str, Loaded]) -> None:
         self._compute = compute
@@ -84,17 +85,24 @@ class Trainer:
             mx.eval(weights)
             self._models[model_id] = _Model(base, rank, weights, _optimizer())
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     async def forward(
         self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
-        return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=False))
+        with ctx.span("compute"):
+            return await self._compute.run(
+                lambda: self._run(model_id, data, loss_fn, backward=False)
+            )
 
     async def forward_backward(
         self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
-        return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=True))
+        with ctx.span("compute"):
+            return await self._compute.run(
+                lambda: self._run(model_id, data, loss_fn, backward=True)
+            )
 
     async def optim_step(
         self, ctx: Context, model_id: str, adam_params: AdamParams
@@ -111,19 +119,27 @@ class Trainer:
             optimizer.betas = [adam_params.beta1, adam_params.beta2]
             optimizer.eps = adam_params.eps
             optimizer.weight_decay = adam_params.weight_decay
-            model.weights = optimizer.apply_gradients(gradients, model.weights)
-            mx.eval(model.weights, optimizer.state)
+            saved_state = _snapshot(optimizer.state)
+            try:
+                weights = optimizer.apply_gradients(gradients, model.weights)
+                mx.eval(weights, optimizer.state)
+            except Exception:
+                optimizer.state = saved_state
+                raise
+            model.weights = weights
             model.pending = None
             return {}
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def save_weights_for_sampler(self, ctx: Context, model_id: str) -> AdapterWeights:
         def run() -> AdapterWeights:
             model = self._models[model_id]
             return lora.to_weights(_deltas(model, model.weights), model.rank)
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def save_state(self, ctx: Context, model_id: str) -> TrainingState:
         """Weights as `{path}.a` and `{path}.b`; the optimizer as `step` and,
@@ -147,7 +163,8 @@ class Trainer:
             }
             return TrainingState(weights=weights, optimizer=optimizer)
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def load_state(self, ctx: Context, model_id: str, state: TrainingState) -> None:
         def run() -> None:
@@ -177,7 +194,30 @@ class Trainer:
             mx.eval(weights, optimizer.state)
             model.weights, model.optimizer, model.pending = weights, optimizer, None
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
+
+    async def load_adapter(self, ctx: Context, model_id: str, weights: AdapterWeights) -> None:
+        def run() -> None:
+            model = self._models[model_id]
+            if weights.rank != model.rank:
+                raise ValueError(f"the adapter has rank {weights.rank}, not {model.rank}")
+            # The binding builds the tensors anew on every read.
+            tensors = weights.tensors
+            deltas = lora.from_weights(model.base.layers, weights.rank, weights.alpha, tensors)
+            if deltas.keys() != model.base.layers.keys() or len(tensors) != 2 * len(deltas):
+                raise ValueError("the adapter must adapt exactly the layers this trainer trains")
+            # The trainer scales by ALPHA / rank and the adapter by alpha /
+            # rank, at the same rank.
+            rescale = weights.alpha / lora.ALPHA
+            loaded = {
+                path: {"a": delta.a, "b": delta.b * rescale} for path, delta in deltas.items()
+            }
+            mx.eval(loaded)
+            model.weights, model.optimizer, model.pending = loaded, _optimizer(), None
+
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     async def delete_model(self, ctx: Context, model_id: str) -> None:
         def run() -> None:
@@ -191,7 +231,8 @@ class Trainer:
             if model is not None:
                 lora.install(model.base.layers, {})
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     def _run(
         self, model_id: str, data: list[Datum], loss_fn: str, *, backward: bool
@@ -224,6 +265,14 @@ class Trainer:
 
 def _optimizer() -> optim.AdamW:
     return optim.AdamW(learning_rate=0.0, bias_correction=True)
+
+
+def _snapshot(tree: dict[str, object]) -> dict[str, object]:
+    """Shallow container copy of an optimizer state tree, sharing immutable
+    arrays so a failed `mx.eval` can restore the pre-step state."""
+    return {
+        key: _snapshot(value) if isinstance(value, dict) else value for key, value in tree.items()
+    }
 
 
 def _optimizer_state(

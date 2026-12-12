@@ -1,7 +1,7 @@
 -- Creates a sampling session unless its session already has one at the seq,
--- the session ended, or the org already holds `$11` on live sessions.
--- Sampling sessions created at once may pass the limit together. Returns
--- whether the session is the org's and live.
+-- the session ended, or the org already holds `$11` on live sessions. Callers
+-- hold `lock_org_quota` so concurrent creates serialize against the limit.
+-- Returns whether the session is the org's and live.
 WITH session AS (
     -- Key share lock keeps a concurrent sweep from deleting the session before
     -- the insert's foreign-key check runs.

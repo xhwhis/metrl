@@ -2,7 +2,7 @@ CREATE TABLE orgs (
     -- Object keys start with `orgs/{id}/`, so an id must not reach outside its
     -- prefix.
     id text PRIMARY KEY CHECK (id ~ '^[A-Za-z0-9_-]+$'),
-    -- Named checkpoints may hold this many bytes before saves fail; NULL has
+    -- Live checkpoints may hold this many bytes before saves fail; NULL has
     -- no limit.
     max_storage_bytes bigint CHECK (max_storage_bytes >= 0),
     -- The org's share of each worker's engine calls while orgs wait for them.
@@ -25,10 +25,14 @@ CREATE TABLE api_keys (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Registered workers. Each worker re-registers every 10s, extending
+-- `alive_until`, and unregisters on shutdown, so a row whose `alive_until`
+-- passed belongs to a worker that is gone. Shared across orgs.
 CREATE TABLE workers (
     id uuid PRIMARY KEY,
     addr text NOT NULL,
     bases jsonb NOT NULL,
+    alive_until timestamptz NOT NULL,
     registered_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -65,14 +69,20 @@ CREATE TABLE models (
     tokenizer_id text NOT NULL,
     lora_rank integer NOT NULL CHECK (lora_rank > 0),
     seed bigint NOT NULL,
-    -- The training checkpoint a model created by `load_weights` starts from:
-    -- the path the request named, and the files it named then.
+    -- The checkpoint a model created by `load_weights` starts from: the path
+    -- the request named, the files it named then, whether they are an adapter
+    -- rather than a training state, and whether its optimizer state loads,
+    -- which only a training state holds. A finished upload's model names its
+    -- own checkpoint.
     source_path text,
     source_prefix text,
+    source_adapter boolean,
     source_optimizer boolean,
     CHECK (
         (source_path IS NULL) = (source_prefix IS NULL)
+        AND (source_path IS NULL) = (source_adapter IS NULL)
         AND (source_path IS NULL) = (source_optimizer IS NULL)
+        AND NOT (source_adapter AND source_optimizer)
     ),
     -- Lease and fencing state, renewed every few seconds, so `models` is not
     -- published.
@@ -112,6 +122,32 @@ CREATE TABLE tasks (
     FOREIGN KEY (model_id, org_id) REFERENCES models (id, org_id)
 );
 
+-- Each time an owner sent a task to a trainer, which `metrl-server task
+-- attempts` prints. A row without `ended_at` is one whose owner stopped waiting
+-- for the trainer: it crashed, lost the model, or ended it. A trainer that
+-- rebuilds a model replays applied tasks without attempts. Sweeps delete them
+-- with their task. Servers never read them, so they are not published.
+CREATE TABLE task_attempts (
+    model_id text NOT NULL,
+    seq bigint NOT NULL,
+    FOREIGN KEY (model_id, seq) REFERENCES tasks (model_id, seq) ON DELETE CASCADE,
+    id bigint GENERATED ALWAYS AS IDENTITY,
+    PRIMARY KEY (model_id, seq, id),
+    org_id text NOT NULL REFERENCES orgs (id),
+    FOREIGN KEY (model_id, org_id) REFERENCES models (id, org_id),
+    -- The owner's.
+    generation bigint NOT NULL CHECK (generation > 0),
+    worker_id uuid NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    ended_at timestamptz,
+    -- What the trainer answered: `done` with an outcome, `failed` with a
+    -- failure, or `error` when the call failed, with its status in `error`.
+    result text CHECK (result IN ('done', 'failed', 'error')),
+    error text,
+    CHECK ((ended_at IS NULL) = (result IS NULL)),
+    CHECK ((result IS NOT DISTINCT FROM 'error') = (error IS NOT NULL))
+);
+
 CREATE TABLE checkpoints (
     -- The request id of the save that wrote it. An unnamed save's id is also
     -- the sampling session id it answers with.
@@ -119,10 +155,12 @@ CREATE TABLE checkpoints (
     org_id text NOT NULL REFERENCES orgs (id),
     model_id text NOT NULL,
     FOREIGN KEY (model_id, org_id) REFERENCES models (id, org_id),
-    seq bigint NOT NULL CHECK (seq > 0),
+    -- 0 for an upload's, which no task saved.
+    seq bigint NOT NULL CHECK (seq >= 0),
     -- `training` holds the trainer's state for `load_weights`; `sampler`
-    -- holds an adapter that samplers load.
-    kind text NOT NULL CHECK (kind IN ('training', 'sampler')),
+    -- holds an adapter that samplers load; `external` holds an adapter that
+    -- clients download, exported or uploaded. `load_weights` reads every kind.
+    kind text NOT NULL CHECK (kind IN ('training', 'sampler', 'external')),
     -- NULL for an unnamed save; NULLs never conflict.
     name text,
     UNIQUE (model_id, kind, name),
@@ -136,12 +174,47 @@ CREATE TABLE checkpoints (
     base_revision text NOT NULL,
     lora_rank integer NOT NULL CHECK (lora_rank > 0),
     size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
-    -- NULL never expires.
+    -- NULL never expires. Unnamed saves always expire within 24h.
     ttl_seconds bigint CHECK (ttl_seconds >= 3600),
     expires_at timestamptz,
+    CHECK (
+        name IS NOT NULL
+        OR (ttl_seconds IS NOT NULL AND ttl_seconds <= 86400 AND expires_at IS NOT NULL)
+    ),
     user_metadata jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Object prefixes of deleted, overwritten, or expired checkpoints and finished
+-- uploads, kept for `sweep.grace` so a load, sampling session, download, or
+-- concurrent finish that resolved them just before still finds their files
+-- while its own row commits. Only sweeps read and delete them, so they are not
+-- published.
+CREATE TABLE retired_prefixes (
+    prefix text PRIMARY KEY,
+    org_id text NOT NULL REFERENCES orgs (id),
+    retired_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX retired_prefixes_retired_at ON retired_prefixes (retired_at);
+
+-- External weights uploads that clients put files for and have not finished.
+-- Finishing one deletes its row in the statement that creates its model and
+-- checkpoint. Sweeps delete expired rows, and then the files no row names.
+-- Servers read uploads from Postgres, so they are not published.
+CREATE TABLE uploads (
+    id uuid PRIMARY KEY,
+    org_id text NOT NULL REFERENCES orgs (id),
+    base text NOT NULL,
+    lora_rank integer NOT NULL CHECK (lora_rank > 0),
+    -- Object key prefix the client puts the files under, ending in `/`.
+    prefix text NOT NULL,
+    -- When the signed URLs to put the files expire.
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX uploads_org_expires ON uploads (org_id, expires_at);
 
 -- Training states an owner saves on its own every few optimizer steps, so a
 -- model whose trainer is gone resumes from one instead of replaying its whole
@@ -203,7 +276,16 @@ CREATE TABLE samplers (
 -- Counts an org's sampling sessions for its limit.
 CREATE INDEX samplers_org_id ON samplers (org_id);
 
+-- Storage checks sum an org's checkpoints.
+CREATE INDEX checkpoints_org_id ON checkpoints (org_id);
+
 -- Counts an org's models for its limit.
 CREATE INDEX models_org_id ON models (org_id, session_id);
+
+-- Lease renewals and retention scans touch only models still active or waiting
+-- for their trainer to drop state, so ended models kept for checkpoints do not
+-- slow them down.
+CREATE INDEX models_active ON models (id)
+WHERE ended_at IS NULL OR worker_id IS NOT NULL;
 
 CREATE PUBLICATION metrl FOR TABLE orgs, api_keys, workers, servers, tasks, checkpoints;

@@ -18,19 +18,26 @@ error-stack = { workspace = true }
 fail = { workspace = true }
 metrics = { workspace = true }
 metrl-config = { workspace = true }
+metrl-error = { workspace = true }
 metrl-object = { workspace = true }
 metrl-proto = { workspace = true }
 metrl-telemetry = { workspace = true }
 metrl-types = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }
+safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
+tonic-health = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+shuttle = { workspace = true }
+shuttle-tokio = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

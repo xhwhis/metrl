@@ -1,12 +1,26 @@
+use metrl_error::ErrorKind;
+
 #[derive(Debug, thiserror::Error)]
-pub enum ObjectError {
-    #[error("invalid object store configuration")]
-    Config,
-    /// A transport or server failure; the same request may succeed later.
-    #[error("object store request failed")]
-    Request,
+#[error("{message}")]
+pub struct ObjectError {
+    pub kind: ErrorKind,
+    message: &'static str,
+}
+
+impl ObjectError {
+    pub(crate) const CONFIG: Self = Self::new(
+        ErrorKind::InvalidArgument,
+        "invalid object store configuration",
+    );
     /// The object is missing or access is denied; repeating the request
     /// cannot succeed until the deployment changes.
-    #[error("object store rejected the request")]
-    Rejected,
+    pub(crate) const REJECTED: Self =
+        Self::new(ErrorKind::Internal, "object store rejected the request");
+    /// A transport or server failure; the same request may succeed later.
+    pub(crate) const REQUEST: Self =
+        Self::new(ErrorKind::Unavailable, "object store request failed");
+
+    pub const fn new(kind: ErrorKind, message: &'static str) -> Self {
+        Self { kind, message }
+    }
 }

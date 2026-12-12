@@ -16,9 +16,6 @@ from mlx_lm.models.cache import KVCache
 
 import mlx.core as mx
 
-# Adapters a sampler keeps loaded.
-ADAPTERS = 8
-
 
 class Sampler:
     """Decodes every sample of a request as one batch over the prompt's shared
@@ -26,10 +23,15 @@ class Sampler:
     end-of-sequence tokens; stop strings end it once the decoded completion
     contains one. The stopping token is part of the completion."""
 
-    def __init__(self, compute: ComputeThread, bases: dict[str, Loaded]) -> None:
+    def __init__(
+        self, compute: ComputeThread, bases: dict[str, Loaded], cached_adapters: int
+    ) -> None:
         self._compute = compute
         self._bases = bases
-        self._adapters = AdapterCache[dict[str, lora.Delta]](ADAPTERS)
+        self._adapters = AdapterCache[dict[str, lora.Delta]](cached_adapters)
+
+    def has_adapter(self, key: str) -> bool:
+        return key in self._adapters
 
     async def sample(
         self,
@@ -76,7 +78,9 @@ class Sampler:
             weights = await adapter.load()
 
             def convert() -> dict[str, lora.Delta]:
-                deltas = lora.from_weights(base.layers, weights)
+                deltas = lora.from_weights(
+                    base.layers, weights.rank, weights.alpha, weights.tensors
+                )
                 mx.eval([(delta.a, delta.b) for delta in deltas.values()])
                 return deltas
 

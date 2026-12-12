@@ -9,13 +9,27 @@ service ServerService {
   rpc Unregister(UnregisterRequest) returns (UnregisterResponse);
 }
 
+// A model whose trainer state a worker holds, with the generation that bound
+// it.
+message HeldModel {
+  string model_id = 1;
+  uint64 generation = 2;
+}
+
 message RegisterRequest {
   string worker_id = 1;
   // Address servers dial, as host:port.
   string addr = 2;
+  // Models this worker holds trainer state for. The server returns the ones
+  // that no longer belong to this worker so it can drop orphaned state.
+  repeated HeldModel held_models = 3;
 }
 
-message RegisterResponse {}
+message RegisterResponse {
+  // Models from `held_models` that this worker must drop unless a newer
+  // generation has bound them since.
+  repeated HeldModel release_models = 1;
+}
 
 message UnregisterRequest {
   string worker_id = 1;

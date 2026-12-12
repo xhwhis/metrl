@@ -12,6 +12,7 @@ axum = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
 metrics = { workspace = true }
+metrl-error = { workspace = true }
 metrl-proto = { workspace = true }
 metrl-server = { workspace = true }
 metrl-telemetry = { workspace = true }

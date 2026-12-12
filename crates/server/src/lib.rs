@@ -2,6 +2,7 @@
 
 mod checkpoint;
 mod error;
+mod external;
 mod model;
 mod observe;
 mod peer;
@@ -12,11 +13,12 @@ mod sweep;
 mod training;
 
 pub use error::ServerError;
+pub use external::{SignedUrls, Started};
 pub use model::own_models;
 pub use observe::observe;
-pub use peer::{join, peer_service, stay};
+pub use peer::{join, stay};
 pub use registry::{Registration, Workers, registration};
-pub use sampling::{SampleResult, SamplerRecord, Sampling};
+pub use sampling::{SampleResult, SamplerRecord, Sampling, peer_service};
 pub use session::Sessions;
 pub use sweep::sweep;
 pub use training::{NewModel, Training, TrainingResult, WeightsInfo};

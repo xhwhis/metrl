@@ -17,7 +17,7 @@ pub const REQUEST_BODY_BYTES: &str = "metrl_request_body_bytes";
 // Tasks. Counted on the server that took the request; timed on the model
 // owner that recorded the task's outcome.
 /// Counter. `kind` is the task input (`forward_backward`, `optim_step`,
-/// `save_weights_for_sampler`, `save_weights`, `load_weights`).
+/// `save_weights_for_sampler`, `save_weights`, `save_weights_external`).
 pub const TASKS_SUBMITTED_TOTAL: &str = "metrl_tasks_submitted_total";
 /// Histogram, seconds, from a task entering the log to its dispatch by the
 /// owner that recorded its outcome; a task taken over also waited through the
@@ -39,9 +39,10 @@ pub const AUTO_CHECKPOINTS_TOTAL: &str = "metrl_auto_checkpoints_total";
 /// them.
 pub const MODELS_OWNED: &str = "metrl_models_owned";
 /// Counter of model generations this server acquired. `kind` is `new` for a
-/// model's first owner, `takeover` for a model it took from another owner,
-/// handed over or lapsed. An actor restarted at a generation this server
-/// already ran is not counted.
+/// model's first owner, `takeover` for any later generation: taking a model
+/// from another owner, handed over or lapsed, or re-acquiring it after this
+/// server fenced itself. An actor restarted at a generation this server already
+/// ran is not counted.
 pub const LEASES_ACQUIRED_TOTAL: &str = "metrl_leases_acquired_total";
 /// Histogram, seconds, of one lease-renewal round. `status` is `ok`,
 /// `failed`, or `timeout`.
@@ -63,8 +64,7 @@ pub const CDC_BACKLOG_BYTES: &str = "metrl_cdc_backlog_bytes";
 // Sampling, on the server.
 /// Gauge of samples this server holds whose result is still pending.
 pub const SAMPLES_INFLIGHT: &str = "metrl_samples_inflight";
-/// Gauge, bytes, of the samples this server holds in memory: their prompts,
-/// stop sequences, and results.
+/// Gauge, bytes, of the sample results this server holds in memory.
 pub const SAMPLES_HELD_BYTES: &str = "metrl_samples_held_bytes";
 /// Histogram, seconds, from taking a sample to its result. `status` is
 /// `complete` or `failed`.
@@ -77,7 +77,8 @@ pub const PEER_READS_TOTAL: &str = "metrl_peer_reads_total";
 // Admission, on the server.
 /// Counter of requests answered 429. `kind` is the limit that was hit:
 /// `max_sessions`, `max_models`, `max_pending_per_model`, `max_samplers`,
-/// `sample_results` (this server's held samples), or `max_sampling_inflight`.
+/// `max_uploads`, `sample_results` (this server's held samples), or
+/// `max_sampling_inflight`.
 pub const ADMISSION_REJECTED_TOTAL: &str = "metrl_admission_rejected_total";
 
 // Worker gate and engine calls.
@@ -96,6 +97,14 @@ pub const ENGINE_CALL_DURATION_SECONDS: &str = "metrl_engine_call_duration_secon
 /// a call is binding or releasing. A failed replay or cleanup may leave engine
 /// state without a slot until `Release` runs.
 pub const TRAINER_MODELS: &str = "metrl_trainer_models";
+/// Counter of adapters a sampler downloaded and decoded, on a miss in its
+/// cache of `cached_adapters`; one load serves the samples waiting for it.
+/// `status` is `ok` or `error`.
+pub const ADAPTER_LOADS_TOTAL: &str = "metrl_adapter_loads_total";
+/// Counter of registration attempts a worker made. `status` is `ok`,
+/// `rejected` (the server refused the worker, such as a conflicting base), or
+/// `error` (unreachable, timed out, or another failure).
+pub const WORKER_REGISTRATIONS_TOTAL: &str = "metrl_worker_registrations_total";
 
 // Tokio runtime, on both the server and the worker.
 /// Gauge of tokio runtime worker threads.
@@ -119,7 +128,7 @@ pub fn zero_server_counters() {
         "optim_step",
         "save_weights_for_sampler",
         "save_weights",
-        "load_weights",
+        "save_weights_external",
     ] {
         metrics::counter!(TASKS_SUBMITTED_TOTAL, "kind" => kind).increment(0);
         for status in ["done", "failed"] {
@@ -141,6 +150,7 @@ pub fn zero_server_counters() {
         "max_models",
         "max_pending_per_model",
         "max_samplers",
+        "max_uploads",
         "sample_results",
         "max_sampling_inflight",
     ] {
@@ -148,6 +158,17 @@ pub fn zero_server_counters() {
     }
     for status in ["ok", "not_found", "gone", "error"] {
         metrics::counter!(PEER_READS_TOTAL, "status" => status).increment(0);
+    }
+}
+
+/// Exports the worker's counters at 0, as [`zero_server_counters`] does the
+/// server's.
+pub fn zero_worker_counters() {
+    for status in ["ok", "error"] {
+        metrics::counter!(ADAPTER_LOADS_TOTAL, "status" => status).increment(0);
+    }
+    for status in ["ok", "rejected", "error"] {
+        metrics::counter!(WORKER_REGISTRATIONS_TOTAL, "status" => status).increment(0);
     }
 }
 
@@ -159,6 +180,7 @@ pub fn task_kind(input: &metrl_types::TaskInput) -> &'static str {
         TaskInput::OptimStep(_) => "optim_step",
         TaskInput::SaveWeightsForSampler { .. } => "save_weights_for_sampler",
         TaskInput::SaveWeights { .. } => "save_weights",
-        TaskInput::LoadWeights { .. } => "load_weights",
+        TaskInput::SaveWeightsExternal { .. } => "save_weights_external",
+        TaskInput::Missing => "missing",
     }
 }

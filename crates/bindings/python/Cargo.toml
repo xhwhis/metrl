@@ -18,6 +18,7 @@ failpoints = ["metrl-worker/failpoints"]
 bytes = { workspace = true }
 error-stack = { workspace = true }
 metrl-config = { workspace = true }
+metrl-error = { workspace = true }
 metrl-proto = { workspace = true }
 metrl-telemetry = { workspace = true }
 metrl-types = { workspace = true }

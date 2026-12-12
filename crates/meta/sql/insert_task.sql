@@ -18,8 +18,8 @@ WITH model AS (
     FOR KEY SHARE
 ),
 appended AS (
-    INSERT INTO tasks (model_id, seq, request_id, org_id, input, created_at, trace_ctx)
-    SELECT $1::text, $2::bigint, $3::uuid, $4::text, $5::jsonb, $6::timestamptz, $7::text
+    INSERT INTO tasks (model_id, seq, request_id, org_id, input, trace_ctx)
+    SELECT $1::text, $2::bigint, $3::uuid, $4::text, $5::jsonb, $6::text
     FROM model
     WHERE NOT ended AND applied < $2
     ON CONFLICT (model_id, seq) DO NOTHING

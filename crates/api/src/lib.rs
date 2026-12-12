@@ -1,6 +1,7 @@
 //! Tinker-compatible HTTP API.
 
 mod error;
+mod external;
 mod extract;
 mod futures;
 mod sampling;

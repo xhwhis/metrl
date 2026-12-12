@@ -12,14 +12,14 @@ use crate::Sampling;
 const INTERVAL: Duration = Duration::from_secs(5);
 
 /// Reports the view's CDC lag and staleness and the samples this server holds
-/// every [`INTERVAL`] until `shutdown`. Lag grows between heartbeats with no
+/// every [`INTERVAL`] until `stop`. Lag grows between heartbeats with no
 /// code running, and samples finish and expire without a request, so a timer
 /// reads them.
-pub async fn observe(view: View, sampling: Sampling, shutdown: CancellationToken) {
+pub async fn observe(view: View, sampling: Sampling, stop: CancellationToken) {
     let mut ticks = tokio::time::interval(INTERVAL);
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => break,
+            () = stop.cancelled() => break,
             _ = ticks.tick() => {}
         }
         if let Some(lag) = view.lag() {

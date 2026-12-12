@@ -24,7 +24,10 @@ MAX_LORA_RANK = 64
 
 
 async def load(
-    settings: Mapping[str, object], bases: Sequence[BaseConfig], compute: ComputeThread
+    settings: Mapping[str, object],
+    bases: Sequence[BaseConfig],
+    compute: ComputeThread,
+    cached_adapters: int,
 ) -> Engine:
     """Takes no settings. Loads each base from a local directory, or from the
     Hugging Face repository `path` (or `name`) names, once for both roles."""
@@ -34,7 +37,7 @@ async def load(
     return Engine(
         bases=[base.described for base in loaded.values()],
         trainer=Trainer(compute, loaded),
-        sampler=Sampler(compute, loaded),
+        sampler=Sampler(compute, loaded, cached_adapters),
     )
 
 
@@ -52,10 +55,11 @@ def _load(config: BaseConfig) -> Loaded:
     for name, parameter in cast(list[tuple[str, mx.array]], tree_flatten(model.parameters())):
         digest.update(f"{name}:{parameter.dtype}:{parameter.shape}".encode())
         digest.update(memoryview(parameter))
+    layers = lora.wrap(model)
     return Loaded(
         model=cast(LanguageModel, model),
         tokenizer=tokenizer,
-        layers=lora.wrap(model),
+        layers=layers,
         vocab=model_config["vocab_size"],
         eos=frozenset(tokenizer.eos_token_ids),
         described=Base(
@@ -64,7 +68,10 @@ def _load(config: BaseConfig) -> Loaded:
             arch=model_config["model_type"],
             # A local directory means nothing to clients, so they get the name.
             tokenizer_id=config.name if local else source,
-            max_context_length=model_config.get("max_position_embeddings", 4096),
+            max_context_length=model_config.get("max_position_embeddings") or 4096,
             max_lora_rank=MAX_LORA_RANK,
+            lora_modules={
+                path: [layer.input_dims, layer.output_dims] for path, layer in layers.items()
+            },
         ),
     )

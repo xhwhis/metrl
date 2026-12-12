@@ -24,12 +24,25 @@ pub(crate) struct CreateModel {
 }
 
 #[derive(Deserialize)]
-struct LoraConfig {
-    rank: u32,
+pub(crate) struct LoraConfig {
+    pub(crate) rank: u32,
     seed: Option<u64>,
     train_unembed: Option<bool>,
     train_mlp: Option<bool>,
     train_attn: Option<bool>,
+}
+
+impl LoraConfig {
+    /// The trainer adapts every layer; a narrower adapter cannot be trained
+    /// or loaded as given.
+    pub(crate) fn check_layers(&self) -> Result<(), Report<ServerError>> {
+        if [self.train_unembed, self.train_mlp, self.train_attn].contains(&Some(false)) {
+            return Err(Report::new(ServerError::invalid(
+                "train_unembed, train_mlp, and train_attn must be true",
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,22 +56,16 @@ pub(crate) async fn create_model(
     ApiJson(request): ApiJson<CreateModel>,
 ) -> Result<Json<Value>, ApiError> {
     let lora = request.lora_config.ok_or_else(|| {
-        Report::new(ServerError::Invalid(
+        Report::new(ServerError::invalid(
             "lora_config is required; full fine-tuning is not implemented",
         ))
     })?;
-    // The trainer adapts every layer; a narrower request cannot run as given.
-    if [lora.train_unembed, lora.train_mlp, lora.train_attn].contains(&Some(false)) {
-        return Err(Report::new(ServerError::Invalid(
-            "train_unembed, train_mlp, and train_attn must be true",
-        ))
-        .into());
-    }
+    lora.check_layers()?;
     if request
         .optimizer_config
         .is_some_and(|optimizer| optimizer.kind != "adamw")
     {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "only the adamw optimizer is supported",
         ))
         .into());
@@ -107,15 +114,16 @@ pub(crate) async fn forward_backward(
     Org(org): Org, State(training): State<Training>, body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     use prost::Message;
-    let request = crate::tinker_public::ForwardBackwardRequest::decode(body).change_context(
-        ServerError::Invalid("body is not a Tinker ForwardBackwardRequest"),
-    )?;
+    let request =
+        crate::tinker_public::ForwardBackwardRequest::decode(body).change_context_lazy(|| {
+            ServerError::invalid("body is not a Tinker ForwardBackwardRequest")
+        })?;
     let model: ModelId = request
         .model_id
         .parse()
-        .change_context(ServerError::Invalid("model_id is not a model id"))?;
+        .change_context_lazy(|| ServerError::invalid("model_id is not a model id"))?;
     let seq = u64::try_from(request.seq_id)
-        .change_context(ServerError::Invalid("seq_id must be at least 1"))?;
+        .change_context_lazy(|| ServerError::invalid("seq_id must be at least 1"))?;
     // Re-encoded so that a retry compares equal however its client ordered
     // the maps.
     let input = Bytes::from(request.encode_to_vec());
@@ -142,13 +150,13 @@ pub(crate) async fn optim_step(
     Org(org): Org, State(training): State<Training>, ApiJson(request): ApiJson<OptimStep>,
 ) -> Result<Json<Value>, ApiError> {
     let params = request.adam_params.ok_or_else(|| {
-        Report::new(ServerError::Invalid(
+        Report::new(ServerError::invalid(
             "adam_params is required; other optimizers are not supported",
         ))
     })?;
     let seq = request
         .seq_id
-        .ok_or_else(|| Report::new(ServerError::Invalid("seq_id is required")))?;
+        .ok_or_else(|| Report::new(ServerError::invalid("seq_id is required")))?;
     let id = training
         .submit(
             &org,
@@ -192,21 +200,27 @@ pub(crate) async fn save_weights_for_sampler(
         Some("inflight") => true,
         Some(_) => {
             return Err(
-                Report::new(ServerError::Invalid("kind must be snapshot or inflight")).into(),
+                Report::new(ServerError::invalid("kind must be snapshot or inflight")).into(),
             );
         }
     };
     if inflight && request.path.is_some() {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "inflight saves are unnamed; set sampling_session_seq_id instead of path",
+        ))
+        .into());
+    }
+    if inflight && request.ttl_seconds.is_some() {
+        return Err(Report::new(ServerError::invalid(
+            "inflight saves may not set ttl_seconds",
         ))
         .into());
     }
     let seq = request
         .seq_id
-        .ok_or_else(|| Report::new(ServerError::Invalid("seq_id is required")))?;
+        .ok_or_else(|| Report::new(ServerError::invalid("seq_id is required")))?;
     if request.path.is_some() == request.sampling_session_seq_id.is_some() {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "exactly one of path and sampling_session_seq_id must be set",
         ))
         .into());
@@ -214,12 +228,14 @@ pub(crate) async fn save_weights_for_sampler(
     if let Some(name) = &request.path {
         check_name(name)?;
     }
-    check_ttl(request.ttl_seconds)?;
     let user_metadata = request.user_metadata.unwrap_or_default();
     check_metadata(&user_metadata)?;
-    let ttl_seconds = match &request.path {
-        Some(_) => request.ttl_seconds,
-        None => request.ttl_seconds.or(Some(UNNAMED_TTL_SECONDS)),
+    let ttl_seconds = if request.path.is_some() {
+        check_ttl(request.ttl_seconds)?;
+        request.ttl_seconds
+    } else {
+        check_unnamed_ttl(request.ttl_seconds)?;
+        request.ttl_seconds.or(Some(UNNAMED_TTL_SECONDS))
     };
     let input = TaskInput::SaveWeightsForSampler {
         name: request.path,
@@ -237,28 +253,34 @@ pub(crate) async fn save_weights_for_sampler(
 }
 
 /// A save's name and `user_metadata` live in its task's input and in its
-/// checkpoint row, and a load's name in its task's input. A row Postgres
-/// moves out of line, past about 2 KB, streams those columns as unchanged
-/// when its outcome is recorded, which the view cannot apply, so every server
-/// would rescan. At these limits an input stays under 1 KB of jsonb even
-/// uncompressed; many tiny metadata pairs take the most, about 1.65 bytes per
-/// byte of JSON.
+/// checkpoint row. A row Postgres moves out of line, past about 2 KB, streams
+/// those columns as unchanged when its outcome is recorded, which the view
+/// cannot apply, so every server would rescan. At these limits an input stays
+/// under 1 KB of jsonb even uncompressed; many tiny metadata pairs take the
+/// most, about 1.65 bytes per byte of JSON.
 const MAX_NAME_BYTES: usize = 128;
 const MAX_METADATA_BYTES: usize = 512;
 
-/// A checkpoint's name ends its `tinker://` path, so it cannot hold a `/`.
+/// A checkpoint's name ends its `tinker://` path, so it cannot hold a `/`,
+/// and it is a segment of URL paths such as a `DELETE`'s, which clients
+/// normalize `.` and `..` out of.
 fn check_name(name: &str) -> Result<(), Report<ServerError>> {
     let valid = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !valid {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "path may only hold ASCII letters, digits, '-', '_', and '.'",
         )));
     }
+    if matches!(name, "." | "..") {
+        return Err(Report::new(ServerError::invalid(
+            "path may not be '.' or '..'",
+        )));
+    }
     if name.len() > MAX_NAME_BYTES {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "path may hold at most 128 bytes",
         )));
     }
@@ -270,7 +292,7 @@ fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<(), Report<Serv
         .expect("a map of strings always serializes")
         .len();
     if bytes > MAX_METADATA_BYTES {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "user_metadata may hold at most 512 bytes of JSON",
         ))
         .attach(format!("{bytes} bytes")));
@@ -281,8 +303,19 @@ fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<(), Report<Serv
 /// Below the table's check, a ttl would fail the commit forever.
 fn check_ttl(ttl_seconds: Option<u64>) -> Result<(), Report<ServerError>> {
     if ttl_seconds.is_some_and(|ttl| !(3600..=MAX_TTL_SECONDS).contains(&ttl)) {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "ttl_seconds must be between 3600 and ten years",
+        )));
+    }
+    Ok(())
+}
+
+/// Unnamed sampler saves cannot be listed or deleted, so their ttl is capped
+/// at the 24h default rather than ten years.
+fn check_unnamed_ttl(ttl_seconds: Option<u64>) -> Result<(), Report<ServerError>> {
+    if ttl_seconds.is_some_and(|ttl| !(3600..=UNNAMED_TTL_SECONDS).contains(&ttl)) {
+        return Err(Report::new(ServerError::invalid(
+            "unnamed save ttl_seconds must be between 3600 and 86400",
         )));
     }
     Ok(())
@@ -305,10 +338,10 @@ pub(crate) async fn save_weights(
 ) -> Result<Json<Value>, ApiError> {
     let seq = request
         .seq_id
-        .ok_or_else(|| Report::new(ServerError::Invalid("seq_id is required")))?;
+        .ok_or_else(|| Report::new(ServerError::invalid("seq_id is required")))?;
     let name = request
         .path
-        .ok_or_else(|| Report::new(ServerError::Invalid("path is required")))?;
+        .ok_or_else(|| Report::new(ServerError::invalid("path is required")))?;
     check_name(&name)?;
     check_ttl(request.ttl_seconds)?;
     let user_metadata = request.user_metadata.unwrap_or_default();
@@ -328,81 +361,88 @@ pub(crate) async fn save_weights(
 }
 
 #[derive(Deserialize)]
-pub(crate) struct LoadWeights {
-    model_id: Option<ModelId>,
+pub(crate) struct SaveWeightsExternal {
+    model_id: ModelId,
     seq_id: Option<u64>,
-    session_id: Option<SessionId>,
-    model_seq_id: Option<u64>,
+    /// The checkpoint's name.
+    path: Option<String>,
+    ttl_seconds: Option<u64>,
+    age_encryption_recipients: Option<Vec<String>>,
+}
+
+/// Exports the model's adapter in PEFT layout, for clients to download.
+pub(crate) async fn save_weights_external(
+    Org(org): Org, State(training): State<Training>, ApiJson(request): ApiJson<SaveWeightsExternal>,
+) -> Result<Json<Value>, ApiError> {
+    if request
+        .age_encryption_recipients
+        .is_some_and(|recipients| !recipients.is_empty())
+    {
+        return Err(Report::new(ServerError::invalid(
+            "age_encryption_recipients is not supported; exports are stored unencrypted",
+        ))
+        .into());
+    }
+    let seq = request
+        .seq_id
+        .ok_or_else(|| Report::new(ServerError::invalid("seq_id is required")))?;
+    let name = request
+        .path
+        .ok_or_else(|| Report::new(ServerError::invalid("path is required")))?;
+    check_name(&name)?;
+    check_ttl(request.ttl_seconds)?;
+    let input = TaskInput::SaveWeightsExternal {
+        name,
+        ttl_seconds: request.ttl_seconds,
+    };
+    let id = training
+        .submit(&org, request.model_id, Seq(seq), input, None)
+        .await?;
+    Ok(Json(
+        json!({"request_id": id, "model_id": request.model_id}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LoadWeights {
+    session_id: SessionId,
+    model_seq_id: u64,
     base_model: Option<String>,
     path: String,
     optimizer: bool,
     optimizer_config: Option<OptimizerConfig>,
-    weights_access_token: Option<String>,
 }
 
-/// Loads a training checkpoint. Addressed by `model_id` and `seq_id`, it is
-/// one of an existing model's tasks; addressed by `session_id` and
-/// `model_seq_id`, it creates the model `{session_id}:train:{model_seq_id}`
-/// from the checkpoint, on its base and rank.
+/// Creates the model `{session_id}:train:{model_seq_id}` from a checkpoint
+/// of any kind, on its base and rank. Only a training checkpoint restores the
+/// optimizer state.
 pub(crate) async fn load_weights(
     Org(org): Org, State(sessions): State<Sessions>, State(training): State<Training>,
     ApiJson(request): ApiJson<LoadWeights>,
 ) -> Result<Json<Value>, ApiError> {
-    if request.weights_access_token.is_some() {
-        return Err(Report::new(ServerError::Invalid(
-            "weights_access_token is not supported; load checkpoints of your own org",
-        ))
-        .into());
-    }
     if request
         .optimizer_config
         .is_some_and(|optimizer| optimizer.kind != "adamw")
     {
-        return Err(Report::new(ServerError::Invalid(
+        return Err(Report::new(ServerError::invalid(
             "only the adamw optimizer is supported",
         ))
         .into());
     }
-    let (request_id, model) = match (
-        request.model_id,
-        request.seq_id,
-        request.session_id,
-        request.model_seq_id,
-    ) {
-        (Some(model), Some(seq), None, None) => {
-            // The load's task input holds the path's name; a longer one than
-            // a save takes names no checkpoint anyway.
-            let name = request.path.rsplit('/').next().unwrap_or_default();
-            if name.len() > MAX_NAME_BYTES {
-                return Err(Report::new(ServerError::Invalid(
-                    "path may name a checkpoint of at most 128 bytes",
-                ))
-                .into());
-            }
-            let id = training
-                .load_weights(&org, model, Seq(seq), &request.path, request.optimizer)
-                .await?;
-            (id, model)
-        }
-        (None, None, Some(session), Some(index)) => {
-            let new = NewModel::Loaded {
-                path: request.path,
-                optimizer: request.optimizer,
-                base: request.base_model,
-            };
-            let id = ModelId { session, index };
-            let model = training.create_model(&org, &sessions, id, new).await?;
-            // The model is created before this returns, so its future is done.
-            (model.request, model.id)
-        }
-        _ => {
-            return Err(Report::new(ServerError::Invalid(
-                "set model_id and seq_id, or session_id and model_seq_id",
-            ))
-            .into());
-        }
+    let new = NewModel::Loaded {
+        path: request.path,
+        optimizer: request.optimizer,
+        base: request.base_model,
     };
-    Ok(Json(json!({"request_id": request_id, "model_id": model})))
+    let id = ModelId {
+        session: request.session_id,
+        index: request.model_seq_id,
+    };
+    let model = training.create_model(&org, &sessions, id, new).await?;
+    // The model is created before this returns, so its future is done.
+    Ok(Json(
+        json!({"request_id": model.request, "model_id": model.id}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -426,6 +466,8 @@ pub(crate) async fn weights_info(
     })))
 }
 
+/// Tinker addresses a checkpoint by its model and the last two segments of
+/// its `tinker://` path.
 #[derive(Deserialize)]
 pub(crate) struct CheckpointPath {
     model_id: ModelId,
@@ -433,17 +475,39 @@ pub(crate) struct CheckpointPath {
     name: String,
 }
 
-/// Tinker addresses a checkpoint by its model and the last two segments of
-/// its `tinker://` path.
+impl CheckpointPath {
+    pub(crate) fn tinker_path(&self) -> String {
+        format!("tinker://{}/{}/{}", self.model_id, self.kind, self.name)
+    }
+}
+
 pub(crate) async fn delete_checkpoint(
     Org(org): Org, State(training): State<Training>, ApiPath(path): ApiPath<CheckpointPath>,
 ) -> Result<StatusCode, ApiError> {
-    let path = format!("tinker://{}/{}/{}", path.model_id, path.kind, path.name);
-    training.delete_checkpoint(&org, &path).await?;
+    training
+        .delete_checkpoint(&org, &path.tinker_path())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Storage of the org's named checkpoints. Metrl has no projects or owners,
+#[derive(Deserialize)]
+pub(crate) struct CheckpointTtl {
+    /// `None` never expires.
+    ttl_seconds: Option<u64>,
+}
+
+pub(crate) async fn set_checkpoint_ttl(
+    Org(org): Org, State(training): State<Training>, ApiPath(path): ApiPath<CheckpointPath>,
+    ApiJson(request): ApiJson<CheckpointTtl>,
+) -> Result<StatusCode, ApiError> {
+    check_ttl(request.ttl_seconds)?;
+    training
+        .set_checkpoint_ttl(&org, &path.tinker_path(), request.ttl_seconds)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Storage of the org's live checkpoints. Metrl has no projects or owners,
 /// so one item covers the org, and it has no storage rate.
 pub(crate) async fn checkpoint_storage_usage(
     Org(org): Org, State(training): State<Training>,
@@ -480,6 +544,10 @@ pub(crate) fn response(result: TrainingResult) -> Option<Response> {
         }
         TrainingResult::WeightsPath(path) => {
             Json(json!({"path": path, "type": "save_weights"})).into_response()
+        }
+        TrainingResult::ExternalPath { path, size_bytes } => {
+            Json(json!({"path": path, "size_bytes": size_bytes, "type": "save_weights_external"}))
+                .into_response()
         }
         TrainingResult::Loaded { path, model } => {
             Json(json!({"path": path, "model_id": model, "type": "load_weights"})).into_response()

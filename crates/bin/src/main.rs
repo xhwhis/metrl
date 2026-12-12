@@ -5,9 +5,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use error_stack::{Report, ResultExt};
 use metrl_config::ServerConfig;
-use metrl_types::{KeyHash, OrgId, ServerId};
+use metrl_types::{KeyHash, ModelId, OrgId, Seq, ServerId};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
@@ -30,7 +31,7 @@ struct Args {
 enum Command {
     /// Serve the API (default).
     Serve,
-    /// Exit nonzero unless this server answers `/healthz` on its system port;
+    /// Exit nonzero unless this server answers `/live` on its system port;
     /// the image's health check.
     Health,
     /// Create the schema unless the database already has it; fail if it
@@ -46,6 +47,27 @@ enum Command {
         #[command(subcommand)]
         command: OrgCommand,
     },
+    /// Inspect tasks.
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Print each time an owner sent a model's tasks to a trainer, oldest
+    /// first, as tab-separated lines: the seq, the owner's generation, the
+    /// worker, when it started and ended, and what the trainer answered
+    /// (`done`, `failed`, or `error` and the call's status, quoted). An
+    /// attempt whose owner stopped waiting for the trainer has `-` for both.
+    Attempts {
+        #[arg(long)]
+        model: ModelId,
+        /// Only the attempts at this task.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+        seq: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -56,11 +78,24 @@ enum KeyCommand {
         #[arg(long)]
         org: String,
     },
+    /// List the keys of an org, or of every org, as tab-separated lines: the
+    /// org, the key's hash, and when it was created. Keys themselves are not
+    /// stored.
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Revoke the key with this hash, as `key list` prints it. Servers refuse
+    /// it once its deletion reaches them through the change stream.
+    Revoke {
+        #[arg(long)]
+        hash: KeyHash,
+    },
 }
 
 #[derive(Subcommand)]
 enum OrgCommand {
-    /// Set how many bytes an org's named checkpoints may hold before saves
+    /// Set how many bytes an org's live checkpoints may hold before saves
     /// fail, creating the org if needed. Without `--max-bytes` the org has no
     /// limit.
     SetStorageLimit {
@@ -110,10 +145,21 @@ async fn bind(addr: SocketAddr) -> Result<TcpListener, Report<ServerError>> {
 
 /// Checks that other servers can dial this one's peer service: at
 /// `peer_addr` when it is set, or else at `grpc_addr`, which then must not be
-/// a wildcard address, since they dial it from their own hosts.
+/// a wildcard address, since they dial it from their own hosts. A
+/// `grpc_addr` off loopback takes servers on other hosts, which would dial
+/// themselves at a `peer_addr` on loopback.
 fn check_peer_addr(config: &ServerConfig) -> Result<(), Report<ServerError>> {
     match &config.peer_addr {
-        Some(addr) => dialable(addr),
+        Some(addr) => {
+            dialable(addr)?;
+            if !config.grpc_addr.ip().to_canonical().is_loopback() && loopback(addr) {
+                return Err(Report::new(ServerError).attach(format!(
+                    "peer_addr {addr} is on loopback, but grpc_addr {} is not",
+                    config.grpc_addr
+                )));
+            }
+            Ok(())
+        }
         None if config.grpc_addr.ip().is_unspecified() => {
             Err(Report::new(ServerError).attach(format!(
                 "grpc_addr {} is a wildcard address; set peer_addr",
@@ -156,6 +202,21 @@ fn dialable(addr: &str) -> Result<(), Report<ServerError>> {
     Ok(())
 }
 
+/// Whether the host of `addr`, which [`dialable`] accepted, is loopback by
+/// its address or by name, a fully qualified one included.
+fn loopback(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<IpAddr>().map_or_else(
+        |_| {
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        },
+        |ip| ip.to_canonical().is_loopback(),
+    )
+}
+
 async fn serve_http(
     listener: TcpListener, router: axum::Router, shutdown: CancellationToken,
 ) -> Result<(), Report<ServerError>> {
@@ -167,21 +228,47 @@ async fn serve_http(
         .change_context(ServerError)
 }
 
-/// Serves worker registration and the peer service on `listener`.
+fn service_name<S: tonic::server::NamedService>(_: &S) -> &'static str {
+    S::NAME
+}
+
+/// Serves worker registration, the peer service, and gRPC health checks on
+/// `listener`.
 async fn serve_grpc(
     listener: TcpListener, store: metrl_meta::Store, sampling: metrl_server::Sampling,
     shutdown: CancellationToken,
 ) -> Result<(), Report<ServerError>> {
     let addr = listener.local_addr().change_context(ServerError)?;
+    let registration = metrl_server::registration(store, addr);
+    let peer = metrl_server::peer_service(sampling, shutdown.clone());
+    let registration_name = service_name(&registration);
+    let peer_name = service_name(&peer);
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_service_status(registration_name, tonic_health::ServingStatus::Serving)
+        .await;
+    health_reporter
+        .set_service_status(peer_name, tonic_health::ServingStatus::Serving)
+        .await;
+    let stop = async move {
+        shutdown.cancelled().await;
+        health_reporter
+            .set_service_status("", tonic_health::ServingStatus::NotServing)
+            .await;
+        health_reporter
+            .set_service_status(registration_name, tonic_health::ServingStatus::NotServing)
+            .await;
+        health_reporter
+            .set_service_status(peer_name, tonic_health::ServingStatus::NotServing)
+            .await;
+    };
     tracing::info!(%addr, "listening");
     tonic::transport::Server::builder()
         .trace_fn(metrl_telemetry::trace::grpc_span)
-        .add_service(metrl_server::registration(store, addr))
-        .add_service(metrl_server::peer_service(sampling, shutdown.clone()))
-        .serve_with_incoming_shutdown(
-            tonic::transport::server::TcpIncoming::from(listener),
-            shutdown.cancelled_owned(),
-        )
+        .add_service(health_service)
+        .add_service(registration)
+        .add_service(peer)
+        .serve_with_incoming_shutdown(tonic::transport::server::TcpIncoming::from(listener), stop)
         .await
         .change_context(ServerError)
         .attach_with(|| format!("serve gRPC on {addr}"))
@@ -206,6 +293,12 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     // The API also ends its long polls on this token; the HTTP drain would
     // otherwise wait for them.
     let shutdown = CancellationToken::new();
+    // Cancelled once the API and the models have drained, so health checks,
+    // scrapes, gauges, sweeps, and session heartbeats go on while the server
+    // stops.
+    let drained = CancellationToken::new();
+    // Joined before `serve` returns, so none outlives it.
+    let background = TaskTracker::new();
     // Run once this server has joined, so it ranks among the live servers
     // from its first renewal. Boxed, so `serve`'s own future stays small.
     let models = Box::pin(
@@ -221,24 +314,26 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     let object = metrl_object::open(&config.object)
         .change_context(ServerError)
         .attach_with(|| format!("open object store {:?}", config.object))?;
-    // Detached like the models: a sweep cut short leaves nothing to undo.
-    tokio::spawn(
-        metrl_server::sweep(config.sweep, store.clone(), object.clone())
-            .instrument(tracing::info_span!("sweep", server_id = %server.0)),
-    );
     let training = metrl_server::Training::new(
         store.clone(),
         view.clone(),
         workers.clone(),
-        object,
-        Duration::from_secs(config.sweep.result_ttl),
+        object.clone(),
+        Duration::from_secs(config.sweep.result_ttl.get()),
+    );
+    // A sweep cut short leaves nothing to undo.
+    background.spawn(
+        drained
+            .clone()
+            .run_until_cancelled_owned(metrl_server::sweep(config.sweep, store.clone(), object))
+            .instrument(tracing::info_span!("sweep", server_id = %server.0)),
     );
     let sessions = metrl_server::Sessions::new(store.clone());
-    // Detached: heartbeats not yet written only shorten their sessions.
-    tokio::spawn(
-        sessions
+    // Heartbeats not yet written when it stops only shorten their sessions.
+    background.spawn(
+        drained
             .clone()
-            .keep_alive()
+            .run_until_cancelled_owned(sessions.clone().keep_alive())
             .instrument(tracing::info_span!("sessions", server_id = %server.0)),
     );
     // Bound before the server records its peer address, so other servers
@@ -258,17 +353,12 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
         metrl_server::Sampling::new(view.clone(), workers, store.clone(), sessions.clone(), tag);
     // Samples the view's CDC lag and the held samples, which no request path
     // reports on a schedule.
-    tokio::spawn(
-        metrl_server::observe(view, sampling.clone(), shutdown.clone())
+    background.spawn(
+        metrl_server::observe(view.clone(), sampling.clone(), drained.clone())
             .instrument(tracing::info_span!("observe", server_id = %server.0)),
     );
     let router = metrl_api::router(sampling.clone(), sessions, training, shutdown.clone());
-    let system_router = telemetry.router.clone();
-    #[cfg(target_os = "linux")]
-    let system_router = system_router.merge(heap::router());
-    // Stopped only once the rest has drained, so health checks and scrapes
-    // answer while the server shuts down.
-    let system_stop = CancellationToken::new();
+    let system_router = system_router(&telemetry, view, shutdown.clone());
     let (rest, system) = tokio::join!(
         async {
             let rest = tokio::try_join!(
@@ -296,14 +386,29 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
                 serve_http(http, router, shutdown.clone()),
                 serve_grpc(grpc, store.clone(), sampling, shutdown.clone()),
             );
-            system_stop.cancel();
+            drained.cancel();
             rest
         },
-        serve_http(system_listener, system_router, system_stop.clone()),
+        serve_http(system_listener, system_router, drained.clone()),
     );
+    background.close();
+    background.wait().await;
     telemetry.flush().await;
     rest?;
     system
+}
+
+/// The system port's router: metrics, `/live`, heap profiles on Linux, and
+/// `/ready`, which answers while the server serves from a view known to be
+/// recent, which also proves that Postgres answers, until shutdown starts.
+fn system_router(
+    telemetry: &metrl_telemetry::Telemetry, view: metrl_meta::View, shutdown: CancellationToken,
+) -> axum::Router {
+    let ready =
+        metrl_telemetry::ready(move || !shutdown.is_cancelled() && view.ensure_fresh().is_ok());
+    #[cfg(target_os = "linux")]
+    let ready = ready.merge(heap::router());
+    telemetry.router.clone().merge(ready)
 }
 
 fn new_key() -> Result<String, Report<ServerError>> {
@@ -331,12 +436,18 @@ async fn main() -> Result<(), Report<ServerError>> {
         }
         Command::Health => metrl_telemetry::probe(config.system_addr).change_context(ServerError),
         Command::Migrate => store()?.migrate().await.change_context(ServerError),
-        Command::Key {
-            command: KeyCommand::Create { org },
-        } => {
+        Command::Key { command } => key(store()?, command).await,
+        Command::Task { command } => task(store()?, command).await,
+        Command::Org { command } => org(store()?, command).await,
+    }
+}
+
+async fn key(store: metrl_meta::Store, command: KeyCommand) -> Result<(), Report<ServerError>> {
+    match command {
+        KeyCommand::Create { org } => {
             let key = new_key()?;
             let org = OrgId(org);
-            store()?
+            store
                 .create_api_key(&org, KeyHash::of(&key))
                 .await
                 .change_context(ServerError)
@@ -344,25 +455,81 @@ async fn main() -> Result<(), Report<ServerError>> {
             println!("{key}");
             Ok(())
         }
-        Command::Org {
-            command: OrgCommand::SetStorageLimit { org, max_bytes },
-        } => {
+        KeyCommand::List { org } => {
+            let keys = store
+                .list_api_keys(org.map(OrgId).as_ref())
+                .await
+                .change_context(ServerError)?;
+            for key in keys {
+                let created =
+                    jiff::Timestamp::try_from(key.created_at).change_context(ServerError)?;
+                println!("{}\t{}\t{created:.0}", key.org.0, key.hash);
+            }
+            Ok(())
+        }
+        KeyCommand::Revoke { hash } => {
+            let revoked = store
+                .delete_api_key(hash)
+                .await
+                .change_context(ServerError)?;
+            if revoked {
+                Ok(())
+            } else {
+                Err(Report::new(ServerError).attach(format!("no key has hash {hash}")))
+            }
+        }
+    }
+}
+
+async fn task(store: metrl_meta::Store, command: TaskCommand) -> Result<(), Report<ServerError>> {
+    use metrl_meta::Answer;
+    let TaskCommand::Attempts { model, seq } = command;
+    let time = |at| {
+        jiff::Timestamp::try_from(at)
+            .map(|at| at.to_string())
+            .change_context(ServerError)
+    };
+    let attempts = store
+        .attempts(model, seq.map(Seq))
+        .await
+        .change_context(ServerError)?;
+    for attempt in attempts {
+        let ended = attempt.ended_at.map(time).transpose()?;
+        let answer = match &attempt.answer {
+            None => "-".to_owned(),
+            Some(Answer::Done) => "done".to_owned(),
+            Some(Answer::Failed) => "failed".to_owned(),
+            // Quoted and escaped, so a tab or newline in it keeps the line.
+            Some(Answer::Error(status)) => format!("error\t{status:?}"),
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{answer}",
+            attempt.seq.0,
+            attempt.generation.0,
+            attempt.worker.0,
+            time(attempt.started_at)?,
+            ended.as_deref().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn org(store: metrl_meta::Store, command: OrgCommand) -> Result<(), Report<ServerError>> {
+    match command {
+        OrgCommand::SetStorageLimit { org, max_bytes } => {
             let org = OrgId(org);
-            store()?
+            store
                 .set_storage_limit(&org, max_bytes)
                 .await
                 .change_context(ServerError)
                 .attach_with(|| format!("set the storage limit of org {}", org.0))
         }
-        Command::Org {
-            command:
-                OrgCommand::SetQuotas {
-                    org,
-                    weight,
-                    max_models,
-                    max_pending_per_model,
-                    max_sampling_inflight,
-                },
+        OrgCommand::SetQuotas {
+            org,
+            weight,
+            max_models,
+            max_pending_per_model,
+            max_sampling_inflight,
         } => {
             let org = OrgId(org);
             let quotas = metrl_meta::Quotas {
@@ -371,7 +538,7 @@ async fn main() -> Result<(), Report<ServerError>> {
                 max_pending_per_model,
                 max_sampling_inflight,
             };
-            store()?
+            store
                 .set_quotas(&org, quotas)
                 .await
                 .change_context(ServerError)
@@ -415,5 +582,29 @@ mod tests {
             .copied()
             .collect();
         assert!(wrong.is_empty(), "wrong verdicts for {wrong:?}");
+        let loopback = [
+            "127.0.0.1:7581",
+            "127.3.2.1:7581",
+            "[::1]:7581",
+            "[::ffff:127.0.0.1]:7581",
+            "localhost:7581",
+            "LocalHost:7581",
+            "a.localhost:7581",
+            "localhost.:7581",
+            "a.localhost.:7581",
+        ];
+        let elsewhere = [
+            "10.0.0.1:7581",
+            "[fe80::1]:7581",
+            "server-1:7581",
+            "localhost1:7581",
+        ];
+        let wrong: Vec<&str> = loopback
+            .iter()
+            .filter(|addr| !super::loopback(addr))
+            .chain(elsewhere.iter().filter(|addr| super::loopback(addr)))
+            .copied()
+            .collect();
+        assert!(wrong.is_empty(), "wrong loopback verdicts for {wrong:?}");
     }
 }

@@ -2,6 +2,8 @@ grpc_addr = "127.0.0.1:7590"
 system_addr = "0.0.0.0:7591"
 servers = ["http://127.0.0.1:7581"]
 max_engine_calls = 4
+# Adapters the sampler keeps loaded, least recently used evicted first.
+# cached_adapters = 8
 
 [engine]
 name = "mock"

@@ -45,9 +45,12 @@ message BindRequest {
   uint32 lora_rank = 5;
   uint64 seed = 6;
   string revision = 7;
-  // The state to start from instead of the seed, loaded only when the model
-  // is not bound on this worker yet or `rebuild` is set.
-  optional LoadState source = 8;
+  // The checkpoint to start from instead of the seed, loaded only when the
+  // model is not bound on this worker yet or `rebuild` is set.
+  oneof source {
+    LoadState state = 8;
+    LoadAdapter adapter = 12;
+  }
   // The last seq `source` reflects; 0 for the seed or a model's own source.
   uint64 source_seq = 9;
   // This worker is not the model's recorded trainer, so any state it holds
@@ -72,9 +75,9 @@ message ExecuteRequest {
   oneof task {
     ForwardBackward forward_backward = 5;
     AdamParams optim_step = 6;
-    SaveWeightsForSampler save_weights_for_sampler = 7;
+    SaveAdapter save_weights_for_sampler = 7;
     SaveState save_state = 8;
-    LoadState load_state = 9;
+    SaveAdapter save_weights_external = 9;
   }
   // Runs a task that already ran on a trainer that is gone, only to rebuild
   // the state: it writes no output. A replay that fails, as on a worker check
@@ -106,9 +109,9 @@ message ExecuteResponse {
     ForwardBackwardDone forward_backward = 1;
     OptimStepDone optim_step = 2;
     TaskFailed failed = 3;
-    SaveWeightsForSamplerDone save_weights_for_sampler = 4;
+    SaveAdapterDone save_weights_for_sampler = 4;
     SaveStateDone save_state = 5;
-    LoadStateDone load_state = 6;
+    SaveAdapterDone save_weights_external = 6;
   }
 }
 
@@ -124,12 +127,13 @@ message OptimStepDone {
 
 // Writes the model's current adapter under `prefix`, which is unique to the
 // request and generation: `adapter_model.safetensors`, `adapter_config.json`,
-// then `manifest.json`.
-message SaveWeightsForSampler {
+// then `manifest.json`. Sampler and external weights saves write the same
+// files.
+message SaveAdapter {
   string prefix = 1;
 }
 
-message SaveWeightsForSamplerDone {
+message SaveAdapterDone {
   // The `prefix` of the call that ran the task. A repeated call after a
   // takeover returns the earlier generation's prefix.
   string prefix = 1;
@@ -152,16 +156,17 @@ message SaveStateDone {
   uint64 size_bytes = 2;
 }
 
-// Replaces the model's training state with the one saved under `prefix`,
-// dropping gradients pending a step. Without `optimizer` the optimizer
-// starts fresh.
+// A training state saved under `prefix` for a bind to start from. Without
+// `optimizer` the optimizer starts fresh.
 message LoadState {
   string prefix = 1;
   bool optimizer = 2;
 }
 
-message LoadStateDone {
-  // The `prefix` of the call that ran the task.
+// An adapter saved under `prefix`, as sampler and external weights saves
+// write it, for a bind to start from: `adapter_model.safetensors` and
+// `adapter_config.json` load as the model's weights, with a fresh optimizer.
+message LoadAdapter {
   string prefix = 1;
 }
 
@@ -266,4 +271,14 @@ message Base {
   uint32 max_context_length = 5;
   uint32 max_lora_rank = 6;
   repeated Role roles = 7;
+  // The modules an adapter on this base adapts, by the path PEFT names them
+  // by.
+  map<string, LoraModule> lora_modules = 8;
+}
+
+// An adapter of rank r holds `lora_A` of shape (r, input_dims) and `lora_B` of
+// shape (output_dims, r) for the module.
+message LoraModule {
+  uint32 input_dims = 1;
+  uint32 output_dims = 2;
 }

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Timeouts};
 use error_stack::{Report, ResultExt};
-use metrl_types::{Base, KeyHash, OrgId, WorkerId};
+use metrl_types::{Base, WorkerId};
 use tokio_postgres::NoTls;
 use tokio_postgres::types::Json;
 
@@ -30,7 +30,7 @@ pub(crate) async fn bounded<T>(
 ) -> Result<T, Report<MetaError>> {
     tokio::time::timeout(OWNER_TIMEOUT, statement)
         .await
-        .change_context(MetaError::Unavailable)
+        .change_context(MetaError::UNAVAILABLE)
         .attach(format!("no answer within {}s", OWNER_TIMEOUT.as_secs()))?
 }
 
@@ -47,7 +47,7 @@ pub struct Store {
 pub fn connect(database_url: &str) -> Result<Store, Report<MetaError>> {
     use std::str::FromStr;
     let config = tokio_postgres::Config::from_str(database_url)
-        .change_context(MetaError::Config)
+        .change_context(MetaError::CONFIG)
         .attach("database_url is not a valid connection string")?;
     // The change stream opens its own connection from these parts, so none of
     // them may fall back to a default the pool resolves differently.
@@ -55,7 +55,7 @@ pub fn connect(database_url: &str) -> Result<Store, Report<MetaError>> {
         && config.get_user().is_some()
         && config.get_dbname().is_some();
     if !complete {
-        return Err(Report::new(MetaError::Config)
+        return Err(Report::new(MetaError::CONFIG)
             .attach("database_url must name a user, exactly one TCP host, and a database"));
     }
     Ok(Store {
@@ -80,7 +80,7 @@ fn pool(config: &tokio_postgres::Config, max_size: usize) -> Result<Pool, Report
         // Timeouts fail every checkout without a runtime to run them on.
         .runtime(Runtime::Tokio1)
         .build()
-        .change_context(MetaError::Config)
+        .change_context(MetaError::CONFIG)
 }
 
 impl Store {
@@ -89,7 +89,7 @@ impl Store {
     }
 
     pub(crate) async fn client(&self) -> Result<deadpool_postgres::Client, Report<MetaError>> {
-        self.pool.get().await.change_context(MetaError::Unavailable)
+        self.pool.get().await.change_context(MetaError::UNAVAILABLE)
     }
 
     /// A connection for the change follower's heartbeats and scans.
@@ -97,7 +97,7 @@ impl Store {
         self.cdc_pool
             .get()
             .await
-            .change_context(MetaError::Unavailable)
+            .change_context(MetaError::UNAVAILABLE)
     }
 
     /// Creates the schema unless the database has it, so every replica of a
@@ -112,22 +112,22 @@ impl Store {
         let transaction = client
             .transaction()
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
         transaction
             .execute(include_str!("../sql/lock_migrate.sql"), &[])
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
         let row = transaction
             .query_one(include_str!("../sql/select_schema_applied.sql"), &[&SCHEMA])
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
         match (
             Columns::get::<bool>(&row, "applied")?,
             Columns::get::<bool>(&row, "current")?,
         ) {
             (true, true) => return Ok(()),
             (true, false) => {
-                return Err(Report::new(MetaError::Config).attach(
+                return Err(Report::new(MetaError::CONFIG).attach(
                     "the database holds another schema; run `just db-reset` to recreate it",
                 ));
             }
@@ -138,7 +138,7 @@ impl Store {
         transaction
             .batch_execute(SCHEMA)
             .await
-            .change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)
             .attach("apply sql/schema.sql")?;
         transaction
             .batch_execute(&format!(
@@ -146,57 +146,70 @@ impl Store {
                 digest = digest
             ))
             .await
-            .change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)
             .attach("stamp the schema digest")?;
-        transaction.commit().await.change_context(MetaError::Query)
+        transaction.commit().await.change_context(MetaError::QUERY)
     }
 
-    /// Creates the org if needed and stores the key's hash.
-    pub async fn create_api_key(&self, org: &OrgId, key: KeyHash) -> Result<(), Report<MetaError>> {
-        let mut client = self.client().await?;
-        let transaction = client
-            .transaction()
-            .await
-            .change_context(MetaError::Query)?;
-        transaction
-            .execute(include_str!("../sql/insert_org.sql"), &[&org.0])
-            .await
-            .change_context(MetaError::Query)?;
-        transaction
-            .execute(
-                include_str!("../sql/insert_api_key.sql"),
-                &[&key.0.as_slice(), &org.0],
-            )
-            .await
-            .change_context(MetaError::Query)?;
-        transaction.commit().await.change_context(MetaError::Query)
-    }
-
-    /// Records a worker; a previous registration on the same address is
-    /// replaced because that process is gone.
+    /// Records `id` at `addr` serving `bases` as alive for `ttl`; a previous
+    /// registration on the same address is replaced because that process is
+    /// gone. Returns the names of its bases that another live worker
+    /// registered at another revision, `max_context_length`, `max_lora_rank`,
+    /// or `lora_modules`, and then records no bases of its own; the previous
+    /// registration goes all the same, so its models can move.
     pub async fn register_worker(
-        &self, id: WorkerId, addr: &str, bases: &[Base],
-    ) -> Result<(), Report<MetaError>> {
+        &self, id: WorkerId, addr: &str, bases: &[Base], ttl: Duration,
+    ) -> Result<Vec<String>, Report<MetaError>> {
         let mut client = self.client().await?;
         let transaction = client
             .transaction()
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
+        transaction
+            .execute(include_str!("../sql/lock_worker_registrations.sql"), &[])
+            .await
+            .change_context(MetaError::QUERY)?;
         transaction
             .execute(
                 include_str!("../sql/delete_superseded_workers.sql"),
                 &[&addr, &id.0],
             )
             .await
-            .change_context(MetaError::Query)?;
-        transaction
-            .execute(
-                include_str!("../sql/upsert_worker.sql"),
-                &[&id.0, &addr, &Json(bases)],
+            .change_context(MetaError::QUERY)?;
+        let conflicts = transaction
+            .query(
+                include_str!("../sql/select_base_conflicts.sql"),
+                &[&id.0, &Json(bases)],
             )
             .await
-            .change_context(MetaError::Query)?;
-        transaction.commit().await.change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)?
+            .iter()
+            .map(|row| Columns::get(row, "name"))
+            .collect::<Result<Vec<String>, _>>()?;
+        if conflicts.is_empty() {
+            let ttl = ttl.as_secs_f64();
+            let extended = transaction
+                .execute(
+                    include_str!("../sql/extend_worker.sql"),
+                    &[&id.0, &addr, &Json(bases), &ttl],
+                )
+                .await
+                .change_context(MetaError::QUERY)?;
+            if extended == 0 {
+                transaction
+                    .execute(
+                        include_str!("../sql/upsert_worker.sql"),
+                        &[&id.0, &addr, &Json(bases), &ttl],
+                    )
+                    .await
+                    .change_context(MetaError::QUERY)?;
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .change_context(MetaError::QUERY)?;
+        Ok(conflicts)
     }
 
     /// Writes a logical message that every change stream receives. It is
@@ -211,7 +224,7 @@ impl Store {
                 &[&prefix, &content],
             )
             .await
-            .change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)
             .map(|_| ())
     }
 
@@ -221,7 +234,7 @@ impl Store {
             .await?
             .execute(include_str!("../sql/delete_worker.sql"), &[&id.0, &addr])
             .await
-            .change_context(MetaError::Query)
+            .change_context(MetaError::QUERY)
             .map(|_| ())
     }
 }

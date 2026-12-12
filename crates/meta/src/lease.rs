@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
 use metrl_types::{
-    CheckpointKind, Generation, ModelId, OrgId, Outcome, RequestId, Seq, ServerId, WorkerId,
+    CheckpointKind, Generation, ModelId, OrgId, Outcome, RequestId, Restore, Seq, ServerId,
+    TaskInput, WorkerId,
 };
 use tokio_postgres::types::Json;
 
@@ -56,17 +57,29 @@ pub struct SaveRecord {
     pub name_taken: bool,
 }
 
+/// What recording a timed-out missing seq as failed came to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MissingTask {
+    /// The missing seq is recorded as failed and `applied` includes it.
+    Skipped,
+    /// A task for this seq already exists in the log, so `applied` did not
+    /// advance.
+    Present,
+    /// A newer generation owns the model or its owner ended it.
+    Fenced,
+}
+
 impl Lease {
     pub fn org(&self) -> &OrgId {
         &self.org
     }
 }
 
-/// A training checkpoint a trainer loads into a model.
+/// A checkpoint a trainer loads into a model.
 #[derive(Clone, Debug)]
 pub struct Load {
     pub prefix: String,
-    pub optimizer: bool,
+    pub restore: Restore,
 }
 
 /// A training state an owner saved on its own, outside the task log.
@@ -107,10 +120,12 @@ pub struct NewCheckpoint<'a> {
 impl Store {
     /// Extends this server's leases by `ttl`, takes over the models handed to
     /// it and the free or expired ones it ranks first for, and hands each
-    /// model it holds to the live server the model ranks first for. Returns
-    /// every model it now owns.
+    /// model it holds to the live server the model ranks first for. When
+    /// `fenced` is set, also advances `generation` on models this server still
+    /// holds, fencing writes in flight from actors it stopped. Returns every
+    /// model it now owns.
     pub async fn renew_leases(
-        &self, server: ServerId, ttl: Duration,
+        &self, server: ServerId, ttl: Duration, fenced: bool,
     ) -> Result<Vec<Lease>, Report<MetaError>> {
         // Chaos tests stand for a server that must never own a model, such as
         // one whose view drops every commit and so would never see its tasks.
@@ -120,10 +135,10 @@ impl Store {
             .await?
             .query(
                 include_str!("../sql/renew_leases.sql"),
-                &[&server.0, &ttl.as_secs_f64()],
+                &[&server.0, &ttl.as_secs_f64(), &fenced],
             )
             .await
-            .change_context(MetaError::Query)?;
+            .change_context(MetaError::QUERY)?;
         rows.iter().map(lease).collect()
     }
 
@@ -135,7 +150,7 @@ impl Store {
                 .await?
                 .execute(include_str!("../sql/release_leases.sql"), &[&server.0])
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|_| ())
         })
         .await
@@ -153,7 +168,7 @@ impl Store {
                 &[&model.to_string(), &org.0],
             )
             .await
-            .change_context(MetaError::Query)?
+            .change_context(MetaError::QUERY)?
             .as_ref()
             // Seqs are stored as bigint; the cast round-trips.
             .map(|row| Columns::get::<i64>(row, "applied").map(|applied| Seq(applied as u64)))
@@ -178,7 +193,7 @@ impl Store {
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|updated| updated > 0)
         })
         .await
@@ -203,7 +218,7 @@ impl Store {
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Ok(TaskRecord {
                 owned: Columns::get(&row, "owned")?,
                 recorded: Columns::get(&row, "recorded")?,
@@ -246,7 +261,7 @@ impl Store {
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Ok(SaveRecord {
                 owned: Columns::get(&row, "owned")?,
                 recorded: Columns::get(&row, "recorded")?,
@@ -276,7 +291,7 @@ impl Store {
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Columns::get(&row, "owned")
         })
         .await
@@ -294,7 +309,7 @@ impl Store {
                     &[&lease.model.to_string(), &lease.org.0],
                 )
                 .await
-                .change_context(MetaError::Query)?
+                .change_context(MetaError::QUERY)?
                 .map(|row| {
                     Ok(AutoCheckpoint {
                         seq: Seq(Columns::get::<i64>(&row, "seq")? as u64),
@@ -318,14 +333,14 @@ impl Store {
             let transaction = client
                 .transaction()
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             let Some(row) = transaction
                 .query_opt(
                     include_str!("../sql/lock_model_to_end.sql"),
                     &[&model, &(lease.generation.0 as i64), &lease.org.0],
                 )
                 .await
-                .change_context(MetaError::Query)?
+                .change_context(MetaError::QUERY)?
             else {
                 return Ok(None);
             };
@@ -341,12 +356,12 @@ impl Store {
                         &[&model, &lease.org.0, &Json(outcome)],
                     )
                     .await
-                    .change_context(MetaError::Query)?;
+                    .change_context(MetaError::QUERY)?;
             }
             transaction
                 .commit()
                 .await
-                .change_context(MetaError::Query)?;
+                .change_context(MetaError::QUERY)?;
             Ok(Some(ended))
         })
         .await
@@ -371,34 +386,45 @@ impl Store {
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)
+                .change_context(MetaError::QUERY)
                 .map(|updated| updated > 0)
         })
         .await
     }
 
-    /// Records a pending task as failed without running it. False once a
-    /// newer generation owns the model or its owner ended it.
-    pub async fn fail_task(
-        &self, lease: &Lease, seq: Seq, outcome: &Outcome,
-    ) -> Result<bool, Report<MetaError>> {
+    /// Records a timed-out missing seq as failed and advances `applied` to it,
+    /// unless a task for that seq is already in the log or a newer generation
+    /// owns the model.
+    pub async fn fail_missing_task(
+        &self, lease: &Lease, seq: Seq, request: RequestId, outcome: &Outcome,
+    ) -> Result<MissingTask, Report<MetaError>> {
         store::bounded(async {
             let row = self
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/fail_task.sql"),
+                    include_str!("../sql/fail_missing_task.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
                         &(seq.0 as i64),
                         &Json(outcome),
                         &lease.org.0,
+                        &request.0,
+                        &Json(&TaskInput::Missing),
                     ],
                 )
                 .await
-                .change_context(MetaError::Query)?;
-            Columns::get(&row, "owned")
+                .change_context(MetaError::QUERY)?;
+            let owned: bool = Columns::get(&row, "owned")?;
+            let skipped: bool = Columns::get(&row, "skipped")?;
+            Ok(if !owned {
+                MissingTask::Fenced
+            } else if skipped {
+                MissingTask::Skipped
+            } else {
+                MissingTask::Present
+            })
         })
         .await
     }
@@ -416,8 +442,17 @@ fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
         lora_rank: row.get::<i32>("lora_rank")? as u32,
         seed: row.get::<i64>("seed")? as u64,
         worker: row.get::<Option<_>>("worker_id")?.map(WorkerId),
-        source: match (row.get("source_prefix")?, row.get("source_optimizer")?) {
-            (Some(prefix), Some(optimizer)) => Some(Load { prefix, optimizer }),
+        source: match (
+            row.get("source_prefix")?,
+            row.get("source_adapter")?,
+            row.get("source_optimizer")?,
+        ) {
+            (Some(prefix), Some(adapter), Some(optimizer)) => {
+                Some(Load {
+                    prefix,
+                    restore: view::restore(adapter, optimizer),
+                })
+            }
             _ => None,
         },
         ended: row.get("ended")?,

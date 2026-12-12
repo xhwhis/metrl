@@ -1,4 +1,3 @@
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::{Router, routing};
@@ -10,6 +9,8 @@ use opentelemetry::trace::{SpanKind, TraceState};
 use opentelemetry_sdk::trace::{
     Sampler, SamplingDecision, SamplingResult, SdkTracerProvider, ShouldSample,
 };
+use opentelemetry_semantic_conventions as semconv;
+use parking_lot::Mutex;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -42,7 +43,8 @@ const ENGINE_HISTOGRAMS: [&str; 5] = [
 
 /// What [`init`] installed.
 pub struct Telemetry {
-    /// Serves `/metrics` and `/healthz` on the system port.
+    /// Serves `/metrics` and `/live` on the system port; each process adds
+    /// its own [`ready`].
     pub router: Router,
     /// `None` while traces are not exported.
     provider: Option<SdkTracerProvider>,
@@ -73,11 +75,13 @@ struct Installed {
     endpoint: Option<String>,
 }
 
-/// Installs the global log subscriber, filtered by `RUST_LOG` (default
-/// `info`), and metrics recorder, spawns the upkeep and runtime samplers, and
-/// returns the router for the system port. With `config.otlp_endpoint` set,
-/// spans at `info` and above are also exported there over OTLP gRPC, whatever
-/// `RUST_LOG` says, from `service` (`metrl-server` or `metrl-worker`) and its
+/// Installs the global log subscriber and metrics recorder, spawns the upkeep
+/// and runtime samplers, and returns the router for the system port. Logs are
+/// filtered by `METRL_LOG`, in `EnvFilter` syntax (default `info`), and
+/// written to stdout as text or, with `METRL_LOG_FORMAT=jsonl`, one JSON
+/// object per line. With `config.otlp_endpoint` set, spans at `info` and
+/// above are also exported there over OTLP gRPC, whatever `METRL_LOG` says,
+/// from `service` (`metrl-server` or `metrl-worker`) and its
 /// `instance` id; an empty endpoint, as an unset variable interpolates to,
 /// exports none. Must run inside a tokio runtime, whose metrics it samples and
 /// on which the exporter's channel runs. Later calls install nothing and
@@ -90,7 +94,7 @@ pub fn init(
         .otlp_endpoint
         .as_deref()
         .filter(|endpoint| !endpoint.is_empty());
-    let mut installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut installed = INSTALLED.lock();
     if let Some(first) = installed.as_ref() {
         if (
             first.service,
@@ -123,11 +127,13 @@ pub fn init(
             builder.set_buckets_for_metric(Matcher::Full(name.to_owned()), ENGINE_BUCKETS)
         })
         .change_context(TelemetryError)?;
+    let logs = log_filter()?;
+    let format = log_format()?;
     let provider = endpoint
         .map(|endpoint| tracer_provider(service, instance, endpoint))
         .transpose()?;
     let prometheus = builder.install_recorder().change_context(TelemetryError)?;
-    install_subscriber(provider.as_ref());
+    install_subscriber(logs, format, provider.as_ref());
     spawn_upkeep(prometheus.clone());
     spawn_runtime_sampler();
     *installed = Some(Installed {
@@ -144,23 +150,59 @@ pub fn init(
     })
 }
 
+/// How log lines are written.
+#[derive(Clone, Copy, Debug)]
+enum LogFormat {
+    Text,
+    /// One JSON object per line, for log collectors.
+    Jsonl,
+}
+
+/// `METRL_LOG`, or `info` when it is unset or empty.
+fn log_filter() -> Result<EnvFilter, Report<TelemetryError>> {
+    match std::env::var("METRL_LOG") {
+        Ok(directives) if !directives.is_empty() => {
+            EnvFilter::try_new(&directives)
+                .change_context(TelemetryError)
+                .attach_with(|| format!("METRL_LOG={directives}"))
+        }
+        _ => Ok(EnvFilter::new("info")),
+    }
+}
+
+/// `METRL_LOG_FORMAT`, `text` when it is unset or empty.
+fn log_format() -> Result<LogFormat, Report<TelemetryError>> {
+    match std::env::var("METRL_LOG_FORMAT").as_deref() {
+        Ok("" | "text") | Err(_) => Ok(LogFormat::Text),
+        Ok("jsonl") => Ok(LogFormat::Jsonl),
+        Ok(other) => {
+            Err(Report::new(TelemetryError).attach(format!(
+                "METRL_LOG_FORMAT={other} is neither text nor jsonl"
+            )))
+        }
+    }
+}
+
 /// Installs the log subscriber, and with `provider` the layer that exports
 /// spans through it. Each layer has its own filter, so quieting logs exports
 /// no fewer spans. Fails only if the process already installed a subscriber,
 /// which then keeps receiving the logs.
-fn install_subscriber(provider: Option<&SdkTracerProvider>) {
+fn install_subscriber(logs: EnvFilter, format: LogFormat, provider: Option<&SdkTracerProvider>) {
     use opentelemetry::trace::TracerProvider;
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    let logs = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let lines = match format {
+        LogFormat::Text => tracing_subscriber::fmt::layer().boxed(),
+        LogFormat::Jsonl => tracing_subscriber::fmt::layer().json().boxed(),
+    };
     let spans = provider.map(|provider| {
         tracing_opentelemetry::layer()
             .with_tracer(provider.tracer("metrl"))
             .with_filter(LevelFilter::INFO)
     });
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(logs))
+        .with(lines.with_filter(logs))
         .with(spans)
         .try_init()
         .ok();
@@ -191,7 +233,10 @@ fn tracer_provider(
         .attach_with(|| format!("OTLP endpoint {endpoint}"))?;
     let resource = opentelemetry_sdk::Resource::builder()
         .with_service_name(service)
-        .with_attribute(KeyValue::new("service.instance.id", instance.to_owned()))
+        .with_attribute(KeyValue::new(
+            semconv::resource::SERVICE_INSTANCE_ID,
+            instance.to_owned(),
+        ))
         .build();
     Ok(SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
@@ -270,5 +315,24 @@ fn router(prometheus: PrometheusHandle) -> Router {
             "/metrics",
             routing::get(move || async move { prometheus.render() }),
         )
-        .route("/healthz", routing::get(|| async { "ok" }))
+        .route("/live", routing::get(|| async { "live" }))
+}
+
+/// `/ready` for the system port: 200 while `ready` says so, 503 otherwise.
+/// `/live` answers while the process runs; `/ready` only while it can do its
+/// work, so a probe can take it out of rotation without restarting it.
+pub fn ready(ready: impl Fn() -> bool + Clone + Send + Sync + 'static) -> Router {
+    use axum::http::StatusCode;
+    Router::new().route(
+        "/ready",
+        routing::get(move || {
+            async move {
+                if ready() {
+                    (StatusCode::OK, "ready")
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                }
+            }
+        }),
+    )
 }

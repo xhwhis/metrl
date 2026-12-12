@@ -34,7 +34,7 @@ impl Store {
     ) -> Result<usize, Report<ObjectError>> {
         use futures_util::{StreamExt, TryStreamExt};
         let objects: Vec<_> = self
-            .0
+            .objects
             .list(Some(&Path::from("orgs")))
             .try_collect()
             .await
@@ -49,7 +49,7 @@ impl Store {
             .map(|object| Ok(object.location))
             .collect();
         let deleted: Vec<_> = self
-            .0
+            .objects
             .delete_stream(futures_util::stream::iter(garbage).boxed())
             .try_collect()
             .await

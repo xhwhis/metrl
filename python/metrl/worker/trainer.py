@@ -62,6 +62,14 @@ class Trainer(Protocol):
         not fit the model."""
         ...
 
+    async def load_adapter(self, ctx: Context, model_id: str, weights: AdapterWeights) -> None:
+        """Replaces the model's weights with an adapter that
+        `save_weights_for_sampler` returned for the same base and rank, or one
+        uploaded in that layout, which scales by `alpha / rank`. The optimizer
+        starts fresh and gradients pending a step are dropped. Raises
+        `ValueError` for an adapter that does not fit the model."""
+        ...
+
     async def delete_model(self, ctx: Context, model_id: str) -> None:
         """Drops the model's state and frees what it holds, as its session
         ended. Does nothing for a model it holds no state for."""

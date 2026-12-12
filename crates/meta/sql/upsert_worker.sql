@@ -1,5 +1,4 @@
-INSERT INTO workers (id, addr, bases) VALUES ($1, $2, $3)
+INSERT INTO workers (id, addr, bases, alive_until)
+VALUES ($1, $2, $3, now() + make_interval(secs => $4::double precision))
 ON CONFLICT (id) DO UPDATE
-SET addr = excluded.addr, bases = excluded.bases
--- An unchanged periodic re-registration only locks the row, so it publishes no change.
-WHERE (workers.addr, workers.bases) IS DISTINCT FROM (excluded.addr, excluded.bases)
+SET addr = excluded.addr, bases = excluded.bases, alive_until = excluded.alive_until

@@ -20,6 +20,7 @@ clap = { workspace = true }
 error-stack = { workspace = true }
 fail = { workspace = true }
 getrandom = { workspace = true }
+jiff = { workspace = true }
 metrl-api = { workspace = true }
 metrl-config = { workspace = true }
 metrl-meta = { workspace = true }
@@ -30,8 +31,9 @@ metrl-types = { workspace = true }
 metrl-utils = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true }
+tonic-health = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 

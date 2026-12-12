@@ -1959,6 +1959,59 @@
       "id": 39
     },
     {
+      "type": "timeseries",
+      "title": "Adapter loads by status",
+      "description": "Adapters loaded per second from the object store.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 70
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (status) (rate(metrl_adapter_loads_total[$__rate_interval]))",
+          "legendFormat": "{{status}}",
+          "interval": "5s",
+          "refId": "A"
+        }
+      ],
+      "id": 51
+    },
+    {
       "type": "row",
       "title": "Memory",
       "collapsed": false,
@@ -1966,7 +2019,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 70
+        "y": 78
       },
       "panels": [],
       "id": 40
@@ -1974,7 +2027,7 @@
     {
       "type": "timeseries",
       "title": "Samples held per server",
-      "description": "Prompts, stop sequences, and results of the samples each server holds.",
+      "description": "Results of the samples each server holds.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1983,7 +2036,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 71
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -2036,7 +2089,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 71
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -2089,7 +2142,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 71
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -2142,7 +2195,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 71
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -2191,7 +2244,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 87
       },
       "panels": [],
       "id": 44
@@ -2208,7 +2261,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 80
+        "y": 88
       },
       "fieldConfig": {
         "defaults": {
@@ -2261,7 +2314,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 80
+        "y": 88
       },
       "fieldConfig": {
         "defaults": {
@@ -2314,7 +2367,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 80
+        "y": 88
       },
       "fieldConfig": {
         "defaults": {
@@ -2363,7 +2416,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 88
+        "y": 96
       },
       "panels": [],
       "id": 48
@@ -2380,7 +2433,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 89
+        "y": 97
       },
       "fieldConfig": {
         "defaults": {},

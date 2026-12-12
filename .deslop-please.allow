@@ -1,0 +1,11 @@
+# Architectural exceptions allowed by `deslop-please --allow`.
+# New issues not listed here fail CI. Add an entry only after verifying that
+# fixing it from first principles would introduce artificial indirection.
+
+# Thin leaf facade over `object_store` primitives and tenant key formatters;
+# hiding them behind extra layers would add indirection without a new concept.
+shallow-module metrl_object
+
+# Shared telemetry setup and W3C trace propagation helpers; wrapping stateless
+# trace functions in a dummy struct to satisfy the function ratio would be a hack.
+shallow-module metrl_telemetry

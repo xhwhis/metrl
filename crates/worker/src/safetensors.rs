@@ -1,103 +1,80 @@
 //! The safetensors file format, which saved adapters and training states use.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use error_stack::Report;
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use safetensors::{Dtype, SafeTensors, View};
 
 use crate::{DType, Tensor, WorkerError};
 
-const METADATA: &str = "__metadata__";
+struct TensorRef<'a>(&'a Tensor);
 
-#[derive(Deserialize)]
-struct Entry {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
+impl View for TensorRef<'_> {
+    fn dtype(&self) -> Dtype {
+        match self.0.dtype() {
+            DType::Float32 => Dtype::F32,
+            DType::Int64 => Dtype::I64,
+        }
+    }
+
+    fn shape(&self) -> &[usize] {
+        self.0.shape()
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.0.data())
+    }
+
+    fn data_len(&self) -> usize {
+        self.0.data().len()
+    }
 }
 
-/// The header's length as a little-endian u64, the JSON header, then each
-/// tensor's bytes in name order, at offsets relative to the end of the header.
+/// Encodes `tensors` in the safetensors format with `{"format": "pt"}`
+/// metadata.
 pub(crate) fn encode(tensors: &BTreeMap<String, Tensor>) -> Bytes {
-    let mut header = Map::new();
-    header.insert(METADATA.to_owned(), json!({"format": "pt"}));
-    let mut end = 0;
-    for (name, tensor) in tensors {
-        let start = end;
-        end += tensor.data().len();
-        header.insert(
-            name.clone(),
-            json!({
-                "dtype": dtype(tensor.dtype()),
-                "shape": tensor.shape(),
-                "data_offsets": [start, end],
-            }),
-        );
-    }
-    let mut header = Value::Object(header).to_string();
-    // Readers may map the file, so the tensor data starts 8-byte aligned.
-    let padding = header.len().next_multiple_of(8) - header.len();
-    header.extend(std::iter::repeat_n(' ', padding));
-    let mut file = BytesMut::with_capacity(8 + header.len() + end);
-    file.put_u64_le(header.len() as u64);
-    file.put_slice(header.as_bytes());
-    for tensor in tensors.values() {
-        file.put_slice(tensor.data());
-    }
-    file.freeze()
+    let metadata = HashMap::from([("format".to_owned(), "pt".to_owned())]);
+    let bytes = safetensors::serialize(
+        tensors
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), TensorRef(tensor))),
+        Some(metadata),
+    )
+    .expect("every Tensor was validated on construction and fits in a safetensors header");
+    Bytes::from(bytes)
 }
 
 /// Each tensor's data is a slice of `file`, not a copy.
 pub(crate) fn decode(file: &Bytes) -> Result<BTreeMap<String, Tensor>, Report<WorkerError>> {
     use error_stack::ResultExt;
-    let corrupt = |what: &str| Report::new(WorkerError::Failed).attach(what.to_owned());
-    let length = file
-        .first_chunk::<8>()
-        .map(|length| u64::from_le_bytes(*length))
-        .ok_or_else(|| corrupt("no header length"))?;
-    let start = usize::try_from(length)
-        .ok()
-        .and_then(|length| length.checked_add(8))
-        .filter(|start| *start <= file.len())
-        .ok_or_else(|| corrupt("header runs past the end of the file"))?;
-    let header: Map<String, Value> =
-        serde_json::from_slice(&file[8..start]).change_context(WorkerError::Failed)?;
-    let data = file.slice(start..);
-    header
-        .into_iter()
-        .filter(|(name, _)| name != METADATA)
-        .map(|(name, entry)| {
-            let entry: Entry = serde_json::from_value(entry)
-                .change_context(WorkerError::Failed)
-                .attach_with(|| format!("tensor {name}"))?;
-            let dtype = match entry.dtype.as_str() {
-                "F32" => DType::Float32,
-                "I64" => DType::Int64,
-                other => return Err(corrupt(&format!("tensor {name} has dtype {other}"))),
+    let parsed = SafeTensors::deserialize(file).change_context(WorkerError::failed())?;
+    parsed
+        .iter()
+        .map(|(name, view)| {
+            let dtype = match view.dtype() {
+                Dtype::F32 => DType::Float32,
+                Dtype::I64 => DType::Int64,
+                other => {
+                    return Err(Report::new(WorkerError::failed())
+                        .attach(format!("tensor {name} has dtype {other:?}")));
+                }
             };
-            let [begin, end] = entry.data_offsets;
-            if begin > end || end > data.len() {
-                return Err(corrupt(&format!("tensor {name} runs past the data")));
-            }
-            let tensor = Tensor::new(data.slice(begin..end), dtype, entry.shape)
-                .change_context(WorkerError::Failed)
+            // `view.data()` borrows from `file`, so `slice_ref` stays
+            // zero-copy.
+            let tensor = Tensor::new(file.slice_ref(view.data()), dtype, view.shape().to_vec())
+                .change_context(WorkerError::failed())
                 .attach_with(|| format!("tensor {name}"))?;
-            Ok((name, tensor))
+            Ok((name.to_owned(), tensor))
         })
         .collect()
 }
 
-fn dtype(dtype: DType) -> &'static str {
-    match dtype {
-        DType::Float32 => "F32",
-        DType::Int64 => "I64",
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     /// Samplers load the file with a safetensors reader; a wrong offset or an
@@ -126,6 +103,10 @@ mod tests {
         assert_eq!(length % 8, 0, "the tensor data must start 8-byte aligned");
         let (header, data) = rest.split_at(length);
         let header: Value = serde_json::from_slice(header).expect("the header is JSON");
+        assert_eq!(
+            header["__metadata__"]["format"], "pt",
+            "saved safetensors must keep the pt format metadata"
+        );
         let mut total = 0;
         for (name, tensor) in &tensors {
             let entry = &header[name.as_str()];

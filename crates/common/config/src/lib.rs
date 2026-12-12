@@ -1,10 +1,10 @@
 //! Configuration files with `METRL_` environment overrides. Nested keys use
 //! `__` as the separator, e.g. `METRL_HTTP_ADDR` or `METRL_ENGINE__NAME`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 use config::{Config, Environment, File, FileFormat};
@@ -48,13 +48,30 @@ pub struct TelemetryConfig {
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct SweepConfig {
     /// Between a server's attempts to sweep; one server at a time does.
-    pub interval: u64,
+    pub interval: NonZeroU64,
     /// How long a task's result stays readable after it is recorded.
-    pub result_ttl: u64,
-    /// How long an object must be unchanged before a sweep may delete it.
-    /// Objects are written before the rows that name them, so this must
-    /// exceed the longest time between the two.
+    pub result_ttl: NonZeroU64,
+    /// How long an object must be unchanged before a sweep may delete it;
+    /// at least [`MIN_GRACE`].
+    #[serde(deserialize_with = "grace")]
     pub grace: u64,
+}
+
+/// A sweep picks its cutoff once it has read which objects rows name, up to
+/// its 300s statement timeout after the rows it read, and objects are written
+/// before the rows that name them. An object younger than the rows' age plus
+/// that gap must stay, so the grace covers both.
+const MIN_GRACE: u64 = 600;
+
+fn grace<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    use serde::de::Error;
+    let grace = u64::deserialize(deserializer)?;
+    if grace < MIN_GRACE {
+        return Err(D::Error::custom(format!(
+            "sweep.grace must be at least {MIN_GRACE} seconds, not {grace}"
+        )));
+    }
+    Ok(grace)
 }
 
 /// Leaves out `database_url`, whose password may be inline, so a config can
@@ -76,7 +93,7 @@ impl fmt::Debug for ServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkerConfig {
     pub grpc_addr: SocketAddr,
-    /// Where `/metrics` and `/healthz` are served, cluster-internal.
+    /// Where `/metrics`, `/live`, and `/ready` are served, cluster-internal.
     pub system_addr: SocketAddr,
     /// Address servers dial; defaults to the bound gRPC address. Required when
     /// `grpc_addr` binds a wildcard address such as `0.0.0.0`.
@@ -88,11 +105,20 @@ pub struct WorkerConfig {
     /// so the rest wait here, where they are shared among their orgs by
     /// weight, instead of in the engine's arrival order.
     pub max_engine_calls: NonZeroUsize,
+    /// Adapters the sampler keeps loaded, least recently used evicted first;
+    /// 8 when left out.
+    #[serde(default = "cached_adapters")]
+    pub cached_adapters: NonZeroUsize,
     pub engine: EngineConfig,
+    #[serde(deserialize_with = "unique_names")]
     pub bases: Vec<BaseConfig>,
     pub object: ObjectConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+}
+
+fn cached_adapters() -> NonZeroUsize {
+    NonZeroUsize::new(8).expect("8 is not zero")
 }
 
 /// Where task inputs, outputs, and checkpoints live. Credentials come from
@@ -104,6 +130,12 @@ pub struct ObjectConfig {
     /// S3-compatible endpoint such as `http://127.0.0.1:9000`; plain HTTP is
     /// allowed for it.
     pub endpoint: Option<String>,
+    /// The endpoint that signed URLs name, for clients that reach the store
+    /// at another address than servers do; `None` or empty takes `endpoint`.
+    /// An http or https URL without a query, fragment, or credentials; with a
+    /// virtual-hosted bucket URL it names the bucket's host, as `endpoint`
+    /// does. Only servers sign URLs.
+    pub public_endpoint: Option<String>,
     pub region: Option<String>,
     pub access_key_id: Option<String>,
     pub secret_access_key: Option<String>,
@@ -115,6 +147,7 @@ impl fmt::Debug for ObjectConfig {
         f.debug_struct("ObjectConfig")
             .field("url", &self.url)
             .field("endpoint", &self.endpoint)
+            .field("public_endpoint", &self.public_endpoint)
             .field("region", &self.region)
             .field("access_key_id", &self.access_key_id)
             .finish_non_exhaustive()
@@ -139,6 +172,23 @@ pub struct BaseConfig {
     /// directory; `None` loads `name`.
     pub path: Option<String>,
     pub roles: Vec<Role>,
+    /// Tokens a sequence may hold, at most what the engine supports; `None`
+    /// takes the engine's. Every worker serving the name must end up alike.
+    pub max_context_length: Option<NonZeroU32>,
+}
+
+/// Bases, each name at most once: servers take one revision of a name.
+fn unique_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<BaseConfig>, D::Error> {
+    use serde::de::Error;
+    let bases = Vec::<BaseConfig>::deserialize(deserializer)?;
+    let mut names = HashSet::new();
+    if let Some(base) = bases.iter().find(|base| !names.insert(base.name.clone())) {
+        return Err(D::Error::custom(format!(
+            "base {:?} is listed more than once",
+            base.name
+        )));
+    }
+    Ok(bases)
 }
 
 /// A list from the file, or one comma-separated string from the environment,

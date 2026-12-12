@@ -1,4 +1,5 @@
 use error_stack::Report;
+use metrl_error::ErrorKind;
 use metrl_worker::WorkerError;
 use pyo3::exceptions::{PyBaseException, PyValueError};
 use pyo3::prelude::*;
@@ -47,7 +48,7 @@ impl Engine {
         .instrument(span.clone())
         .await;
         if let Err(report) = &called
-            && !matches!(report.current_context(), WorkerError::Invalid(_))
+            && report.current_context().kind != ErrorKind::InvalidArgument
         {
             span.record("otel.status_code", "error");
         }
@@ -77,7 +78,7 @@ impl Context {
 }
 
 /// A phase of an engine call; leaving its `with` block ends it, marked as an
-/// error when the block raised.
+/// error when the block raised anything but a `ValueError`.
 #[pyclass(module = "metrl._core")]
 pub(crate) struct Phase(Option<tracing::Span>);
 
@@ -99,8 +100,10 @@ impl Phase {
         exc_value: Option<&Bound<'_, PyBaseException>>, traceback: Option<&Bound<'_, PyAny>>,
     ) {
         let _ = (exc_value, traceback);
+        // A `ValueError` is the user's, as for the call that holds the phase.
         if let Some(span) = self.0.take()
-            && exc_type.is_some()
+            && exc_type
+                .is_some_and(|raised| !matches!(raised.is_subclass_of::<PyValueError>(), Ok(true)))
         {
             span.record("otel.status_code", "error");
         }
@@ -116,7 +119,7 @@ pub(crate) fn engine_error(error: PyErr) -> Report<WorkerError> {
             .then(|| error.value(py).to_string())
     });
     match invalid {
-        Some(message) => Report::new(error).change_context(WorkerError::Invalid(message)),
-        None => Report::new(error).change_context(WorkerError::Failed),
+        Some(message) => Report::new(error).change_context(WorkerError::invalid(message)),
+        None => Report::new(error).change_context(WorkerError::failed()),
     }
 }

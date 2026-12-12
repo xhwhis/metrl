@@ -17,6 +17,13 @@ class Sampler(Protocol):
     and computing, in `with ctx.span(name):`.
     """
 
+    def has_adapter(self, key: str) -> bool:
+        """Whether `key` is already loaded in this sampler's cache.
+        Must be fast and thread-safe to call without touching the event loop;
+        the worker checks it before taking a gate place so misses download
+        outside the gate."""
+        ...
+
     async def sample(
         self,
         ctx: Context,

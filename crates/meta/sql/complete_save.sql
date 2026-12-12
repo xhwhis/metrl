@@ -28,7 +28,13 @@ inserted AS (
         expires_at = EXCLUDED.expires_at, user_metadata = EXCLUDED.user_metadata,
         created_at = EXCLUDED.created_at
     WHERE $14::boolean OR checkpoints.expires_at <= now()
-    RETURNING id
+    RETURNING id, prefix, old.prefix AS replaced_prefix
+),
+retired AS (
+    INSERT INTO retired_prefixes (prefix, org_id)
+    SELECT replaced_prefix, $6::text FROM inserted
+    WHERE replaced_prefix IS NOT NULL AND replaced_prefix <> prefix
+    ON CONFLICT (prefix) DO NOTHING
 ),
 recorded AS (
     UPDATE tasks

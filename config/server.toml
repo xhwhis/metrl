@@ -8,6 +8,10 @@ database_url = "postgres://metrl@127.0.0.1:5432/metrl"
 url = "s3://metrl"
 endpoint = "http://127.0.0.1:9000"
 access_key_id = "metrl"
+# Signed URLs for external weights name this endpoint instead, for clients that reach
+# the store at another address: http or https, without a query, fragment, or
+# credentials. With a virtual-hosted bucket URL it names the bucket's host.
+# public_endpoint = "https://objects.example.com"
 
 # In seconds.
 [sweep]

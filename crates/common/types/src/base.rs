@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -17,4 +20,17 @@ pub struct Base {
     pub max_context_length: u32,
     pub max_lora_rank: u32,
     pub roles: Vec<Role>,
+    /// The modules an adapter on this base adapts, by the path PEFT names
+    /// them by, such as `model.layers.0.self_attn.q_proj`. Shared, as every
+    /// copy of a worker's bases holds the same.
+    pub lora_modules: Arc<BTreeMap<String, LoraModule>>,
+}
+
+/// The input and output sizes of a module that low-rank adapters adapt: an
+/// adapter of rank r holds `lora_A` of shape (r, input) and `lora_B` of shape
+/// (output, r) for it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LoraModule {
+    pub input_dims: u32,
+    pub output_dims: u32,
 }

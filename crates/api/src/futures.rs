@@ -5,6 +5,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use error_stack::Report;
+use metrl_error::ErrorKind;
 use metrl_server::{Sampling, ServerError, Training};
 use metrl_types::RequestId;
 use serde::Deserialize;
@@ -28,9 +29,9 @@ pub(crate) struct Retrieve {
 
 /// Waits until the request is done, [`POLL`] passes, or the server starts
 /// shutting down, whose drain would otherwise wait for every poll. A sample
-/// waits on the server that holds it. A pending training request and an
-/// unavailable view, database, object store, or peer are retried on every
-/// view change.
+/// waits on the server that holds it. A pending training request retries on
+/// every view change; an unavailable view, database, object store, or peer
+/// retries after 1s or on the next view change, whichever comes first.
 ///
 /// A rejected key answers before the body is read. While the view is stale
 /// the key cannot be judged, so it is checked again on each try; answering
@@ -39,10 +40,13 @@ pub(crate) async fn retrieve(
     State(service): State<Sampling>, State(mut training): State<Training>,
     State(shutdown): State<CancellationToken>, headers: HeaderMap, body: Request,
 ) -> Result<Response, ApiError> {
-    if let Err(report) = extract::org(&service, &headers)
-        && !matches!(report.current_context(), ServerError::Unavailable(_))
-    {
-        return Err(report.into());
+    // Recorded once: each try checks the key again, and a span keeps every
+    // attribute recorded on it. A request that starts on a stale view goes
+    // without it.
+    match extract::org(&service, &headers) {
+        Ok(org) => metrl_telemetry::trace::record_org(&org),
+        Err(report) if report.current_context().kind == ErrorKind::Unavailable => {}
+        Err(report) => return Err(report.into()),
     }
     let request = match ApiJson::<Retrieve>::from_request(body, &()).await {
         Ok(ApiJson(request)) => request,
@@ -58,7 +62,7 @@ pub(crate) async fn retrieve(
             // A pending sample was already waited for until the deadline, on
             // the server that holds it.
             Ok(response) => response.is_none() && request.request_id.sample_tag().is_none(),
-            Err(report) => matches!(report.current_context(), ServerError::Unavailable(_)),
+            Err(report) => report.current_context().kind == ErrorKind::Unavailable,
         };
         if !waiting || time::Instant::now() >= deadline || shutdown.is_cancelled() {
             let response = match answer? {
@@ -78,10 +82,15 @@ pub(crate) async fn retrieve(
             };
             return Ok(response);
         }
+        let retry_at = if answer.is_err() {
+            deadline.min(time::Instant::now() + Duration::from_secs(1))
+        } else {
+            deadline
+        };
         tokio::select! {
             () = training.changed() => {}
             () = shutdown.cancelled() => {}
-            () = time::sleep_until(deadline) => {}
+            () = time::sleep_until(retry_at) => {}
         }
     }
 }

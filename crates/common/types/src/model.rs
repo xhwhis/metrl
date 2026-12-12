@@ -15,14 +15,13 @@ pub struct Model {
     pub tokenizer_id: String,
     pub lora_rank: u32,
     pub seed: u64,
-    /// The training checkpoint it was created from, if it was created by
+    /// The checkpoint it was created from, if it was created by
     /// `load_weights`.
     pub source: Option<Source>,
 }
 
-/// The training checkpoint a model was created from. A trainer that binds
-/// the model before any task has run loads it instead of initializing from
-/// the seed.
+/// The checkpoint a model was created from. A trainer that binds the model
+/// before any task has run loads it instead of initializing from the seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     /// The `tinker://` path the request named, so a retry compares equal.
@@ -30,7 +29,16 @@ pub struct Source {
     /// The object prefix of the checkpoint's files when the model was
     /// created; a later save that overwrites the name does not change it.
     pub prefix: String,
-    /// Restores the optimizer state too; without it the optimizer starts
-    /// fresh.
-    pub optimizer: bool,
+    pub restore: Restore,
+}
+
+/// What a trainer loads from a checkpoint's files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Restore {
+    /// A training state, and its optimizer state when `optimizer`; without
+    /// it the optimizer starts fresh.
+    State { optimizer: bool },
+    /// An adapter, as sampler and external weights saves write it: its
+    /// weights alone, with a fresh optimizer.
+    Adapter,
 }

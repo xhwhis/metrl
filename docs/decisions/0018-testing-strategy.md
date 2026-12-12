@@ -13,11 +13,13 @@ ordering, retries, and recovery.
 - The mock engine's outputs carry a state hash chain. A clean run, a fault-injected run,
   and a two-org interleaved run must produce the same hashes.
 - Scheduler logic is tested through `on_event`, with proptest over event interleavings
-  and invariants asserted after every event. Actor timers use paused tokio time.
+  and invariants asserted after every event. The scheduler reads no clock, so tests
+  pass `now` with each event and reach timeouts without waiting.
 - Snapshot tests use insta. Assertions target observable results and metrics.
 - No internal mocks, no coverage targets. A new test must name the plausible bug it
   catches.
-- Lint levels live only in root configs, and source code never suppresses a check.
+- Lint levels live only in root configs, and source code never suppresses a check,
+  except on a module that includes generated protobuf code.
 - Rust code builds and tests on stable in CI; daily development uses nightly rustfmt.
 - Benchmarks are ~300ms scenarios on real processes and the mock engine, on release
   builds, each reported as its median in integer milliseconds; `just bench` runs them,
@@ -26,8 +28,9 @@ ordering, retries, and recovery.
 ## Alternatives
 
 - loom: checks low-level atomics and locks, not Metrl's distributed races, doesn't model
-  tokio I/O, and is unmaintained. shuttle is allowed for a hand-written concurrent
-  structure if one appears.
+  tokio I/O, and is unmaintained. shuttle checks hand-written concurrent structures in
+  `metrl-worker` (per-model slots, the WRR gate, and singleflight adapter downloads)
+  under `RUSTFLAGS="--cfg shuttle"`.
 - Deterministic simulation (turmoil, madsim): too costly with real Postgres and CDC.
 - Coverage targets: optimize a number, not confidence.
 

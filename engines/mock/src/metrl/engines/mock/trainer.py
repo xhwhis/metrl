@@ -19,6 +19,8 @@ from metrl.worker import (
 
 # The optimizer state of a new model, and of one loaded without it.
 _FRESH_MOMENT = hashlib.blake2b(b"moment", digest_size=16).digest()
+# Tinker's LoRA alpha, which the mock's adapters carry like the MLX engine's.
+_ALPHA = 32.0
 
 
 @dataclass(slots=True)
@@ -56,19 +58,26 @@ class Trainer:
             state = _digest(base_model.encode(), struct.pack("<IQ", rank, seed))
             self._models[model_id] = _Model(base_model=base_model, rank=rank, state=state)
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     async def forward(
         self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         await self._faults.before("forward")
-        return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=False))
+        with ctx.span("compute"):
+            return await self._compute.run(
+                lambda: self._run(model_id, data, loss_fn, backward=False)
+            )
 
     async def forward_backward(
         self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
     ) -> ForwardBackwardOutput:
         await self._faults.before("forward_backward")
-        return await self._compute.run(lambda: self._run(model_id, data, loss_fn, backward=True))
+        with ctx.span("compute"):
+            return await self._compute.run(
+                lambda: self._run(model_id, data, loss_fn, backward=True)
+            )
 
     async def optim_step(
         self, ctx: Context, model_id: str, adam_params: AdamParams
@@ -92,12 +101,14 @@ class Trainer:
             # 48 bits, so the hash is exact as a float.
             return {"state_hash:unique": float(int.from_bytes(model.state[:6], "little"))}
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def save_weights_for_sampler(self, ctx: Context, model_id: str) -> AdapterWeights:
         await self._faults.before("save_weights_for_sampler")
 
-        return await self._compute.run(lambda: _adapter(self._models[model_id]))
+        with ctx.span("compute"):
+            return await self._compute.run(lambda: _adapter(self._models[model_id]))
 
     async def save_state(self, ctx: Context, model_id: str) -> TrainingState:
         await self._faults.before("save_state")
@@ -109,7 +120,8 @@ class Trainer:
                 optimizer={"moment": _tensor(model.moment)},
             )
 
-        return await self._compute.run(run)
+        with ctx.span("compute"):
+            return await self._compute.run(run)
 
     async def load_state(self, ctx: Context, model_id: str, state: TrainingState) -> None:
         await self._faults.before("load_state")
@@ -121,7 +133,22 @@ class Trainer:
             moment = _FRESH_MOMENT if optimizer is None else _digest_of(optimizer, "moment")
             model.state, model.moment, model.pending = weights, moment, b""
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
+
+    async def load_adapter(self, ctx: Context, model_id: str, weights: AdapterWeights) -> None:
+        await self._faults.before("load_adapter")
+
+        def run() -> None:
+            model = self._models[model_id]
+            model.state, model.moment, model.pending = (
+                _state_of(weights, model.rank),
+                _FRESH_MOMENT,
+                b"",
+            )
+
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     async def delete_model(self, ctx: Context, model_id: str) -> None:
         await self._faults.before("delete_model")
@@ -129,7 +156,8 @@ class Trainer:
         def run() -> None:
             self._models.pop(model_id, None)
 
-        await self._compute.run(run)
+        with ctx.span("compute"):
+            await self._compute.run(run)
 
     def _run(
         self, model_id: str, data: list[Datum], loss_fn: str, *, backward: bool
@@ -192,13 +220,55 @@ def _adapter(model: _Model) -> AdapterWeights:
     lora_b = struct.pack(f"<{width * rank}f", *columns)
     return AdapterWeights(
         rank=rank,
-        alpha=float(rank),
+        alpha=_ALPHA,
         target_modules=["mock"],
         tensors={
             "base_model.model.mock.lora_A.weight": TensorData(lora_a, "float32", [rank, width]),
             "base_model.model.mock.lora_B.weight": TensorData(lora_b, "float32", [width, rank]),
         },
     )
+
+
+def _state_of(weights: AdapterWeights, rank: int) -> bytes:
+    """The state of a model of `rank` from a PEFT adapter `weights`.
+
+    Adapters saved by `_adapter` round-trip their exact 16-byte state; any
+    other valid float32 PEFT adapter of the right shapes derives a
+    deterministic state from its tensors and alpha.
+    """
+    # The binding builds a new dict on every read.
+    tensors = weights.tensors
+    lora_a = tensors.get("base_model.model.mock.lora_A.weight")
+    lora_b = tensors.get("base_model.model.mock.lora_B.weight")
+    if (
+        weights.rank != rank
+        or len(tensors) != 2
+        or lora_a is None
+        or lora_b is None
+        or lora_a.dtype != "float32"
+        or lora_b.dtype != "float32"
+        or lora_a.shape != [rank, 16]
+        or lora_b.shape != [16, rank]
+    ):
+        raise ValueError("the adapter does not match the mock base and rank")
+    a_bytes = bytes(lora_a.view())
+    b_bytes = bytes(lora_b.view())
+    values = lora_a.view().cast("f").tolist()[:16]
+    state: bytes | None = None
+    if all(v.is_integer() and 0 <= v < 256 for v in values):
+        candidate = bytes(int(v) for v in values)
+        saved = _adapter(_Model(base_model="", rank=rank, state=candidate)).tensors
+        if a_bytes == bytes(
+            saved["base_model.model.mock.lora_A.weight"].view()
+        ) and b_bytes == bytes(saved["base_model.model.mock.lora_B.weight"].view()):
+            state = candidate
+    if state is None:
+        state = _digest(a_bytes, b_bytes)
+    # A real engine scales the update by alpha / rank, so the same tensors
+    # under another alpha are other weights.
+    if weights.alpha != _ALPHA:
+        state = _digest(state, struct.pack("<d", weights.alpha))
+    return state
 
 
 def _tensor(digest: bytes) -> TensorData:

@@ -14,15 +14,23 @@ continue without losing or repeating steps, and SDK retries must not double-appl
 - Only `seq == applied + 1` is dispatched, so a model runs one task at a time.
 - A gap is timed from when the earliest task behind the missing `applied + 1` entered
   the log (`tasks.created_at`), so a takeover does not restart it. After 10 minutes
-  every waiting task fails with 400
-  "missing seq_id N", and so does each task that arrives behind the same gap later.
-  The missing seq itself is never skipped: when it arrives it runs, and the log moves
-  past the failed tasks after it.
+  the owner inserts a failed placeholder task for the missing seq ("seq N was never
+  received") and advances `applied` to it in one statement, fenced by generation, so
+  waiting tasks run in order. If the missing seq entered Postgres first, the insert
+  does nothing and the owner waits for CDC and runs it instead. A submission of that
+  seq after the owner skipped it answers 400.
 - A failed task is a no-op: `applied` advances and replay skips it.
+- The task row holds the result; `task_attempts` holds the execution history, one row
+  each time an owner sent the task to a trainer, with its generation, worker, times,
+  and answer. Owners only write it and nothing reads it but the operator command, so a
+  failed write is logged and the task runs on. The owner records an attempt while the
+  trainer runs it, since recording first added about 3ms to every task. Replays record
+  no attempts.
 - Ownership changes reset the scheduler: the new owner starts from the `applied`
   recorded in Postgres and rescans the log, so it never trusts another generation's
   in-memory state. It dispatches nothing until its view holds every commit made
-  before the takeover, so a task the previous owner failed is never run.
+  before the takeover, so it counts applied steps accurately and sees tasks that
+  arrived right before takeover before timing any gap.
 - The worker keeps the last task's response from the moment the engine returns, and
   never abandons an engine call: a timed-out or repeated call waits for the model and
   gets that response. A transient object store failure returns `UNAVAILABLE`: on the
@@ -39,17 +47,19 @@ continue without losing or repeating steps, and SDK retries must not double-appl
   already built from the same source, with no task run since, is kept: the owner
   repeats a rebuild that outlasts its call timeout, and rebuilding again would only
   time out again.
-- An owner binds before it resolves a task's checkpoint or checks storage. When the
-  trainer reports that it ran the seq for an earlier generation, the owner records the
-  response it kept, even if the checkpoint or the storage changed since.
+- An owner binds before it checks storage. When the trainer reports that it ran the
+  seq for an earlier generation, the owner records the response it kept, even if the
+  storage changed since.
 - Recovery binds another worker with the newest auto checkpoint, or the model's source
   or seed before the first, and replays every applied task after it in seq order. Saves
   and failed tasks are skipped; a replayed forward-backward writes no output, and
   replay never rewrites `tasks.outcome`, so results users already have stay as they
   are. `Bind` reports the last seq the worker's state reflects, so a replay cut short
-  resumes where it stopped. A replayed task that fails leaves the state where it was and
-  fails the task being dispatched with a server error. Recovery is semantically
-  equivalent, not bit-exact; the mock engine is bit-exact.
+  resumes where it stopped. A replayed task that fails, or a task that fails a worker
+  check after the engine ran it (such as a non-finite metric or mismatched outputs),
+  drops the trainer's state so the next task's Bind rebuilds from the log instead of
+  diverging. Recovery is semantically equivalent, not bit-exact; the mock engine is
+  bit-exact.
 - Binding reads the newest auto checkpoint from Postgres each time rather than the one
   the owner last recorded: a recording whose answer was lost may have committed, and
   sweeps delete the tasks the newest one covers once their results expire. A seq at or
@@ -58,9 +68,15 @@ continue without losing or repeating steps, and SDK retries must not double-appl
   trainer's weights and optimizer state, without gradients pending a step. The owner
   takes one after the step's outcome commits and before the next task runs, through a
   `Checkpoint` call outside the log, and records it in `auto_checkpoints`, fenced by
-  generation. A save that fails is tried again after the next step. Workers do
-  not save on SIGTERM: a save at shutdown would race the process's exit, and replay
-  from the last interval checkpoint covers a worker that leaves for any reason.
+  generation. The worker keeps the saved checkpoint until the next task runs, and the
+  owner retries transient call failures (including a save that outlasts the 30s call
+  timeout) and database errors while the trainer stays registered, so a slow save
+  writes any remaining files and records instead of running the engine again. A
+  non-retryable failure is tried again after the next step. If replay ever finds tasks
+  after `at` already swept once the view has caught up, it checks Postgres and rebinds
+  from the newer auto checkpoint. Workers do not save on SIGTERM: a save at shutdown
+  would race the process's exit, and replay from the last interval checkpoint covers a
+  worker that leaves for any reason.
 
 ## Alternatives
 
@@ -69,6 +85,7 @@ continue without losing or repeating steps, and SDK retries must not double-appl
 
 ## Consequences
 
-Replay time is bounded by the checkpoint interval. A task and its input stay until its
-result expired and the newest auto checkpoint covers it, so a model that never reaches
-an auto checkpoint keeps its whole log.
+Replay time is bounded by the checkpoint interval. A live model's task and its input
+stay until its result expired and the newest auto checkpoint covers it, so a live model
+that never reaches an auto checkpoint keeps its whole log; once a model ends and its
+trainer drops its state, sweeps delete its auto checkpoints and its expired tasks.

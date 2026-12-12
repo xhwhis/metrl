@@ -2,6 +2,7 @@ use axum::Json;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use error_stack::Report;
+use metrl_error::ErrorKind;
 use metrl_server::ServerError;
 use serde_json::json;
 
@@ -16,19 +17,16 @@ impl From<Report<ServerError>> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let context = self.0.current_context();
-        if !matches!(
-            context,
-            ServerError::Unavailable(_) | ServerError::Internal(_)
-        ) {
+        if !matches!(context.kind, ErrorKind::Unavailable | ErrorKind::Internal) {
             tracing::debug!(error = ?self.0, "request rejected");
         }
         let body = Json(json!({"error": context.to_string()}));
-        let status = match context {
-            ServerError::Invalid(_) | ServerError::Expired => StatusCode::BAD_REQUEST,
-            ServerError::NotFound => StatusCode::NOT_FOUND,
-            ServerError::Gone | ServerError::SessionEnded => StatusCode::GONE,
-            ServerError::Unauthorized => StatusCode::UNAUTHORIZED,
-            ServerError::Capacity(_) => {
+        let status = match context.kind {
+            ErrorKind::InvalidArgument | ErrorKind::Expired => StatusCode::BAD_REQUEST,
+            ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
+            ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            ErrorKind::Gone => StatusCode::GONE,
+            ErrorKind::Overloaded => {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     [(header::RETRY_AFTER, "1")],
@@ -36,11 +34,13 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
-            ServerError::Unavailable(_) => {
+            ErrorKind::Unavailable => {
                 tracing::warn!(error = ?self.0, "request failed");
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            ServerError::Internal(_) => {
+            ErrorKind::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+            ErrorKind::Fenced => StatusCode::CONFLICT,
+            ErrorKind::Internal => {
                 tracing::error!(error = ?self.0, "request failed");
                 StatusCode::INTERNAL_SERVER_ERROR
             }

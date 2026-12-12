@@ -17,6 +17,8 @@ from typing import BinaryIO
 
 import httpx
 import pytest
+from tinker import types
+from tinker.types import external_weights_upload as upload_types
 
 # `just bench` runs a release build instead.
 SERVER = Path(os.environ.get("METRL_TEST_SERVER", "target/debug/metrl-server"))
@@ -344,3 +346,34 @@ def cluster(
 
         wait_for(registered, "the worker never appeared in get_server_capabilities", startup)
         yield cluster
+
+
+def start_upload(
+    client: httpx.Client, headers: dict[str, str], base: str = "mock", rank: int = 8
+) -> upload_types.ExternalWeightsUploadStartResponse:
+    """Starts an upload as the SDK's experimental upload method does, with its
+    wire types."""
+    request = upload_types.ExternalWeightsUploadStartRequest(
+        base_model=base, lora_config=types.LoraConfig(rank=rank)
+    )
+    body = request.model_dump(mode="json", exclude_none=True)
+    response = client.post("/api/v1/external_weights_upload_start", headers=headers, json=body)
+    return upload_types.ExternalWeightsUploadStartResponse.model_validate(
+        response.raise_for_status().json()
+    )
+
+
+def put_upload(
+    started: upload_types.ExternalWeightsUploadStartResponse, file: bytes, directory: Path
+) -> None:
+    """Puts `file` to the upload's signed URL with the SDK's own `UploadURL`."""
+    assert set(started.urls_v2) == {"adapter_model.safetensors"}
+    signed = started.urls_v2["adapter_model.safetensors"]
+    path = directory / "adapter_model.safetensors"
+    path.write_bytes(file)
+    types.UploadURL(signed.url, signed.headers).upload(path)
+
+
+def finish_upload(client: httpx.Client, headers: dict[str, str], upload: str) -> httpx.Response:
+    body = {"upload_id": upload}
+    return client.post("/api/v1/external_weights_upload_finish", headers=headers, json=body)
