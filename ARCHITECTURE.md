@@ -113,12 +113,18 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   `scheduler::model` over the tasks CDC delivers. It binds a trainer that serves the
   base, records it in `models.worker_id`, sends `Execute` for `applied + 1`, and commits
   the outcome and `applied` fenced by generation. Workers report their idle held
-  `(model_id, generation)` pairs on every registration and drop any that the server
-  finds deleted, ended, or superseded on another trainer, cleaning up orphaned state
-  from an in-flight `Bind` whose owner never recorded it. Workers keep each model's last
-  response, so an owner that repeats a seq after a takeover gets the earlier result
-  instead of a second step; the owner binds before it checks storage, so a save the
-  trainer already ran keeps its outcome even if storage changed. After every 20th
+  `(model_id, generation, worker_epoch)` tuples on every registration and drop any that
+  the server finds deleted, ended, or superseded on another trainer (either in a newer
+  generation or at a newer `worker_epoch` within the same generation), cleaning up
+  orphaned state from an in-flight `Bind` or same-generation trainer switch. Workers keep
+  each model's last response, so an owner that repeats a seq after a takeover gets the
+  earlier result instead of a second step; the owner binds before it checks storage, so a
+  save the trainer already ran keeps its outcome even if storage changed. When object
+  uploads or database retries age past `UPLOAD_FRESH` (`MIN_GRACE / 4 = 150s`), workers
+  restart multi-file uploads from the first file or refresh stale kept outputs so a sweep
+  cannot delete part of a prefix before its row commits; pooled Postgres connections set a
+  30s server-side `statement_timeout` (raised to 300s on dedicated sweep connections) so a
+  client-timed-out write cannot linger in Postgres past `sweep.grace`. After every 20th
   optimizer step since the last one, the owner has the trainer write an auto checkpoint
   (`Checkpoint`, outside the log) and records it in `auto_checkpoints`, keeping the
   newest 2; the worker keeps the saved checkpoint until the next task runs, and the
@@ -260,10 +266,13 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   Postgres advisory lock, and the one that takes it deletes, across every org: `servers`
   and `workers` rows dead for 10 minutes; auto checkpoints of ended models whose trainer
   dropped their state; expired tasks that the model's newest auto checkpoint covers or
-  whose model ended and released its trainer; retired prefixes of deleted, overwritten,
-  or expired checkpoints and finished uploads past `sweep.grace`; every object under
-  `orgs/` unchanged for `sweep.grace` (1h; at least 10 min, since the rows a sweep reads
-  may be 5 min old and a row commits after its object) that no row names; then sessions
+  whose model ended and released its trainer; retired prefixes past `sweep.grace`, which
+  deleted, overwritten, or expired checkpoints, finished or expired uploads, and a
+  model's source at its first auto checkpoint leave behind, so a load, Bind, or finish
+  that read the row just before still finds the files; every object under
+  `orgs/` unchanged for `sweep.grace` (1h; at least 10 min, measured from before the
+  sweep reads retained rows, well above the `UPLOAD_FRESH` upload/commit bound) that no
+  row names; then sessions
   ended for over 10 minutes with their sampling sessions, checkpoints and uploads past
   `expires_at`, and ended released models past `sweep.result_ttl` whose session, tasks,
   auto checkpoints, and checkpoints are gone, even when deleting objects failed, whose

@@ -52,6 +52,12 @@ async fn round(
         .delete_retired_prefixes(grace)
         .await
         .change_context(DATABASE)?;
+    // Taken before reading retained rows so a slow snapshot query cannot eat
+    // into `grace`: objects written within `grace` of the snapshot stay even
+    // if their row commits after it.
+    let before = SystemTime::now()
+        .checked_sub(grace)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let retained = sweep.retained(ttl).await.change_context(DATABASE)?;
     let referenced = metrl_object::Referenced {
         keys: retained
@@ -65,11 +71,6 @@ async fn round(
             .collect(),
         prefixes: retained.prefixes.into_iter().collect(),
     };
-    // Objects are written before the rows that name them, so a younger one
-    // may be named soon.
-    let before = SystemTime::now()
-        .checked_sub(grace)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
     let objects = object
         .sweep(&referenced, before)
         .await

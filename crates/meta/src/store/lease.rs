@@ -21,6 +21,9 @@ pub struct Lease {
     pub model: ModelId,
     org: OrgId,
     pub generation: Generation,
+    /// The newest binding epoch recorded within `generation`, reset to `0`
+    /// whenever `generation` advances.
+    pub worker_epoch: u64,
     pub applied: Seq,
     pub base: String,
     pub base_revision: String,
@@ -134,7 +137,7 @@ impl Store {
             .client()
             .await?
             .query(
-                include_str!("../sql/renew_leases.sql"),
+                include_str!("../../sql/renew_leases.sql"),
                 &[&server.0, &ttl.as_secs_f64(), &fenced],
             )
             .await
@@ -148,7 +151,7 @@ impl Store {
         store::bounded(async {
             self.client()
                 .await?
-                .execute(include_str!("../sql/release_leases.sql"), &[&server.0])
+                .execute(include_str!("../../sql/release_leases.sql"), &[&server.0])
                 .await
                 .change_context(MetaError::QUERY)
                 .map(|_| ())
@@ -164,7 +167,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_applied.sql"),
+                include_str!("../../sql/select_applied.sql"),
                 &[&model.to_string(), &org.0],
             )
             .await
@@ -175,21 +178,23 @@ impl Store {
             .transpose()
     }
 
-    /// Records the trainer that holds the model's state. False once a newer
-    /// generation owns the model.
+    /// Records the trainer that holds the model's state at `worker_epoch`
+    /// within the lease's generation. False once a newer generation owns the
+    /// model or a newer binding epoch was already recorded.
     pub async fn record_worker(
-        &self, lease: &Lease, worker: WorkerId,
+        &self, lease: &Lease, worker: WorkerId, worker_epoch: u64,
     ) -> Result<bool, Report<MetaError>> {
         store::bounded(async {
             self.client()
                 .await?
                 .execute(
-                    include_str!("../sql/record_worker.sql"),
+                    include_str!("../../sql/record_worker.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
                         &worker.0,
                         &lease.org.0,
+                        &(worker_epoch as i64),
                     ],
                 )
                 .await
@@ -208,7 +213,7 @@ impl Store {
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/complete_task.sql"),
+                    include_str!("../../sql/complete_task.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -241,7 +246,7 @@ impl Store {
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/complete_save.sql"),
+                    include_str!("../../sql/complete_save.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -281,7 +286,7 @@ impl Store {
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/record_auto_checkpoint.sql"),
+                    include_str!("../../sql/record_auto_checkpoint.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -305,7 +310,7 @@ impl Store {
             self.client()
                 .await?
                 .query_opt(
-                    include_str!("../sql/select_latest_auto_checkpoint.sql"),
+                    include_str!("../../sql/select_latest_auto_checkpoint.sql"),
                     &[&lease.model.to_string(), &lease.org.0],
                 )
                 .await
@@ -336,7 +341,7 @@ impl Store {
                 .change_context(MetaError::QUERY)?;
             let Some(row) = transaction
                 .query_opt(
-                    include_str!("../sql/lock_model_to_end.sql"),
+                    include_str!("../../sql/lock_model_to_end.sql"),
                     &[&model, &(lease.generation.0 as i64), &lease.org.0],
                 )
                 .await
@@ -352,7 +357,7 @@ impl Store {
             if marked {
                 transaction
                     .execute(
-                        include_str!("../sql/end_model.sql"),
+                        include_str!("../../sql/end_model.sql"),
                         &[&model, &lease.org.0, &Json(outcome)],
                     )
                     .await
@@ -377,7 +382,7 @@ impl Store {
             self.client()
                 .await?
                 .execute(
-                    include_str!("../sql/record_released.sql"),
+                    include_str!("../../sql/record_released.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -403,7 +408,7 @@ impl Store {
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/fail_missing_task.sql"),
+                    include_str!("../../sql/fail_missing_task.sql"),
                     &[
                         &lease.model.to_string(),
                         &(lease.generation.0 as i64),
@@ -436,6 +441,7 @@ fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
         model: view::model_id(row, "id")?,
         org: OrgId(row.get("org_id")?),
         generation: Generation(row.get::<i64>("generation")? as u64),
+        worker_epoch: row.get::<i64>("worker_epoch")? as u64,
         applied: Seq(row.get::<i64>("applied")? as u64),
         base: row.get("base")?,
         base_revision: row.get("base_revision")?,

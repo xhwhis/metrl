@@ -97,3 +97,22 @@ bench *args: up
 profile:
     cargo build --profile profiling -p metrl-bin --bin metrl-server
     samply record target/profiling/metrl-server
+
+# Model-check the TLA+ protocol specs with everystate; outside `check`
+specs:
+    everystate -workers auto docs/specs/LeaseOwnership.tla
+    everystate -config docs/specs/LeaseOwnershipStaleTop.cfg docs/specs/LeaseOwnership.tla
+    everystate -config docs/specs/LeaseOwnershipJoinTop.cfg docs/specs/LeaseOwnership.tla
+    everystate -workers auto docs/specs/FencingAndEnd.tla
+    everystate -config docs/specs/FencingAndEndLiveness.cfg docs/specs/FencingAndEnd.tla
+    everystate -config docs/specs/FencingAndEndSameGenSwitch.cfg docs/specs/FencingAndEnd.tla
+    everystate -workers auto docs/specs/RecoveryAndSweep.tla
+    everystate -workers auto -config docs/specs/RecoveryAndSweepUpload.cfg docs/specs/RecoveryAndSweep.tla
+    everystate -workers auto -config docs/specs/RecoveryAndSweepTaskUpload.cfg docs/specs/RecoveryAndSweep.tla
+    everystate -workers auto -config docs/specs/RecoveryAndSweepTrim.cfg docs/specs/RecoveryAndSweep.tla
+    everystate -workers auto -config docs/specs/RecoveryAndSweepNoop.cfg docs/specs/RecoveryAndSweep.tla
+    everystate -workers auto docs/specs/GapAndFailMissing.tla
+    everystate -config docs/specs/GapAndFailMissingLive.cfg docs/specs/GapAndFailMissing.tla
+    everystate -workers auto docs/specs/CheckpointRetention.tla
+    everystate -workers auto -config docs/specs/CheckpointRetentionUpload.cfg docs/specs/CheckpointRetention.tla
+    everystate -config docs/specs/CheckpointRetentionLiveness.cfg docs/specs/CheckpointRetention.tla

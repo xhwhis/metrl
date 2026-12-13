@@ -41,17 +41,33 @@ impl Store {
     /// The sweep lock, or `None` while another server holds it.
     pub async fn try_sweep(&self) -> Result<Option<Sweep>, Report<MetaError>> {
         // Out of the pool, so the session that holds the lock ends with the
-        // sweep, even one that fails partway.
+        // sweep, even one that fails partway, and its raised statement timeout
+        // never returns to the pool.
         let client = deadpool_postgres::Object::take(self.client().await?);
         let locked = bounded(async {
             let row = client
-                .query_one(include_str!("../sql/try_sweep_lock.sql"), &[])
+                .query_one(include_str!("../../sql/try_sweep_lock.sql"), &[])
                 .await
                 .change_context(MetaError::QUERY)?;
             Columns::get::<bool>(&row, "locked")
         })
         .await?;
-        Ok(locked.then_some(Sweep(client)))
+        if !locked {
+            return Ok(None);
+        }
+        let timeout = format!("{}ms", STATEMENT_TIMEOUT.as_millis());
+        bounded(async {
+            client
+                .execute(
+                    include_str!("../../sql/set_statement_timeout.sql"),
+                    &[&timeout],
+                )
+                .await
+                .change_context(MetaError::QUERY)
+                .map(|_| ())
+        })
+        .await?;
+        Ok(Some(Sweep(client)))
     }
 }
 
@@ -62,7 +78,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_ended_auto_checkpoints.sql"),
+                    include_str!("../../sql/delete_ended_auto_checkpoints.sql"),
                     &[],
                 )
                 .await
@@ -77,7 +93,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_expired_tasks.sql"),
+                    include_str!("../../sql/delete_expired_tasks.sql"),
                     &[&ttl.as_secs_f64()],
                 )
                 .await
@@ -92,7 +108,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_dead_servers.sql"),
+                    include_str!("../../sql/delete_dead_servers.sql"),
                     &[&after.as_secs_f64()],
                 )
                 .await
@@ -107,7 +123,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_dead_workers.sql"),
+                    include_str!("../../sql/delete_dead_workers.sql"),
                     &[&after.as_secs_f64()],
                 )
                 .await
@@ -122,7 +138,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_expired_sessions.sql"),
+                    include_str!("../../sql/delete_expired_sessions.sql"),
                     &[&after.as_secs_f64()],
                 )
                 .await
@@ -138,7 +154,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_retired_prefixes.sql"),
+                    include_str!("../../sql/delete_retired_prefixes.sql"),
                     &[&grace.as_secs_f64()],
                 )
                 .await
@@ -153,7 +169,10 @@ impl Sweep {
         bounded(async {
             let row = self
                 .0
-                .query_one(include_str!("../sql/delete_expired_checkpoints.sql"), &[])
+                .query_one(
+                    include_str!("../../sql/delete_expired_checkpoints.sql"),
+                    &[],
+                )
                 .await
                 .change_context(MetaError::QUERY)?;
             Ok(Columns::get::<i64>(&row, "deleted")? as u64)
@@ -165,10 +184,12 @@ impl Sweep {
     /// deleted.
     pub async fn delete_expired_uploads(&self) -> Result<u64, Report<MetaError>> {
         bounded(async {
-            self.0
-                .execute(include_str!("../sql/delete_expired_uploads.sql"), &[])
+            let row = self
+                .0
+                .query_one(include_str!("../../sql/delete_expired_uploads.sql"), &[])
                 .await
-                .change_context(MetaError::QUERY)
+                .change_context(MetaError::QUERY)?;
+            Ok(Columns::get::<i64>(&row, "deleted")? as u64)
         })
         .await
     }
@@ -181,7 +202,7 @@ impl Sweep {
         bounded(async {
             self.0
                 .execute(
-                    include_str!("../sql/delete_ended_models.sql"),
+                    include_str!("../../sql/delete_ended_models.sql"),
                     &[&ttl.as_secs_f64()],
                 )
                 .await
@@ -204,13 +225,13 @@ impl Sweep {
                 .change_context(MetaError::QUERY)?;
             let tasks = transaction
                 .query(
-                    include_str!("../sql/select_retained_tasks.sql"),
+                    include_str!("../../sql/select_retained_tasks.sql"),
                     &[&ttl.as_secs_f64()],
                 )
                 .await
                 .change_context(MetaError::QUERY)?;
             let prefixes = transaction
-                .query(include_str!("../sql/select_retained_prefixes.sql"), &[])
+                .query(include_str!("../../sql/select_retained_prefixes.sql"), &[])
                 .await
                 .change_context(MetaError::QUERY)?;
             transaction

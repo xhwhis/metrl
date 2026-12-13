@@ -26,7 +26,7 @@ impl Store {
         self.client()
             .await?
             .execute(
-                include_str!("../sql/set_quotas.sql"),
+                include_str!("../../sql/set_quotas.sql"),
                 &[
                     &org.0,
                     &stored(quotas.weight),
@@ -48,12 +48,12 @@ impl Store {
             .await
             .change_context(MetaError::QUERY)?;
         transaction
-            .execute(include_str!("../sql/insert_org.sql"), &[&org.0])
+            .execute(include_str!("../../sql/insert_org.sql"), &[&org.0])
             .await
             .change_context(MetaError::QUERY)?;
         transaction
             .execute(
-                include_str!("../sql/insert_api_key.sql"),
+                include_str!("../../sql/insert_api_key.sql"),
                 &[&key.0.as_slice(), &org.0],
             )
             .await
@@ -69,7 +69,7 @@ impl Store {
             .client()
             .await?
             .query(
-                include_str!("../sql/list_api_keys.sql"),
+                include_str!("../../sql/list_api_keys.sql"),
                 &[&org.map(|org| org.0.as_str())],
             )
             .await
@@ -91,7 +91,7 @@ impl Store {
             .client()
             .await?
             .execute(
-                include_str!("../sql/delete_api_key.sql"),
+                include_str!("../../sql/delete_api_key.sql"),
                 &[&key.0.as_slice()],
             )
             .await

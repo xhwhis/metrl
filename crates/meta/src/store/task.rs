@@ -1,6 +1,6 @@
 //! Appending tasks to a model's log, reading them back before the change
 //! stream delivers them, and recording execution attempts. Outcomes are
-//! written in [`crate::lease`].
+//! written in [`super::lease`].
 
 use std::time::{Instant, SystemTime};
 
@@ -66,7 +66,7 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                include_str!("../sql/insert_task.sql"),
+                include_str!("../../sql/insert_task.sql"),
                 &[
                     &task.model.to_string(),
                     &(task.seq.0 as i64),
@@ -104,7 +104,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_task.sql"),
+                include_str!("../../sql/select_task.sql"),
                 &[&model.to_string(), &(seq.0 as i64), &org.0],
             )
             .await
@@ -121,7 +121,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_task_by_request.sql"),
+                include_str!("../../sql/select_task_by_request.sql"),
                 &[&request.0, &org.0],
             )
             .await
@@ -140,7 +140,7 @@ impl Store {
                 .client()
                 .await?
                 .query_one(
-                    include_str!("../sql/insert_task_attempt.sql"),
+                    include_str!("../../sql/insert_task_attempt.sql"),
                     &[
                         &lease.model.to_string(),
                         &(seq.0 as i64),
@@ -170,7 +170,7 @@ impl Store {
             self.client()
                 .await?
                 .execute(
-                    include_str!("../sql/end_task_attempt.sql"),
+                    include_str!("../../sql/end_task_attempt.sql"),
                     &[
                         &lease.model.to_string(),
                         &(seq.0 as i64),
@@ -196,7 +196,7 @@ impl Store {
             .client()
             .await?
             .query(
-                include_str!("../sql/select_task_attempts.sql"),
+                include_str!("../../sql/select_task_attempts.sql"),
                 &[&model.to_string(), &seq.map(|seq| seq.0 as i64)],
             )
             .await

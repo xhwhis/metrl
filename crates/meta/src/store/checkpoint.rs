@@ -33,7 +33,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_checkpoint.sql"),
+                include_str!("../../sql/select_checkpoint.sql"),
                 &[&id.0, &org.0],
             )
             .await
@@ -52,7 +52,7 @@ impl Store {
             self.client()
                 .await?
                 .query_opt(
-                    include_str!("../sql/select_named_checkpoint.sql"),
+                    include_str!("../../sql/select_named_checkpoint.sql"),
                     &[&model.to_string(), &view::kind_text(kind), &name, &org.0],
                 )
                 .await
@@ -74,7 +74,7 @@ impl Store {
             .client()
             .await?
             .query_one(
-                include_str!("../sql/delete_named_checkpoint.sql"),
+                include_str!("../../sql/delete_named_checkpoint.sql"),
                 &[&model.to_string(), &view::kind_text(kind), &name, &org.0],
             )
             .await
@@ -93,7 +93,7 @@ impl Store {
         self.client()
             .await?
             .execute(
-                include_str!("../sql/set_checkpoint_ttl.sql"),
+                include_str!("../../sql/set_checkpoint_ttl.sql"),
                 &[
                     &model.to_string(),
                     &view::kind_text(kind),
@@ -113,7 +113,10 @@ impl Store {
         let row = self
             .client()
             .await?
-            .query_one(include_str!("../sql/select_storage_usage.sql"), &[&org.0])
+            .query_one(
+                include_str!("../../sql/select_storage_usage.sql"),
+                &[&org.0],
+            )
             .await
             .change_context(MetaError::QUERY)?;
         Ok(StorageUsage {
@@ -135,7 +138,7 @@ impl Store {
             self.client()
                 .await?
                 .query_opt(
-                    include_str!("../sql/select_storage_full.sql"),
+                    include_str!("../../sql/select_storage_full.sql"),
                     &[&org.0, &model, &kind, &name],
                 )
                 .await
@@ -154,7 +157,7 @@ impl Store {
         self.client()
             .await?
             .execute(
-                include_str!("../sql/set_storage_limit.sql"),
+                include_str!("../../sql/set_storage_limit.sql"),
                 &[&org.0, &max_bytes.map(|bytes| bytes as i64)],
             )
             .await

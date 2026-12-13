@@ -60,14 +60,14 @@ impl Store {
             .change_context(MetaError::QUERY)?;
         transaction
             .execute(
-                include_str!("../sql/lock_org_quota.sql"),
+                include_str!("../../sql/lock_org_quota.sql"),
                 &[&"metrl_org_sessions", &org.0],
             )
             .await
             .change_context(MetaError::QUERY)?;
         let inserted = transaction
             .execute(
-                include_str!("../sql/insert_session.sql"),
+                include_str!("../../sql/insert_session.sql"),
                 &[&id.0, &org.0, &ttl.as_secs_f64(), &i64::from(max)],
             )
             .await
@@ -88,7 +88,7 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                include_str!("../sql/extend_live_session.sql"),
+                include_str!("../../sql/extend_live_session.sql"),
                 &[&id.0, &org.0, &ttl.as_secs_f64()],
             )
             .await
@@ -110,7 +110,10 @@ impl Store {
     ) -> Result<bool, Report<MetaError>> {
         self.client()
             .await?
-            .query_opt(include_str!("../sql/finish_session.sql"), &[&id.0, &org.0])
+            .query_opt(
+                include_str!("../../sql/finish_session.sql"),
+                &[&id.0, &org.0],
+            )
             .await
             .change_context(MetaError::QUERY)
             .map(|row| row.is_some())
@@ -130,7 +133,7 @@ impl Store {
             self.client()
                 .await?
                 .query(
-                    include_str!("../sql/extend_sessions.sql"),
+                    include_str!("../../sql/extend_sessions.sql"),
                     &[&ids, &orgs, &ttl.as_secs_f64()],
                 )
                 .await
@@ -156,14 +159,14 @@ impl Store {
             .change_context(MetaError::QUERY)?;
         transaction
             .execute(
-                include_str!("../sql/lock_org_quota.sql"),
+                include_str!("../../sql/lock_org_quota.sql"),
                 &[&"metrl_org_samplers", &sampler.org.0],
             )
             .await
             .change_context(MetaError::QUERY)?;
         let row = transaction
             .query_one(
-                include_str!("../sql/insert_sampler.sql"),
+                include_str!("../../sql/insert_sampler.sql"),
                 &[
                     &sampler.id.0,
                     &sampler.session.0,
@@ -196,7 +199,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_sampler_at.sql"),
+                include_str!("../../sql/select_sampler_at.sql"),
                 &[&session.0, &(seq as i64), &org.0],
             )
             .await
@@ -212,7 +215,10 @@ impl Store {
     ) -> Result<Option<Sampler>, Report<MetaError>> {
         self.client()
             .await?
-            .query_opt(include_str!("../sql/select_sampler.sql"), &[&id.0, &org.0])
+            .query_opt(
+                include_str!("../../sql/select_sampler.sql"),
+                &[&id.0, &org.0],
+            )
             .await
             .change_context(MetaError::QUERY)?
             .as_ref()

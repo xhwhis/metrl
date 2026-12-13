@@ -34,11 +34,22 @@ continue without losing or repeating steps, and SDK retries must not double-appl
 - The worker keeps the last task's response from the moment the engine returns, and
   never abandons an engine call: a timed-out or repeated call waits for the model and
   gets that response. A transient object store failure returns `UNAVAILABLE`: on the
-  input it keeps nothing, and on the output a repeated call writes it again. A
-  missing or forbidden object fails the task instead, so it cannot block the model.
-  A forward-backward pass whose output is refused keeps its outcome, because its
-  gradients are pending and replay must apply them too; its result reads as a failed
-  task, since the output is missing.
+  input it keeps nothing, and on the output a repeated call writes the remaining files
+  while inside `UPLOAD_FRESH` (`MIN_GRACE / 4 = 150s`), or restarts from the first file
+  once earlier files age past `UPLOAD_FRESH` so a sweep cannot delete part of a prefix
+  before its database row commits. A stale kept-response repeat past `UPLOAD_FRESH`
+  refreshes its objects before returning (re-reading saves from the engine, or rewriting
+  the kept forward-backward output), and the owner refreshes outputs rather than
+  committing a task row past `UPLOAD_FRESH`. Because `flush()` restarts from the first
+  file once an upload pass reaches `UPLOAD_FRESH`, a single save pass must finish within
+  150s (larger checkpoints require raising `sweep.grace` and `UPLOAD_FRESH`). Pooled
+  Postgres connections enforce a 30s server-side `statement_timeout` (while dedicated
+  sweep connections raise it to 300s), so a query cancelled on the client cannot linger
+  in Postgres past `sweep.grace` and commit a row naming swept objects. A missing or
+  forbidden object fails the
+  task instead, so it cannot block the model. A forward-backward pass whose output is
+  refused keeps its outcome, because its gradients are pending and replay must apply
+  them too; its result reads as a failed task, since the output is missing.
 - The model's trainer state stays on the worker recorded in `models.worker_id`, and a
   new owner binds the same worker. A model moves to another worker only once that
   worker is no longer registered. Binding a worker that is not the recorded one sets
@@ -71,7 +82,10 @@ continue without losing or repeating steps, and SDK retries must not double-appl
   generation. The worker keeps the saved checkpoint until the next task runs, and the
   owner retries transient call failures (including a save that outlasts the 30s call
   timeout) and database errors while the trainer stays registered, so a slow save
-  writes any remaining files and records instead of running the engine again. A
+  writes any remaining files and records instead of running the engine again. If upload
+  retries age past `UPLOAD_FRESH`, the worker restarts from the first file; if database
+  retries for `record_auto_checkpoint` age past `UPLOAD_FRESH`, the owner gives up on
+  that auto checkpoint rather than committing a prefix a sweep may have deleted. A
   non-retryable failure is tried again after the next step. If replay ever finds tasks
   after `at` already swept once the view has caught up, it checks Postgres and rebinds
   from the newer auto checkpoint. Workers do not save on SIGTERM: a save at shutdown

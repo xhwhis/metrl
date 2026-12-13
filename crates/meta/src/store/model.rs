@@ -1,5 +1,5 @@
 //! Models as created through the API. Lease and fencing state is in
-//! [`crate::lease`].
+//! [`super::lease`].
 
 use std::time::Duration;
 
@@ -9,12 +9,13 @@ use metrl_types::{Generation, Model, ModelId, OrgId, RequestId, Restore, Source,
 use crate::view::{self, Columns};
 use crate::{MetaError, Store};
 
-/// A model whose trainer state a worker holds, with the generation that bound
-/// it.
+/// A model whose trainer state a worker holds, with the generation and binding
+/// epoch that bound it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HeldModel {
     pub model: ModelId,
     pub generation: Generation,
+    pub worker_epoch: u64,
 }
 
 fn load_weights_delay() -> Option<Duration> {
@@ -54,7 +55,7 @@ impl Store {
             .change_context(MetaError::QUERY)?;
         transaction
             .execute(
-                include_str!("../sql/lock_org_quota.sql"),
+                include_str!("../../sql/lock_org_quota.sql"),
                 &[&"metrl_org_models", &model.org.0],
             )
             .await
@@ -63,7 +64,7 @@ impl Store {
         let source = model.source.as_ref();
         let row = transaction
             .query_one(
-                include_str!("../sql/create_model.sql"),
+                include_str!("../../sql/create_model.sql"),
                 &[
                     &id,
                     &model.org.0,
@@ -88,7 +89,7 @@ impl Store {
         // that the conflict waited for.
         let created = transaction
             .query_opt(
-                include_str!("../sql/select_model.sql"),
+                include_str!("../../sql/select_model.sql"),
                 &[&id, &model.org.0],
             )
             .await
@@ -113,7 +114,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_model.sql"),
+                include_str!("../../sql/select_model.sql"),
                 &[&id.to_string(), &org.0],
             )
             .await
@@ -131,7 +132,7 @@ impl Store {
         self.client()
             .await?
             .query_opt(
-                include_str!("../sql/select_model_by_request.sql"),
+                include_str!("../../sql/select_model_by_request.sql"),
                 &[&request.0, &org.0],
             )
             .await
@@ -142,8 +143,8 @@ impl Store {
     }
 
     /// Subset of `held` on `worker` whose trainer state is orphaned: the model
-    /// was deleted, already ended, or moved to a newer generation whose
-    /// recorded trainer is not `worker`.
+    /// was deleted, already ended, or moved to a newer generation or binding
+    /// epoch whose recorded trainer is not `worker`.
     pub async fn stale_held_models(
         &self, worker: WorkerId, held: &[HeldModel],
     ) -> Result<Vec<HeldModel>, Report<MetaError>> {
@@ -152,11 +153,12 @@ impl Store {
         }
         let ids: Vec<String> = held.iter().map(|entry| entry.model.to_string()).collect();
         let generations: Vec<i64> = held.iter().map(|entry| entry.generation.0 as i64).collect();
+        let epochs: Vec<i64> = held.iter().map(|entry| entry.worker_epoch as i64).collect();
         self.client()
             .await?
             .query(
-                include_str!("../sql/select_stale_held_models.sql"),
-                &[&worker.0, &ids, &generations],
+                include_str!("../../sql/select_stale_held_models.sql"),
+                &[&worker.0, &ids, &generations, &epochs],
             )
             .await
             .change_context(MetaError::QUERY)?
@@ -165,6 +167,7 @@ impl Store {
                 Ok(HeldModel {
                     model: view::model_id(row, "model_id")?,
                     generation: Generation(Columns::get::<i64>(row, "generation")? as u64),
+                    worker_epoch: Columns::get::<i64>(row, "worker_epoch")? as u64,
                 })
             })
             .collect()

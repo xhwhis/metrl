@@ -14,7 +14,8 @@ WITH upload AS (
 retired AS (
     INSERT INTO retired_prefixes (prefix, org_id)
     SELECT prefix, org_id FROM upload
-    ON CONFLICT (prefix) DO NOTHING
+    ON CONFLICT (prefix) DO UPDATE
+        SET retired_at = GREATEST(retired_prefixes.retired_at, now())
 ),
 model AS (
     INSERT INTO models (

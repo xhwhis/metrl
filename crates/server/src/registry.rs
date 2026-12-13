@@ -267,6 +267,7 @@ impl Registration {
                         server::HeldModel {
                             model_id: entry.model.to_string(),
                             generation: entry.generation.0,
+                            worker_epoch: entry.worker_epoch,
                         }
                     })
                     .collect()
@@ -353,9 +354,13 @@ fn held_model(held: &server::HeldModel) -> Result<HeldModel, Report<ServerError>
     i64::try_from(held.generation).change_context_lazy(|| {
         ServerError::invalid("held_models.generation must fit in a signed 64-bit integer")
     })?;
+    i64::try_from(held.worker_epoch).change_context_lazy(|| {
+        ServerError::invalid("held_models.worker_epoch must fit in a signed 64-bit integer")
+    })?;
     Ok(HeldModel {
         model,
         generation: Generation(held.generation),
+        worker_epoch: held.worker_epoch,
     })
 }
 

@@ -60,6 +60,10 @@ message BindRequest {
   // rebuild the server gave up on does not run it again.
   bool rebuild = 10;
   Tenant tenant = 11;
+  // Monotonic per-generation binding epoch, incremented on each Bind call so
+  // switching trainers within one generation fences older bindings and lets
+  // registration drop the previous trainer.
+  uint64 worker_epoch = 13;
 }
 
 message BindResponse {
@@ -85,6 +89,7 @@ message ExecuteRequest {
   // rebuilds it instead of trusting a state that may hold part of the task.
   bool replay = 10;
   Tenant tenant = 11;
+  uint64 worker_epoch = 12;
 }
 
 // Reads a Tinker `ForwardBackwardRequest` from `input_key` and writes a Tinker
@@ -178,6 +183,7 @@ message CheckpointRequest {
   uint64 seq = 4;
   string prefix = 5;
   Tenant tenant = 6;
+  uint64 worker_epoch = 7;
 }
 
 message CheckpointResponse {}

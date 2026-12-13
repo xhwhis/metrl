@@ -159,11 +159,21 @@ def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_pa
             (saver, "weights", replacement),
             (uploads["live"], "upload", "adapter_model.safetensors"),
         }
-        # Expired checkpoints retire into `retired_prefixes` for `sweep.grace`
-        # before their files are dropped.
+        # Expired checkpoints and uploads retire into `retired_prefixes` for
+        # `sweep.grace` before their files are dropped.
         wait_for(
-            lambda: stored(objects) == kept | {(saver, "weights", expiring_req)},
-            "sweeps dropped an expired checkpoint during grace, or kept an unreferenced object",
+            lambda: (
+                stored(objects)
+                == kept
+                | {
+                    (saver, "weights", expiring_req),
+                    (uploads["expired"], "upload", "adapter_model.safetensors"),
+                }
+            ),
+            (
+                "sweeps dropped an expired checkpoint or upload during grace,"
+                " or kept an unreferenced object"
+            ),
             timeout=60,
         )
         cluster.psql("backdate_retired_prefixes", age="700")
@@ -1384,3 +1394,105 @@ def test_sweeps_reclaim_ended_models(cluster: Cluster) -> None:
             "sweeps kept a deleted checkpoint's files past the grace period",
             timeout=30,
         )
+
+
+@pytest.mark.parametrize("local_objects", [True])
+@pytest.mark.parametrize(
+    "worker_extra_env",
+    [
+        {
+            "FAILPOINTS": (
+                "worker_upload_fresh_ms=return(2000);worker_unavailable_output=2*off->4*return->off"
+            )
+        }
+    ],
+)
+def test_stale_multifile_save_rewrites_swept_first_file(cluster: Cluster) -> None:
+    """When a multi-file save's first file lands, retries on the second file cross
+    the upload freshness window, and a sweep removes the aged first file in between,
+    the worker restarts from the first file so the committed checkpoint is complete
+    and loads cleanly."""
+    alpha = {"x-api-key": cluster.key("alpha")}
+    objects = cluster.object_dir
+    assert objects is not None, "the cluster keeps objects in a local directory"
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        model = create(client, alpha, session, 0)
+        # Put #1 (forward_backward seq 1) consumes the first `off`; seq 2 is optim_step.
+        run(client, alpha, model, range(1, 3))
+
+        started = time.monotonic()
+        save_resp = client.post(
+            "/api/v1/save_weights",
+            headers=alpha,
+            json={"model_id": model, "seq_id": 3, "path": "stale-retry"},
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        save_req = save_resp.json()["request_id"]
+
+        prefix_dir = objects.joinpath("orgs", "alpha", "models", model, "weights", save_req, "g1")
+        weights_file = prefix_dir / "weights.safetensors"
+        manifest_file = prefix_dir / "manifest.json"
+        # Put #2 (weights.safetensors) consumes the second `off`, then optimizer.safetensors
+        # fails transiently across the 2s freshness window. Delete weights.safetensors while
+        # retries are in flight, standing for a sweep past sweep.grace.
+        wait_for(
+            weights_file.exists,
+            "first checkpoint file never landed before retry failure",
+            timeout=15,
+        )
+        assert not manifest_file.exists(), (
+            "manifest landed before worker_unavailable_output blocked optimizer.safetensors"
+        )
+        weights_file.unlink()
+        assert not weights_file.exists()
+
+        saved = outcome(client, alpha, save_req, timeout=30)
+        assert saved == {"path": f"tinker://{model}/weights/stale-retry", "type": "save_weights"}
+        assert time.monotonic() - started >= 3.0, (
+            "worker_unavailable_output did not stall retries across the freshness window"
+        )
+        for filename in ("weights.safetensors", "optimizer.safetensors", "manifest.json"):
+            assert (prefix_dir / filename).is_file(), (
+                f"committed checkpoint missed {filename} after mid-upload deletion"
+            )
+
+        # Loading the checkpoint and stepping proves the rewritten files are valid
+        # and match continuing directly on `model`.
+        loaded_resp = client.post(
+            "/api/v1/load_weights",
+            headers=alpha,
+            json={
+                "session_id": session,
+                "model_seq_id": 1,
+                "path": f"tinker://{model}/weights/stale-retry",
+                "optimizer": True,
+            },
+        )
+        assert loaded_resp.status_code == 200, loaded_resp.text
+        restored = loaded_resp.json()["model_id"]
+        assert outcome(client, alpha, loaded_resp.json()["request_id"]) == {
+            "model_id": restored,
+            "path": f"tinker://{model}/weights/stale-retry",
+            "type": "load_weights",
+        }
+        # Same forward_backward + optim_step on both models (explicitly, because
+        # `save_weights` took odd seq 3 so `model`'s next step starts on even seq 4).
+        m_fb = client.post(
+            "/api/v1/forward_backward", headers=alpha, content=forward_backward(model, 4)
+        ).json()["request_id"]
+        m_step = client.post(
+            "/api/v1/optim_step",
+            headers=alpha,
+            json={"model_id": model, "seq_id": 5, "adam_params": ADAM.model_dump()},
+        ).json()["request_id"]
+        r_fb = client.post(
+            "/api/v1/forward_backward", headers=alpha, content=forward_backward(restored, 1)
+        ).json()["request_id"]
+        r_step = client.post(
+            "/api/v1/optim_step",
+            headers=alpha,
+            json={"model_id": restored, "seq_id": 2, "adam_params": ADAM.model_dump()},
+        ).json()["request_id"]
+        assert outcome(client, alpha, r_fb) == outcome(client, alpha, m_fb)
+        assert outcome(client, alpha, r_step) == outcome(client, alpha, m_step)

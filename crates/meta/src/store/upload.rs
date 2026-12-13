@@ -47,7 +47,7 @@ impl Store {
             .change_context(MetaError::QUERY)?;
         transaction
             .execute(
-                include_str!("../sql/lock_org_quota.sql"),
+                include_str!("../../sql/lock_org_quota.sql"),
                 &[&"metrl_org_uploads", &org.0],
             )
             .await
@@ -55,7 +55,7 @@ impl Store {
         // Ranks are stored as integer; the API bounds them.
         let inserted = transaction
             .execute(
-                include_str!("../sql/insert_upload.sql"),
+                include_str!("../../sql/insert_upload.sql"),
                 &[
                     &id.0,
                     &org.0,
@@ -81,7 +81,10 @@ impl Store {
     ) -> Result<Option<Upload>, Report<MetaError>> {
         self.client()
             .await?
-            .query_opt(include_str!("../sql/select_upload.sql"), &[&id.0, &org.0])
+            .query_opt(
+                include_str!("../../sql/select_upload.sql"),
+                &[&id.0, &org.0],
+            )
             .await
             .change_context(MetaError::QUERY)?
             .map(|row| {
@@ -104,7 +107,7 @@ impl Store {
             .client()
             .await?
             .query_one(
-                include_str!("../sql/finish_upload.sql"),
+                include_str!("../../sql/finish_upload.sql"),
                 &[
                     &id.0,
                     &finished.model.to_string(),

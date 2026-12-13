@@ -6,6 +6,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
+use std::time::Duration;
 
 use config::{Config, Environment, File, FileFormat};
 use error_stack::{Report, ResultExt};
@@ -57,11 +58,17 @@ pub struct SweepConfig {
     pub grace: u64,
 }
 
-/// A sweep picks its cutoff once it has read which objects rows name, up to
-/// its 300s statement timeout after the rows it read, and objects are written
-/// before the rows that name them. An object younger than the rows' age plus
-/// that gap must stay, so the grace covers both.
+/// Minimum `sweep.grace` in seconds. Objects are written before the rows that
+/// name them, and sweeps take their cutoff before reading retained rows, so
+/// [`UPLOAD_FRESH`] plus record retries stay well inside this grace.
 const MIN_GRACE: u64 = 600;
+
+/// Freshness window for unrecorded object uploads and retries before their
+/// database row commits. Worker uploads (`UPLOAD_FRESH`), worker call timeout
+/// (30s), server commit retries (`UPLOAD_FRESH + 5s`), and Postgres timeouts
+/// (5s client / 30s server `statement_timeout`) together stay within 370s,
+/// well below the minimum `sweep.grace` (600s).
+pub const UPLOAD_FRESH: Duration = Duration::from_secs(MIN_GRACE / 4);
 
 fn grace<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     use serde::de::Error;

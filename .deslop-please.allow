@@ -6,6 +6,10 @@
 # hiding them behind extra layers would add indirection without a new concept.
 shallow-module metrl_object
 
+# Thin typed SQL repository facade over `crates/meta/sql/*.sql`; each method
+# wraps one query on `Store` while stateful logic lives in `view` and `cdc`.
+shallow-module metrl_meta::store
+
 # Shared telemetry setup and W3C trace propagation helpers; wrapping stateless
 # trace functions in a dummy struct to satisfy the function ratio would be a hack.
 shallow-module metrl_telemetry

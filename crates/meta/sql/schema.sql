@@ -94,9 +94,11 @@ CREATE TABLE models (
     handoff_to uuid,
     -- Every task up to this seq has run or failed.
     applied bigint NOT NULL DEFAULT 0,
-    -- The trainer that holds the model's state. Cleared once the model ended
-    -- and that trainer dropped it.
+    -- The trainer that holds the model's state, and the binding epoch within
+    -- `generation` that recorded it (reset to 0 on a new generation). Cleared
+    -- once the model ended and that trainer dropped its state.
     worker_id uuid,
+    worker_epoch bigint NOT NULL DEFAULT 0 CHECK (worker_epoch >= 0),
     -- When its owner ended the model, after its session ended. It takes no
     -- more tasks, and no server takes it once its trainer dropped its state.
     ended_at timestamptz,

@@ -882,7 +882,19 @@ def test_model_back_on_a_trainer_that_lost_it_starts_from_the_log(
             "sweeps never deleted the tasks the auto checkpoint covers",
             timeout=60,
         )
+        # Same generation moved `model` from `first` to `second`: resuming `first`
+        # must drop its orphaned state for `model` on re-registration while keeping
+        # `reference` (still recorded on `first`) and leaving `model` live on `second`.
+        second_metrics_url = f"http://127.0.0.1:{system_port}/metrics"
+        assert cluster.psql("model_generation", model=model) == "1"
+        assert cluster.metrics(second_metrics_url).get("metrl_trainer_models") == 1
         first.send_signal(signal.SIGCONT)
+        wait_for(
+            lambda: cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 1,
+            "the first trainer kept orphaned state for `model` after same-generation switch",
+            timeout=25,
+        )
+        assert cluster.metrics(second_metrics_url).get("metrl_trainer_models") == 1
         second.terminate()
         assert second.wait(timeout=30) == 0, "the second trainer must unregister and stop"
 

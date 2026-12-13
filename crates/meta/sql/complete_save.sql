@@ -34,7 +34,8 @@ retired AS (
     INSERT INTO retired_prefixes (prefix, org_id)
     SELECT replaced_prefix, $6::text FROM inserted
     WHERE replaced_prefix IS NOT NULL AND replaced_prefix <> prefix
-    ON CONFLICT (prefix) DO NOTHING
+    ON CONFLICT (prefix) DO UPDATE
+        SET retired_at = GREATEST(retired_prefixes.retired_at, now())
 ),
 recorded AS (
     UPDATE tasks

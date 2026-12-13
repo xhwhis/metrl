@@ -239,6 +239,7 @@ async fn stay_registered<T: Trainer>(
                 server::HeldModel {
                     model_id: held.model.to_string(),
                     generation: held.generation.0,
+                    worker_epoch: held.worker_epoch,
                 }
             })
             .collect();
@@ -278,13 +279,19 @@ async fn stay_registered<T: Trainer>(
                         };
                         let training = Arc::clone(&training);
                         let generation = Generation(held.generation);
+                        let worker_epoch = held.worker_epoch;
                         tokio::spawn(
-                            async move { training.release_stale(model, generation).await }
-                                .instrument(tracing::info_span!(
-                                    "release_orphan",
-                                    model_id = %model,
-                                    generation = generation.0
-                                )),
+                            async move {
+                                training
+                                    .release_stale(model, generation, worker_epoch)
+                                    .await;
+                            }
+                            .instrument(tracing::info_span!(
+                                "release_orphan",
+                                model_id = %model,
+                                generation = generation.0,
+                                worker_epoch
+                            )),
                         );
                     }
                 }

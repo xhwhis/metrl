@@ -18,7 +18,7 @@ impl Store {
             self.client()
                 .await?
                 .execute(
-                    include_str!("../sql/insert_server.sql"),
+                    include_str!("../../sql/insert_server.sql"),
                     &[&id.0, &i64::from(tag), &peer_addr, &ttl.as_secs_f64()],
                 )
                 .await
@@ -37,7 +37,7 @@ impl Store {
             self.client()
                 .await?
                 .execute(
-                    include_str!("../sql/extend_server.sql"),
+                    include_str!("../../sql/extend_server.sql"),
                     &[&id.0, &ttl.as_secs_f64()],
                 )
                 .await
@@ -53,7 +53,7 @@ impl Store {
         let at = Instant::now();
         client
             .query_opt(
-                include_str!("../sql/select_server_by_tag.sql"),
+                include_str!("../../sql/select_server_by_tag.sql"),
                 &[&i64::from(tag)],
             )
             .await
@@ -67,7 +67,7 @@ impl Store {
         store::bounded(async {
             self.client()
                 .await?
-                .execute(include_str!("../sql/delete_server.sql"), &[&id.0])
+                .execute(include_str!("../../sql/delete_server.sql"), &[&id.0])
                 .await
                 .change_context(MetaError::QUERY)
                 .map(|_| ())

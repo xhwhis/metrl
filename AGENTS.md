@@ -26,10 +26,10 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 
 Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `just`, `prek`,
 `taplo`, `typos`, `cargo-shear`, `deslop-please`, `cargo-nextest`, Docker, `psql`;
-`samply` for profiling.
+`samply` for profiling, `everystate` for protocol specs.
 
 `just setup | up | db-reset | dev | worker | cluster | key | rl | fmt | lint | test |
-test-mlx | check | tinker-proto | bench | profile`
+test-mlx | check | tinker-proto | bench | profile | specs`
 
 `just check` runs everything CI runs except the stable-toolchain build, the image build,
 and the macOS job, which `just test-mlx` runs.

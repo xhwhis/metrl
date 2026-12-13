@@ -4,7 +4,7 @@
 //! `load_weights` reads.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
@@ -190,7 +190,7 @@ impl Training {
             .attach(format!("max_lora_rank {}", base.max_lora_rank)));
         }
         let Some(Staged { prefix, size_bytes }) =
-            self.stage_upload(org, model, &upload, &base).await?
+            self.stage_upload(org, id, model, &upload, &base).await?
         else {
             return Ok(path);
         };
@@ -225,7 +225,7 @@ impl Training {
     /// its safetensors contents, and writes its PEFT config and manifest.
     /// Returns `Ok(None)` if a concurrent call already finished the upload.
     async fn stage_upload(
-        &self, org: &OrgId, model: ModelId, upload: &Upload, base: &Base,
+        &self, org: &OrgId, id: UploadId, model: ModelId, upload: &Upload, base: &Base,
     ) -> Result<Option<Staged>, Report<ServerError>> {
         let uploaded = format!("{}{ADAPTER_MODEL}", upload.prefix);
         let Some(size) = self
@@ -236,6 +236,10 @@ impl Training {
         else {
             if self.upload_finished(org, model).await? {
                 return Ok(None);
+            }
+            if self.upload_expired(org, id).await? {
+                return Err(Report::new(ServerError::not_found())
+                    .attach(format!("upload {} expired", id.0)));
             }
             return Err(Report::new(ServerError::invalid(
                 "adapter_model.safetensors was not uploaded",
@@ -256,6 +260,7 @@ impl Training {
         }
         // Copied before it is checked, so a put after the check cannot change
         // what it checked.
+        let started = Instant::now();
         let prefix = metrl_object::uploaded(org, model, RequestId(Uuid::now_v7()));
         let copied = format!("{prefix}{ADAPTER_MODEL}");
         if let Err(report) = self
@@ -264,10 +269,14 @@ impl Training {
             .await
             .map_err(training::object_store)
         {
-            if report.current_context().kind == ErrorKind::Internal
-                && self.upload_finished(org, model).await?
-            {
-                return Ok(None);
+            if report.current_context().kind == ErrorKind::Internal {
+                if self.upload_finished(org, model).await? {
+                    return Ok(None);
+                }
+                if self.upload_expired(org, id).await? {
+                    return Err(Report::new(ServerError::not_found())
+                        .attach(format!("upload {} expired", id.0)));
+                }
             }
             return Err(report);
         }
@@ -282,7 +291,29 @@ impl Training {
             }
         };
         let size_bytes = size + self.write_config(&prefix, base, upload.lora_rank).await?;
+        // Never commit a checkpoint whose staged files may have aged past
+        // `sweep.grace` during slow copies or retries.
+        if started.elapsed() >= metrl_config::UPLOAD_FRESH {
+            self.discard(&prefix, &[ADAPTER_MODEL, ADAPTER_CONFIG, MANIFEST])
+                .await;
+            return Err(Report::new(ServerError::unavailable(
+                "upload staging outlasted freshness window",
+            ))
+            .attach(format!("upload {}", id.0)));
+        }
         Ok(Some(Staged { prefix, size_bytes }))
+    }
+
+    /// Whether the unfinished upload row has expired or been swept since
+    /// `finish_upload` first read it.
+    async fn upload_expired(&self, org: &OrgId, id: UploadId) -> Result<bool, Report<ServerError>> {
+        let upload = self
+            .store
+            .upload(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("upload {}", id.0))?;
+        Ok(upload.is_none())
     }
 
     /// Whether a finish recorded the checkpoint of the upload that becomes

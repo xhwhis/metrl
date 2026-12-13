@@ -50,12 +50,16 @@ pub(super) struct Binding {
     /// follows the log; any other drops what it holds for the model.
     recorded: Option<WorkerId>,
     /// A trainer this generation sent a `Bind` to that is not recorded in
-    /// `models.worker_id` yet, so an ending model still records and releases
-    /// it.
-    unrecorded: Option<WorkerId>,
-    /// The worker accepted this generation's Bind, and its state reflects
-    /// every applied task.
+    /// `models.worker_id` yet, with that Bind's epoch, so an ending model
+    /// still records and releases it.
+    unrecorded: Option<(WorkerId, u64)>,
+    /// The worker accepted this generation's Bind at `epoch`, and its state
+    /// reflects every applied task.
     bound: bool,
+    /// Per-generation binding epoch, incremented on every `Bind` so switching
+    /// trainers within one generation fences older bindings and lets
+    /// registration drop the previous trainer.
+    epoch: u64,
     /// Optimizer steps applied after the newest auto checkpoint.
     steps: usize,
 }
@@ -89,6 +93,7 @@ impl Binding {
             recorded: lease.worker,
             unrecorded: None,
             bound: false,
+            epoch: lease.worker_epoch,
             steps,
         }
     }
@@ -145,44 +150,62 @@ pub(super) async fn execute(owner: Owner, task: Task, mut binding: Binding) -> F
     let queued = task.created_at.elapsed();
     let dispatched = Instant::now();
     let mut sent = Sent::Unresolved;
-    let outcome = loop {
-        match attempt(&owner, &task, &mut sent, &mut binding).await {
-            Attempt::Done(outcome) => break outcome,
-            Attempt::Retry { after } => {
-                tokio::select! {
-                    biased;
-                    () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
-                    () = tokio::time::sleep(after) => {}
+    let (outcome, recorded) = 'dispatch: loop {
+        let outcome = loop {
+            match attempt(&owner, &task, &mut sent, &mut binding).await {
+                Attempt::Done(outcome) => break outcome,
+                Attempt::Retry { after } => {
+                    tokio::select! {
+                        biased;
+                        () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
+                        () = tokio::time::sleep(after) => {}
+                    }
                 }
+                Attempt::Ended => return end_dispatch(&owner, binding).await,
+                Attempt::Fenced => return Finished::Fenced,
             }
-            Attempt::Ended => return end_dispatch(&owner, binding).await,
-            Attempt::Fenced => return Finished::Fenced,
-        }
-    };
-    if let Outcome::Failed { category, message } = &outcome {
-        tracing::info!(?category, message, "task failed");
-        if *category == ErrorCategory::Server {
-            tracing::Span::current().record("otel.status_code", "error");
-        }
-    }
-    let recorded = loop {
-        let result = tokio::select! {
-            biased;
-            () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
-            result = record(&owner, &task, &outcome) => result,
         };
-        match result {
-            Ok(Recorded::Fenced) => return Finished::Fenced,
-            Ok(recorded) => break recorded,
-            Err(report) => {
-                tracing::warn!(error = ?report, "cannot record the task's outcome");
-                tokio::select! {
-                    biased;
-                    () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
+        if let Outcome::Failed { category, message } = &outcome {
+            tracing::info!(?category, message, "task failed");
+            if *category == ErrorCategory::Server {
+                tracing::Span::current().record("otel.status_code", "error");
             }
         }
+        let executed = Instant::now();
+        let has_objects = has_objects(&outcome);
+        let recorded = loop {
+            // Never commit a row pointing at objects that may have aged past
+            // `sweep.grace` while database writes failed; ask the trainer to
+            // refresh them first. The extra 5s ensures the worker's own
+            // `UPLOAD_FRESH` check has also elapsed despite monotonic drift.
+            if has_objects
+                && executed.elapsed() >= metrl_config::UPLOAD_FRESH + Duration::from_secs(5)
+            {
+                tracing::warn!(
+                    seq = task.seq.0,
+                    "task outputs aged past upload freshness window before recording; refreshing"
+                );
+                continue 'dispatch;
+            }
+            let result = tokio::select! {
+                biased;
+                () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
+                result = record(&owner, &task, &outcome) => result,
+            };
+            match result {
+                Ok(Recorded::Fenced) => return Finished::Fenced,
+                Ok(recorded) => break recorded,
+                Err(report) => {
+                    tracing::warn!(error = ?report, "cannot record the task's outcome");
+                    tokio::select! {
+                        biased;
+                        () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+            }
+        };
+        break (outcome, recorded);
     };
     // Timed only by the owner that recorded the outcome, so each task counts
     // once.
@@ -216,15 +239,26 @@ pub(super) async fn execute(owner: Owner, task: Task, mut binding: Binding) -> F
     }
 }
 
+/// Whether recording `outcome` references objects written to the object store.
+fn has_objects(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::ForwardBackward { .. }
+            | Outcome::SaveWeightsForSampler { .. }
+            | Outcome::SaveWeights { .. }
+            | Outcome::SaveWeightsExternal { .. }
+    )
+}
+
 /// Records any trainer a Bind was sent to before stopping for an ending model,
 /// so the end step releases it too. False once a newer generation owns the
 /// model.
 pub(super) async fn record_unrecorded(owner: &Owner, binding: Binding) -> bool {
-    let Some(worker) = binding.unrecorded else {
+    let Some((worker, epoch)) = binding.unrecorded else {
         return true;
     };
     loop {
-        match owner.store.record_worker(&owner.lease, worker).await {
+        match owner.store.record_worker(&owner.lease, worker, epoch).await {
             Ok(current) => return current,
             Err(report) => {
                 tracing::warn!(error = ?report, "cannot record the ending model's trainer");
@@ -257,6 +291,7 @@ async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> b
         worker_id: worker.0.to_string(),
         model_id: lease.model.to_string(),
         generation: lease.generation.0,
+        worker_epoch: binding.epoch,
         seq: task.seq.0,
         prefix: prefix.clone(),
         tenant: Some(tenant(owner)),
@@ -288,11 +323,23 @@ async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> b
             }
         }
     }
+    let uploaded = Instant::now();
     let checkpoint = AutoCheckpoint {
         seq: task.seq,
         prefix,
     };
     loop {
+        // Give up once the uploaded files approach `sweep.grace` rather than
+        // recording a prefix a sweep may have deleted; the next step tries
+        // again.
+        if uploaded.elapsed() >= metrl_config::UPLOAD_FRESH {
+            tracing::warn!(
+                seq = task.seq.0,
+                "giving up on recording auto checkpoint past upload freshness window"
+            );
+            metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed").increment(1);
+            return true;
+        }
         match owner.store.record_auto_checkpoint(lease, &checkpoint).await {
             Ok(true) => {
                 binding.steps = 0;
@@ -704,6 +751,7 @@ async fn attempt(owner: &Owner, task: &Task, sent: &mut Sent, binding: &mut Bind
                 worker_id: live.id.0.to_string(),
                 model_id: lease.model.to_string(),
                 generation: lease.generation.0,
+                worker_epoch: binding.epoch,
                 seq: task.seq.0,
                 task: resolved,
                 replay: false,
@@ -751,31 +799,14 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
     }
     // Loaded only by a trainer that does not hold the model yet, or rebuilds
     // it.
-    let source = match &checkpoint {
-        Some(checkpoint) => {
-            Some(bind_request::Source::State(worker::LoadState {
-                prefix: checkpoint.prefix.clone(),
-                optimizer: true,
-            }))
-        }
-        None => {
-            lease.source.as_ref().map(|source| {
-                let prefix = source.prefix.clone();
-                match source.restore {
-                    Restore::State { optimizer } => {
-                        bind_request::Source::State(worker::LoadState { prefix, optimizer })
-                    }
-                    Restore::Adapter => {
-                        bind_request::Source::Adapter(worker::LoadAdapter { prefix })
-                    }
-                }
-            })
-        }
-    };
+    let source = bind_source(lease, checkpoint.as_ref());
+    binding.epoch += 1;
+    let epoch = binding.epoch;
     let request = BindRequest {
         worker_id: live.id.0.to_string(),
         model_id: lease.model.to_string(),
         generation: lease.generation.0,
+        worker_epoch: epoch,
         base: lease.base.clone(),
         lora_rank: lease.lora_rank,
         seed: lease.seed,
@@ -785,8 +816,9 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
         rebuild: binding.recorded != Some(live.id),
         tenant: Some(tenant(owner)),
     };
-    if binding.recorded != Some(live.id) {
-        binding.unrecorded = Some(live.id);
+    let previous_unrecorded = binding.unrecorded;
+    if binding.recorded != Some(live.id) || binding.unrecorded.is_some() {
+        binding.unrecorded = Some((live.id, epoch));
     }
     // Not cancelled on `owner.ended`: once sent, the worker runs the Bind to
     // completion, so waiting lets `record_worker` record the trainer before
@@ -794,12 +826,14 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
     let at = match live.client.bind(request).await {
         Ok(response) => Seq(response.into_inner().at),
         Err(status) => {
-            // On these codes the worker left no new state for this Bind.
+            // On these codes the worker left no new state for this Bind;
+            // keep any earlier unrecorded trainer from a previous timed-out
+            // Bind intact.
             if matches!(
                 status.code(),
                 Code::FailedPrecondition | Code::Aborted | Code::InvalidArgument
             ) {
-                binding.unrecorded = None;
+                binding.unrecorded = previous_unrecorded;
             }
             if owner.ended.is_cancelled() {
                 return Err(Attempt::Ended);
@@ -817,7 +851,7 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
             return Err(rejected(&status, binding));
         }
     };
-    match owner.store.record_worker(lease, live.id).await {
+    match owner.store.record_worker(lease, live.id, epoch).await {
         Ok(true) => {
             binding.recorded = Some(live.id);
             binding.unrecorded = None;
@@ -834,6 +868,33 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
             }
             Err(Attempt::Retry {
                 after: Duration::from_secs(1),
+            })
+        }
+    }
+}
+
+/// The checkpoint a trainer starts from when building the model's state: the
+/// newest auto checkpoint when one exists, else the model's own `load_weights`
+/// source.
+fn bind_source(lease: &Lease, checkpoint: Option<&AutoCheckpoint>) -> Option<bind_request::Source> {
+    match checkpoint {
+        Some(checkpoint) => {
+            Some(bind_request::Source::State(worker::LoadState {
+                prefix: checkpoint.prefix.clone(),
+                optimizer: true,
+            }))
+        }
+        None => {
+            lease.source.as_ref().map(|source| {
+                let prefix = source.prefix.clone();
+                match source.restore {
+                    Restore::State { optimizer } => {
+                        bind_request::Source::State(worker::LoadState { prefix, optimizer })
+                    }
+                    Restore::Adapter => {
+                        bind_request::Source::Adapter(worker::LoadAdapter { prefix })
+                    }
+                }
             })
         }
     }
@@ -902,6 +963,7 @@ async fn replay(
             worker_id: live.id.0.to_string(),
             model_id: owner.lease.model.to_string(),
             generation: owner.lease.generation.0,
+            worker_epoch: binding.epoch,
             seq: task.seq.0,
             task: Some(sent),
             replay: true,
@@ -986,13 +1048,9 @@ fn rejected(status: &Status, binding: &mut Binding) -> Attempt {
                 after: Duration::from_secs(1),
             }
         }
-        // A newer generation has run on the worker; the lease supervisor
-        // stops this actor once it learns the same.
-        Code::Aborted => {
-            Attempt::Retry {
-                after: Duration::from_secs(3),
-            }
-        }
+        // A newer generation or a later seq has run on the worker, so this
+        // generation no longer owns the model.
+        Code::Aborted => Attempt::Fenced,
         // The worker has not seen this generation's Bind, or another worker
         // now answers at its address.
         Code::FailedPrecondition => {

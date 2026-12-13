@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use error_stack::Report;
@@ -101,6 +101,7 @@ impl Slots {
                     HeldModel {
                         model,
                         generation: bound.generation,
+                        worker_epoch: bound.worker_epoch,
                     }
                 })
             })
@@ -162,16 +163,20 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A model whose trainer state this worker holds, with the generation that
-/// bound it.
+/// A model whose trainer state this worker holds, with the generation and
+/// binding epoch that bound it.
 pub(crate) struct HeldModel {
     pub(crate) model: ModelId,
     pub(crate) generation: Generation,
+    pub(crate) worker_epoch: u64,
 }
 
 /// A model whose trainer state lives on this worker.
 struct Bound {
     generation: Generation,
+    /// Per-generation binding epoch from the `Bind` that established or
+    /// refreshed this state.
+    worker_epoch: u64,
     /// The org and weight that bound it, reused if registration reconciles an
     /// orphaned state.
     tenant: worker::Tenant,
@@ -202,9 +207,7 @@ impl Bound {
 struct Ran {
     seq: Seq,
     response: ExecuteResponse,
-    /// Outputs not yet in the object store, in write order; a repeated call
-    /// writes the rest.
-    unwritten: Vec<Output>,
+    uploads: UploadState,
 }
 
 /// An auto checkpoint the engine saved, kept until the next task advances
@@ -212,9 +215,77 @@ struct Ran {
 struct Checkpointed {
     seq: Seq,
     prefix: String,
-    /// Files not yet in the object store, in write order; a repeated call
-    /// writes the rest.
-    unwritten: Vec<Output>,
+    uploads: UploadState,
+}
+
+/// How a task's or auto checkpoint's object-store outputs are tracked across
+/// retries. Keeping the full list until every file lands lets a retry past
+/// [`upload_fresh`] rewrite from the first file before a sweep deletes earlier
+/// ones.
+enum UploadState {
+    /// No outputs to write (or dropped on replay or permanent rejection).
+    None,
+    /// Outputs not all written yet, in write order.
+    Pending {
+        outputs: Vec<Output>,
+        next: usize,
+        /// When `outputs[0]` started writing in the current pass.
+        first_put: Option<Instant>,
+    },
+    /// Every output landed starting at `first_put`. `kept` holds the single
+    /// forward-backward output so a stale repeat can rewrite it without
+    /// running the engine again; saves leave it `None` and re-read the engine.
+    Written {
+        first_put: Instant,
+        kept: Option<Output>,
+    },
+}
+
+impl UploadState {
+    fn pending(outputs: Vec<Output>) -> Self {
+        if outputs.is_empty() {
+            Self::None
+        } else {
+            Self::Pending {
+                outputs,
+                next: 0,
+                first_put: None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AfterUpload {
+    /// Free output bytes once every file lands; stale repeats re-read the
+    /// engine.
+    Drop,
+    /// Keep the single output after upload so a stale repeat can rewrite it
+    /// without running the engine again.
+    Keep,
+}
+
+enum FlushError {
+    /// Object store permanently rejected the write.
+    Rejected(Report<ObjectError>),
+    /// Transient write failure or upload outlasted [`upload_fresh`]; retryable.
+    Retry(Report<WorkerError>),
+}
+
+/// How to regenerate a completed save's files on a stale kept-response repeat.
+enum Refresh {
+    State(String),
+    Adapter(String),
+}
+
+fn upload_fresh() -> Duration {
+    // Chaos tests shorten the freshness window so a multi-file upload retry
+    // crosses it in seconds instead of waiting minutes.
+    fail::fail_point!("worker_upload_fresh_ms", |arg| {
+        arg.and_then(|value| value.parse().ok())
+            .map_or(metrl_config::UPLOAD_FRESH, Duration::from_millis)
+    });
+    metrl_config::UPLOAD_FRESH
 }
 
 fn checkpoint_delay() -> Option<Duration> {
@@ -284,13 +355,15 @@ impl<T: Trainer> Training<T> {
         let model = model_id(&request.model_id)?;
         let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
+        let worker_epoch = request.worker_epoch;
         let mut held = self.hold(model, self.slot(model)).await?;
         let at = match held.state().as_mut() {
-            Some(bound) if bound.generation > generation => {
+            Some(bound) if (bound.generation, bound.worker_epoch) > (generation, worker_epoch) => {
                 return Err(Report::new(WorkerError::superseded()));
             }
             Some(bound) if !request.rebuild => {
                 bound.generation = generation;
+                bound.worker_epoch = worker_epoch;
                 bound.tenant = tenant.clone();
                 bound.at()
             }
@@ -299,6 +372,7 @@ impl<T: Trainer> Training<T> {
             // second rebuild would only repeat it, and repeat its timeout.
             Some(bound) if bound.last.is_none() && bound.start == Seq(request.source_seq) => {
                 bound.generation = generation;
+                bound.worker_epoch = worker_epoch;
                 bound.tenant = tenant.clone();
                 bound.start
             }
@@ -318,6 +392,7 @@ impl<T: Trainer> Training<T> {
                 let start = Seq(request.source_seq);
                 *held.state() = Some(Bound {
                     generation,
+                    worker_epoch,
                     tenant: tenant.clone(),
                     base: request.base,
                     max_context_length,
@@ -358,9 +433,10 @@ impl<T: Trainer> Training<T> {
         let model = model_id(&request.model_id)?;
         let tenant = gate::tenant(request.tenant.as_ref())?;
         let generation = Generation(request.generation);
+        let worker_epoch = request.worker_epoch;
         let seq = Seq(request.seq);
         let mut held = self.hold(model, self.bound_slot(model)?).await?;
-        let bound = owned(held.state(), generation)?;
+        let bound = owned(held.state(), generation, worker_epoch)?;
         match &bound.last {
             Some(last) if last.seq == seq => {}
             _ if seq <= bound.at() => return Err(Report::new(WorkerError::superseded())),
@@ -373,7 +449,7 @@ impl<T: Trainer> Training<T> {
                     state_dirty,
                 } = self.run(model, seq, bound, tenant, task).await?;
                 if request.replay {
-                    ran.unwritten.clear();
+                    ran.uploads = UploadState::None;
                 }
                 if state_dirty
                     || (request.replay
@@ -397,27 +473,30 @@ impl<T: Trainer> Training<T> {
                 bound.checkpointed = None;
             }
         }
+        let fresh = upload_fresh();
+        self.refresh_stale(model, tenant, bound, fresh).await?;
         let last = bound
             .last
             .as_mut()
             .expect("the task that ran or repeated is the last one");
-        // In order, so a checkpoint's manifest lands after its files.
-        while let Some(output) = last.unwritten.first() {
-            match self.put(&output.key, output.body.clone()).await {
-                Ok(()) => {
-                    last.unwritten.remove(0);
-                }
+        let after = if matches!(
+            last.response.outcome,
+            Some(execute_response::Outcome::ForwardBackward(_))
+        ) {
+            AfterUpload::Keep
+        } else {
+            AfterUpload::Drop
+        };
+        if let Err(error) = self.flush(&mut last.uploads, after, fresh).await {
+            match error {
                 // Retrying cannot store the output, so the task gives up on it
                 // rather than hold the model forever.
-                Err(report) if report.current_context().kind == ErrorKind::Internal => {
-                    last.unwritten.clear();
+                FlushError::Rejected(report) => {
+                    last.uploads = UploadState::None;
                     // The gradients are pending all the same, and replay runs
                     // only tasks that did not fail, so the outcome stays; its
                     // result reads as failed, because the output is missing.
-                    if matches!(
-                        last.response.outcome,
-                        Some(execute_response::Outcome::ForwardBackward(_))
-                    ) {
+                    if after == AfterUpload::Keep {
                         tracing::error!(error = ?report, "cannot store a forward-backward output");
                     } else {
                         let report = report.change_context(WorkerError::failed());
@@ -426,12 +505,59 @@ impl<T: Trainer> Training<T> {
                         };
                     }
                 }
-                Err(report) => return Err(report.change_context(WorkerError::unavailable())),
+                FlushError::Retry(report) => return Err(report),
             }
         }
         let response = last.response.clone();
         drop(held);
         Ok(response)
+    }
+
+    /// Re-stages a kept task's outputs for upload if they aged past `fresh`, so
+    /// a late repeat never returns a key or prefix a sweep may have deleted.
+    async fn refresh_stale(
+        &self, model: ModelId, tenant: &worker::Tenant, bound: &mut Bound, fresh: Duration,
+    ) -> Result<(), Report<WorkerError>> {
+        let last = bound
+            .last
+            .as_mut()
+            .expect("the task that ran or repeated is the last one");
+        let refresh = match &mut last.uploads {
+            UploadState::Written { first_put, kept } if first_put.elapsed() >= fresh => {
+                if let Some(output) = kept.take() {
+                    last.uploads = UploadState::pending(vec![output]);
+                    None
+                } else {
+                    match &last.response.outcome {
+                        Some(execute_response::Outcome::SaveState(done)) => {
+                            Some(Refresh::State(done.prefix.clone()))
+                        }
+                        Some(
+                            execute_response::Outcome::SaveWeightsForSampler(done)
+                            | execute_response::Outcome::SaveWeightsExternal(done),
+                        ) => Some(Refresh::Adapter(done.prefix.clone())),
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(refresh) = refresh {
+            let (prefix, files) = match refresh {
+                Refresh::State(prefix) => {
+                    (prefix, self.save_state(model, tenant, &bound.base).await?)
+                }
+                Refresh::Adapter(prefix) => {
+                    (prefix, self.save_adapter(model, tenant, &bound.base).await?)
+                }
+            };
+            let last = bound
+                .last
+                .as_mut()
+                .expect("the task that ran or repeated is the last one");
+            last.uploads = UploadState::pending(outputs(&prefix, files));
+        }
+        Ok(())
     }
 
     /// Saves the model's training state, which must reflect `request.seq`,
@@ -445,7 +571,11 @@ impl<T: Trainer> Training<T> {
         let tenant = gate::tenant(request.tenant.as_ref())?;
         let seq = Seq(request.seq);
         let mut held = self.hold(model, self.bound_slot(model)?).await?;
-        let bound = owned(held.state(), Generation(request.generation))?;
+        let bound = owned(
+            held.state(),
+            Generation(request.generation),
+            request.worker_epoch,
+        )?;
         if bound.at() != seq {
             return Err(Report::new(WorkerError::failed()).attach(format!(
                 "the state reflects seq {}, not {}",
@@ -453,41 +583,102 @@ impl<T: Trainer> Training<T> {
                 seq.0
             )));
         }
-        let repeat = bound
-            .checkpointed
-            .as_ref()
-            .is_some_and(|saved| saved.seq == seq && saved.prefix == request.prefix);
+        let fresh = upload_fresh();
+        let repeat = bound.checkpointed.as_ref().is_some_and(|saved| {
+            saved.seq == seq
+                && saved.prefix == request.prefix
+                && !matches!(
+                    saved.uploads,
+                    UploadState::Written { first_put, .. } if first_put.elapsed() >= fresh
+                )
+        });
         if !repeat {
             if let Some(delay) = checkpoint_delay() {
                 tokio::time::sleep(delay).await;
             }
             let files = self.save_state(model, tenant, &bound.base).await?;
-            let unwritten = outputs(&request.prefix, files);
+            let uploads = UploadState::pending(outputs(&request.prefix, files));
             bound.checkpointed = Some(Checkpointed {
                 seq,
                 prefix: request.prefix,
-                unwritten,
+                uploads,
             });
         }
         let saved = bound
             .checkpointed
             .as_mut()
             .expect("the checkpoint that ran or repeated is kept");
-        // In order, so the manifest lands after the files.
-        while let Some(output) = saved.unwritten.first() {
-            match self.put(&output.key, output.body.clone()).await {
-                Ok(()) => {
-                    saved.unwritten.remove(0);
-                }
-                Err(report) if report.current_context().kind == ErrorKind::Internal => {
+        if let Err(error) = self
+            .flush(&mut saved.uploads, AfterUpload::Drop, fresh)
+            .await
+        {
+            return match error {
+                FlushError::Rejected(report) => {
                     bound.checkpointed = None;
-                    return Err(report.change_context(WorkerError::failed()));
+                    Err(report.change_context(WorkerError::failed()))
                 }
-                Err(report) => return Err(report.change_context(WorkerError::unavailable())),
-            }
+                FlushError::Retry(report) => Err(report),
+            };
         }
         drop(held);
         Ok(())
+    }
+
+    /// Writes pending outputs in order so a checkpoint's manifest lands last.
+    /// Restarts from the first file if earlier files age past `fresh`, so a
+    /// sweep cannot delete part of a prefix before its database row commits.
+    async fn flush(
+        &self, state: &mut UploadState, after: AfterUpload, fresh: Duration,
+    ) -> Result<(), FlushError> {
+        loop {
+            let UploadState::Pending {
+                outputs,
+                next,
+                first_put,
+            } = state
+            else {
+                return Ok(());
+            };
+            let Some(output) = outputs.get(*next) else {
+                let started = first_put.unwrap_or_else(Instant::now);
+                if started.elapsed() >= fresh {
+                    *next = 0;
+                    *first_put = None;
+                    return Err(FlushError::Retry(
+                        Report::new(WorkerError::unavailable())
+                            .attach("upload outlasted freshness window"),
+                    ));
+                }
+                let kept = match after {
+                    AfterUpload::Keep => outputs.pop(),
+                    AfterUpload::Drop => None,
+                };
+                *state = UploadState::Written {
+                    first_put: started,
+                    kept,
+                };
+                return Ok(());
+            };
+            if *next > 0 && first_put.is_some_and(|at| at.elapsed() >= fresh) {
+                *next = 0;
+                *first_put = None;
+                continue;
+            }
+            if *next == 0 {
+                *first_put = Some(Instant::now());
+            }
+            match self.put(&output.key, output.body.clone()).await {
+                Ok(()) => *next += 1,
+                Err(report) if report.current_context().kind == ErrorKind::Internal => {
+                    return Err(FlushError::Rejected(report));
+                }
+                Err(report) => {
+                    return Err(FlushError::Retry(
+                        report.change_context(WorkerError::unavailable()),
+                    ));
+                }
+            }
+        }
     }
 
     /// Models currently idle with bound state, reported at registration so the
@@ -497,10 +688,13 @@ impl<T: Trainer> Training<T> {
         self.models.held_models()
     }
 
-    /// Drops `model`'s state if it is still bound at or below `generation`,
-    /// cleaning up orphaned state from an in-flight `Bind` whose owner never
-    /// recorded it.
-    pub(crate) async fn release_stale(&self, model: ModelId, generation: Generation) {
+    /// Drops `model`'s state if it is still bound at or below
+    /// `(generation, worker_epoch)`, cleaning up orphaned state from an
+    /// in-flight `Bind` whose owner never recorded it or moved on to another
+    /// trainer.
+    pub(crate) async fn release_stale(
+        &self, model: ModelId, generation: Generation, worker_epoch: u64,
+    ) {
         let Ok(slot) = self.bound_slot(model) else {
             return;
         };
@@ -510,7 +704,7 @@ impl<T: Trainer> Training<T> {
         let Some(tenant) = held
             .state()
             .as_ref()
-            .filter(|bound| bound.generation <= generation)
+            .filter(|bound| (bound.generation, bound.worker_epoch) <= (generation, worker_epoch))
             .map(|bound| bound.tenant.clone())
         else {
             return;
@@ -525,6 +719,7 @@ impl<T: Trainer> Training<T> {
         tracing::info!(
             model_id = %model,
             generation = generation.0,
+            worker_epoch,
             "dropped orphaned model state"
         );
     }
@@ -640,7 +835,7 @@ impl<T: Trainer> Training<T> {
                 response: ExecuteResponse {
                     outcome: Some(outcome),
                 },
-                unwritten,
+                uploads: UploadState::pending(unwritten),
             },
             state_dirty,
         })
@@ -752,6 +947,14 @@ impl<T: Trainer> Training<T> {
             ))
             .attach(format!("put {key}")))
         });
+        // Chaos tests stand for a transient object store outage mid-upload.
+        fail::fail_point!("worker_unavailable_output", |_| {
+            Err(Report::new(ObjectError::new(
+                ErrorKind::Unavailable,
+                "object store unavailable",
+            ))
+            .attach(format!("put {key}")))
+        });
         self.object.put(key, body).await
     }
 
@@ -781,13 +984,17 @@ impl<T: Trainer> Training<T> {
     }
 }
 
-/// The model's state as `generation` bound it.
+/// The model's state as `(generation, worker_epoch)` bound it.
 fn owned(
-    slot: &mut Option<Bound>, generation: Generation,
+    slot: &mut Option<Bound>, generation: Generation, worker_epoch: u64,
 ) -> Result<&mut Bound, Report<WorkerError>> {
     match slot {
-        Some(bound) if bound.generation > generation => Err(Report::new(WorkerError::superseded())),
-        Some(bound) if bound.generation == generation => Ok(bound),
+        Some(bound) if (bound.generation, bound.worker_epoch) > (generation, worker_epoch) => {
+            Err(Report::new(WorkerError::superseded()))
+        }
+        Some(bound) if (bound.generation, bound.worker_epoch) == (generation, worker_epoch) => {
+            Ok(bound)
+        }
         _ => Err(Report::new(WorkerError::unbound())),
     }
 }
@@ -842,6 +1049,7 @@ mod shuttle_tests {
     fn sample_bound(generation: u64) -> Bound {
         Bound {
             generation: Generation(generation),
+            worker_epoch: 1,
             tenant: worker::Tenant {
                 org_id: "alpha".to_owned(),
                 weight: 1,

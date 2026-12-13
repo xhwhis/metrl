@@ -3,6 +3,7 @@
 
 #[allow(
     unused_qualifications,
+    clippy::allow_attributes_without_reason,
     clippy::clone_on_ref_ptr,
     clippy::default_trait_access,
     clippy::doc_markdown,
@@ -15,6 +16,7 @@ pub mod worker {
 
 #[allow(
     unused_qualifications,
+    clippy::allow_attributes_without_reason,
     clippy::clone_on_ref_ptr,
     clippy::default_trait_access,
     clippy::doc_markdown,
@@ -27,6 +29,7 @@ pub mod server {
 
 #[allow(
     unused_qualifications,
+    clippy::allow_attributes_without_reason,
     clippy::clone_on_ref_ptr,
     clippy::default_trait_access,
     clippy::doc_markdown,

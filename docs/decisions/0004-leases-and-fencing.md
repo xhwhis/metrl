@@ -27,10 +27,16 @@ corrupt state after another server takes over.
 - A server that has not sent a renewal for 7s stops its model actors. A renewal sent
   before then gives up after 2s, so it lands before the lease it extends lapses.
 - Taking over—or renewing after this server fenced itself, even before its lease
-  lapsed—increments `models.generation`. Generation is the only fencing token.
-- Binds, executes, and commits carry the generation; workers and Postgres reject any
-  older generation. A commit locks the model row with `FOR NO KEY UPDATE`, so it
-  serializes with takeovers but not with task inserts.
+  lapsed—increments `models.generation` and resets `models.worker_epoch` to 0.
+  Within one generation, each `Bind` increments `worker_epoch`, which `record_worker`
+  writes monotonically (`worker_epoch <= $5`).
+- Binds, executes, checkpoints, and commits carry the generation (and trainer RPCs carry
+  `worker_epoch`); workers reject any older `(generation, worker_epoch)` and Postgres
+  rejects any older generation. Workers report held `(model_id, generation, worker_epoch)`
+  on registration so Postgres identifies orphaned trainer state whose model ended, moved
+  to a newer generation, or moved to a newer binding epoch within the same generation
+  without ever wiping an in-flight unrecorded `Bind`. A commit locks the model row with
+  `FOR NO KEY UPDATE`, so it serializes with takeovers but not with task inserts.
 - A worker keeps each model's last task response. When a new owner repeats that seq,
   the worker returns the response instead of running the task again.
 - A model ends with its session. Its owner stops starting tasks for it, lets any `Bind`

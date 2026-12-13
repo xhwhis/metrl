@@ -9,11 +9,12 @@ service ServerService {
   rpc Unregister(UnregisterRequest) returns (UnregisterResponse);
 }
 
-// A model whose trainer state a worker holds, with the generation that bound
-// it.
+// A model whose trainer state a worker holds, with the generation and binding
+// epoch that bound it.
 message HeldModel {
   string model_id = 1;
   uint64 generation = 2;
+  uint64 worker_epoch = 3;
 }
 
 message RegisterRequest {

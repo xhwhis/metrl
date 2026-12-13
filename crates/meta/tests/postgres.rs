@@ -8,10 +8,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use metrl_meta::{Append, Created, NewTask, Store, TaskRecord, View};
+use metrl_meta::{
+    Append, AutoCheckpoint, Created, HeldModel, NewTask, Store, TaskRecord, Upload, View,
+};
 use metrl_types::{
-    Base, Generation, KeyHash, LoraModule, Model, ModelId, OrgId, Outcome, RequestId, Role, Seq,
-    ServerId, SessionId, TaskInput, WorkerId,
+    Base, Generation, KeyHash, LoraModule, Model, ModelId, OrgId, Outcome, RequestId, Restore,
+    Role, Seq, ServerId, SessionId, Source, TaskInput, UploadId, WorkerId,
 };
 use uuid::Uuid;
 
@@ -121,7 +123,7 @@ fn toasted_base() -> Base {
     }
 }
 
-async fn wait_view(view: &mut View, check: impl Fn(&View) -> bool, message: &str) {
+async fn wait_view(view: &mut View, check: impl Fn(&View) -> bool + Send + Sync, message: &str) {
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         while !check(view) {
             view.changed().await;
@@ -239,7 +241,9 @@ async fn verify_takeover_fencing_and_task_cdc(
 ) {
     let (model_id, first_lease) =
         create_model_and_insert_task(store, view, first_server, org).await;
+    verify_worker_epoch_orphan_cleanup(store, first_server, &first_lease).await;
     let second_lease = hand_over_lease(store, first_server, model_id).await;
+    verify_worker_epoch_after_takeover(store, &second_lease).await;
 
     let outcome = Outcome::ForwardBackward {
         output_key: "orgs/alpha/out.pb".to_owned(),
@@ -282,6 +286,7 @@ async fn verify_takeover_fencing_and_task_cdc(
         "completed task outcome never reached CDC view",
     )
     .await;
+    verify_sweep_timeout_and_prefix_retirement(store, org, &second_lease).await;
 }
 
 async fn create_model_and_insert_task(
@@ -307,7 +312,11 @@ async fn create_model_and_insert_task(
             tokenizer_id: "Qwen/Qwen3-0.6B".to_owned(),
             lora_rank: 4,
             seed: 5,
-            source: None,
+            source: Some(Source {
+                path: "tinker://source-model/weights/init".to_owned(),
+                prefix: "orgs/alpha/models/source-model/weights/init/g1/".to_owned(),
+                restore: Restore::State { optimizer: true },
+            }),
         })
         .await
         .expect("create model");
@@ -323,9 +332,9 @@ async fn create_model_and_insert_task(
     assert_eq!(owned.len(), 1, "first server must own the only model");
     let first_lease = owned.into_iter().next().expect("first lease present");
     assert_eq!(
-        first_lease.generation,
-        Generation(1),
-        "initial lease starts at generation 1"
+        (first_lease.generation, first_lease.worker_epoch),
+        (Generation(1), 0),
+        "initial lease starts at generation 1 and worker_epoch 0"
     );
 
     let appended = store
@@ -380,9 +389,260 @@ async fn hand_over_lease(
         .find(|l| l.model == model_id)
         .expect("second server must take over the released model");
     assert_eq!(
-        second_lease.generation,
-        Generation(2),
-        "takeover must advance generation to 2"
+        (second_lease.generation, second_lease.worker_epoch),
+        (Generation(2), 0),
+        "takeover must advance generation to 2 and reset worker_epoch to 0"
     );
     second_lease
+}
+
+// Catches regressions in same-generation `worker_epoch` fencing and orphan
+// detection: an unrecorded Bind at a higher epoch must never be wiped before
+// `record_worker` commits, a superseded worker within the same generation must
+// be flagged stale once the replacement commits, and a delayed `record_worker`
+// from an older epoch must not overwrite the newer trainer.
+async fn verify_worker_epoch_orphan_cleanup(
+    store: &Store, server: ServerId, lease: &metrl_meta::Lease,
+) {
+    let w1 = WorkerId(Uuid::now_v7());
+    let w2 = WorkerId(Uuid::now_v7());
+    assert!(
+        store
+            .record_worker(lease, w1, 1)
+            .await
+            .expect("record w1 at epoch 1"),
+        "initial record_worker must succeed"
+    );
+    let w1_held = HeldModel {
+        model: lease.model,
+        generation: lease.generation,
+        worker_epoch: 1,
+    };
+    let w2_unrecorded = HeldModel {
+        model: lease.model,
+        generation: lease.generation,
+        worker_epoch: 2,
+    };
+    assert!(
+        store
+            .stale_held_models(w1, &[w1_held])
+            .await
+            .expect("stale check for recorded w1")
+            .is_empty(),
+        "recorded trainer must not be marked stale"
+    );
+    assert!(
+        store
+            .stale_held_models(w2, &[w2_unrecorded])
+            .await
+            .expect("stale check for unrecorded fresh bind on w2")
+            .is_empty(),
+        "in-flight unrecorded Bind at higher worker_epoch must not be marked stale"
+    );
+
+    assert!(
+        store
+            .record_worker(lease, w2, 2)
+            .await
+            .expect("record w2 at epoch 2"),
+        "switching trainers at a higher worker_epoch must commit"
+    );
+    assert!(
+        !store
+            .record_worker(lease, w1, 1)
+            .await
+            .expect("delayed record_worker from epoch 1"),
+        "delayed record_worker from an older worker_epoch must not clobber w2"
+    );
+    assert!(
+        store
+            .record_worker(lease, w2, 2)
+            .await
+            .expect("retried record_worker at epoch 2"),
+        "retrying record_worker at the current worker_epoch must remain idempotent"
+    );
+    assert_eq!(
+        store
+            .stale_held_models(w1, &[w1_held])
+            .await
+            .expect("stale check for superseded w1 in same generation"),
+        vec![w1_held],
+        "superseded trainer within the same generation must be marked stale"
+    );
+    assert!(
+        store
+            .stale_held_models(w2, &[w2_unrecorded])
+            .await
+            .expect("stale check for recorded w2")
+            .is_empty(),
+        "new recorded trainer must not be marked stale"
+    );
+    let renewed = store
+        .renew_leases(server, Duration::from_secs(30), false)
+        .await
+        .expect("renew lease in same generation")
+        .into_iter()
+        .find(|l| l.model == lease.model)
+        .expect("same-generation renewal returns model");
+    assert_eq!(
+        (renewed.generation, renewed.worker_epoch),
+        (lease.generation, 2),
+        "same-generation renewal must carry recorded worker_epoch for actor restarts"
+    );
+}
+
+// Catches `renew_leases.sql` failing to reset `worker_epoch = 0` on takeover:
+// after moving to generation 2, the recorded trainer from generation 1 must
+// stay protected while any unrecorded worker from generation 1 is stale and a
+// fresh unrecorded Bind at generation 2 epoch 1 stays protected.
+async fn verify_worker_epoch_after_takeover(store: &Store, second_lease: &metrl_meta::Lease) {
+    let recorded = second_lease
+        .worker
+        .expect("takeover lease keeps previous recorded trainer");
+    let other = WorkerId(Uuid::now_v7());
+    let recorded_gen1 = HeldModel {
+        model: second_lease.model,
+        generation: Generation(1),
+        worker_epoch: 2,
+    };
+    let orphan_gen1 = HeldModel {
+        model: second_lease.model,
+        generation: Generation(1),
+        worker_epoch: 9,
+    };
+    let fresh_gen2 = HeldModel {
+        model: second_lease.model,
+        generation: second_lease.generation,
+        worker_epoch: 1,
+    };
+    assert!(
+        store
+            .stale_held_models(recorded, &[recorded_gen1])
+            .await
+            .expect("stale check for recorded trainer after takeover")
+            .is_empty(),
+        "recorded trainer from previous generation must not be wiped before rebind"
+    );
+    assert_eq!(
+        store
+            .stale_held_models(other, &[orphan_gen1])
+            .await
+            .expect("stale check for unrecorded gen 1 worker after takeover"),
+        vec![orphan_gen1],
+        "other worker from previous generation must be marked stale regardless of its old epoch"
+    );
+    assert!(
+        store
+            .stale_held_models(other, &[fresh_gen2])
+            .await
+            .expect("stale check for fresh gen 2 unrecorded Bind")
+            .is_empty(),
+        "fresh unrecorded Bind at generation 2 epoch 1 must not be marked stale after reset"
+    );
+}
+
+// Catches `try_sweep` failing `set_statement_timeout.sql`, first
+// `record_auto_checkpoint` dropping `models.source_prefix` without retiring it
+// for `sweep.grace`, and `delete_expired_uploads` dropping upload prefixes
+// without retiring them for `sweep.grace`.
+async fn verify_sweep_timeout_and_prefix_retirement(
+    store: &Store, org: &OrgId, lease: &metrl_meta::Lease,
+) {
+    let source_prefix = lease
+        .source
+        .as_ref()
+        .expect("test model carries source_prefix")
+        .prefix
+        .clone();
+    let auto_prefix = format!(
+        "orgs/{}/models/{}/checkpoints/auto/1/g2/",
+        org.0, lease.model
+    );
+    assert!(
+        store
+            .record_auto_checkpoint(
+                lease,
+                &AutoCheckpoint {
+                    seq: Seq(1),
+                    prefix: auto_prefix.clone(),
+                },
+            )
+            .await
+            .expect("record first auto checkpoint"),
+        "current generation must record first auto checkpoint"
+    );
+
+    let upload_prefix = format!("orgs/{}/uploads/expired/", org.0);
+    assert!(
+        store
+            .insert_upload(
+                org,
+                UploadId(Uuid::now_v7()),
+                &Upload {
+                    base: "toasted-mock".to_owned(),
+                    lora_rank: 4,
+                    prefix: upload_prefix.clone(),
+                },
+                Duration::ZERO,
+                16,
+            )
+            .await
+            .expect("insert expired upload"),
+        "expired upload row must insert within quota"
+    );
+
+    let mut sweep = store
+        .try_sweep()
+        .await
+        .expect("try_sweep succeeds with raised statement_timeout")
+        .expect("sweep advisory lock must be free");
+    assert_eq!(
+        sweep
+            .delete_expired_uploads()
+            .await
+            .expect("delete expired uploads"),
+        1,
+        "expired upload must be deleted and retired"
+    );
+    let retained = sweep
+        .retained(Duration::from_secs(3600))
+        .await
+        .expect("read retained prefixes");
+    assert!(
+        retained.prefixes.contains(&source_prefix),
+        "first auto checkpoint must retire models.source_prefix into retired_prefixes"
+    );
+    assert!(
+        retained.prefixes.contains(&upload_prefix),
+        "delete_expired_uploads must retire expired upload prefix into retired_prefixes"
+    );
+    assert!(
+        retained.prefixes.contains(&auto_prefix),
+        "auto checkpoint prefix must be retained"
+    );
+    assert!(
+        sweep
+            .delete_retired_prefixes(Duration::ZERO)
+            .await
+            .expect("delete retired prefixes past grace")
+            >= 2,
+        "retired source_prefix and expired upload prefix must be cleared past grace"
+    );
+    let after = sweep
+        .retained(Duration::from_secs(3600))
+        .await
+        .expect("read retained prefixes after grace");
+    assert!(
+        !after.prefixes.contains(&source_prefix) && !after.prefixes.contains(&upload_prefix),
+        "retired prefixes must drop once past grace and unreferenced elsewhere"
+    );
+    drop(sweep);
+    assert_eq!(
+        store
+            .applied(org, lease.model)
+            .await
+            .expect("pooled query after sweep drop"),
+        Some(Seq(1)),
+        "pooled queries remain usable after sweep drops its dedicated connection"
+    );
 }
