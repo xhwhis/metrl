@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from metrl.engines.mock.fault import Faults
 from metrl.engines.mock.sampler import Sampler
 from metrl.engines.mock.trainer import Trainer
-from metrl.worker import Base, BaseConfig, ComputeThread, Engine
+from metrl.worker import Base, BaseConfig, ComputeThread, Engine, LoraModule
 
 
 async def load(
@@ -27,9 +27,13 @@ async def load(
                 tokenizer_id="Qwen/Qwen3-0.6B",
                 max_context_length=4096,
                 max_lora_rank=64,
-                # The one module the trainer's adapters adapt, as wide as its
-                # 16-byte state.
-                lora_modules={"mock": [16, 16]},
+                # One 16x16 module per Tinker LoRA layer group, as wide as the
+                # mock's 16-byte state digest.
+                lora_modules={
+                    "mock_attn": LoraModule(16, 16, "attn"),
+                    "mock_mlp": LoraModule(16, 16, "mlp"),
+                    "mock_unembed": LoraModule(16, 16, "unembed"),
+                },
             )
             for base in bases
         ],

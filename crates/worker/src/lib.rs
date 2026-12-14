@@ -24,5 +24,6 @@ pub use engine::{Sampler, Trainer};
 pub use error::WorkerError;
 pub use runtime::{Identity, Serving, serve};
 pub use tensor::{
-    AdapterWeights, DType, Datum, ForwardBackward, ForwardBackwardOutput, Tensor, TrainingState,
+    AdapterWeights, DType, Datum, ForwardBackward, ForwardBackwardOutput, LossConfigValue, Tensor,
+    TrainingState,
 };

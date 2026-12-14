@@ -11,9 +11,9 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
   Engine`. It gets its `[engine.<name>]` table untouched, the `[[bases]]` entries
   (`name`, `path`), the worker's `ComputeThread`, and how many adapters its sampler
   keeps loaded, and returns the loaded `Base` for each configured base
-  (revision, arch, tokenizer, limits, and `lora_modules`, the input and output sizes of
-  each module an adapter adapts by its PEFT path, against which servers check uploaded
-  adapters) with a `Trainer` and a `Sampler`.
+  (revision, arch, tokenizer, limits, and `lora_modules`, the input and output sizes and
+  layer group of each module an adapter adapts by its PEFT path, against which servers
+  check uploaded adapters) with a `Trainer` and a `Sampler`.
 - `Trainer` and `Sampler` are async Protocols whose methods follow Tinker names:
   `create_model`, `forward`, `forward_backward`, `optim_step`,
   `save_weights_for_sampler`, and `sample`. Every call carries `model_id`.

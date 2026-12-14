@@ -14,7 +14,8 @@ use metrl_meta::{Finished, Upload};
 use metrl_object::{ADAPTER_CONFIG, ADAPTER_MODEL, MANIFEST, Method};
 use metrl_telemetry::metric;
 use metrl_types::{
-    Base, CheckpointKind, LoraModule, ModelId, OrgId, RequestId, Role, SessionId, UploadId,
+    Base, CheckpointKind, LoraLayers, LoraModule, ModelId, OrgId, RequestId, Role, SessionId,
+    UploadId,
 };
 use safetensors::Dtype;
 use safetensors::tensor::Metadata;
@@ -101,14 +102,14 @@ impl Training {
         Ok(SignedUrls { urls, expires })
     }
 
-    /// Starts an upload of an adapter of `lora_rank` on `base`, which a
-    /// registered trainer must serve: the signed URL to put
-    /// `adapter_model.safetensors` to.
+    /// Starts an upload of an adapter of `lora_rank` on `base` adapting
+    /// `lora_layers`, which a registered trainer must serve: the signed URL to
+    /// put `adapter_model.safetensors` to.
     pub async fn start_upload(
-        &self, org: &OrgId, base: &str, lora_rank: u32,
+        &self, org: &OrgId, base: &str, lora_rank: u32, lora_layers: LoraLayers,
     ) -> Result<Started, Report<ServerError>> {
         self.signs()?;
-        self.trained_base(base, lora_rank)?;
+        self.trained_base(base, lora_rank, lora_layers)?;
         // As for a named save, which this becomes, before anything is written.
         self.check_storage(org).await?;
         let id = UploadId(Uuid::now_v7());
@@ -122,6 +123,7 @@ impl Training {
         let upload = Upload {
             base: base.to_owned(),
             lora_rank,
+            lora_layers,
             prefix,
         };
         let inserted = self
@@ -245,9 +247,15 @@ impl Training {
                 "adapter_model.safetensors was not uploaded",
             )));
         };
+        let modules = base.lora_modules_for(upload.lora_layers);
+        if modules.is_empty() {
+            return Err(Report::new(ServerError::invalid(
+                "selected LoRA layers match no modules on this base",
+            )));
+        }
         // Refused before it is copied, and checked again on the copy, which a
         // put since may have changed.
-        check_size(size, &base.lora_modules, upload.lora_rank)?;
+        check_size(size, &modules, upload.lora_rank)?;
         // As for a named save, which this becomes; the upload's size was not
         // known when it started.
         if let Err(report) = self.check_storage(org).await {
@@ -281,7 +289,7 @@ impl Training {
             return Err(report);
         }
         let size = match self
-            .check_adapter(&copied, upload.lora_rank, &base.lora_modules)
+            .check_adapter(&copied, upload.lora_rank, &modules)
             .await
         {
             Ok(size) => size,
@@ -290,7 +298,10 @@ impl Training {
                 return Err(report);
             }
         };
-        let size_bytes = size + self.write_config(&prefix, base, upload.lora_rank).await?;
+        let size_bytes = size
+            + self
+                .write_config(&prefix, &base.name, &modules, upload.lora_rank)
+                .await?;
         // Never commit a checkpoint whose staged files may have aged past
         // `sweep.grace` during slow copies or retries.
         if started.elapsed() >= metrl_config::UPLOAD_FRESH {
@@ -435,20 +446,19 @@ impl Training {
     }
 
     /// Writes the PEFT config, in Tinker's layout, and then the manifest of
-    /// the checked adapter of `rank` on `base` under `prefix`. Returns their
-    /// size.
+    /// the checked adapter of `rank` on `base_name` under `prefix`. Returns
+    /// their size.
     async fn write_config(
-        &self, prefix: &str, base: &Base, rank: u32,
+        &self, prefix: &str, base_name: &str, modules: &BTreeMap<String, LoraModule>, rank: u32,
     ) -> Result<u64, Report<ServerError>> {
-        let target_modules: BTreeSet<String> = base
-            .lora_modules
+        let target_modules: BTreeSet<String> = modules
             .keys()
             .map(|path| path.rsplit('.').next().unwrap_or(path).to_owned())
             .collect();
         let target_modules: Vec<String> = target_modules.into_iter().collect();
         let config =
-            metrl_object::adapter_config(&base.name, rank, TINKER_LORA_ALPHA, &target_modules);
-        let manifest = metrl_object::adapter_manifest(&base.name, rank, TINKER_LORA_ALPHA);
+            metrl_object::adapter_config(base_name, rank, TINKER_LORA_ALPHA, &target_modules);
+        let manifest = metrl_object::adapter_manifest(base_name, rank, TINKER_LORA_ALPHA);
         let size = config.len() as u64 + manifest.len() as u64;
         for (file, body) in [(ADAPTER_CONFIG, config), (MANIFEST, manifest)] {
             self.object

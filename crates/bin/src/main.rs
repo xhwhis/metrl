@@ -274,6 +274,39 @@ async fn serve_grpc(
         .attach_with(|| format!("serve gRPC on {addr}"))
 }
 
+struct Bound {
+    grpc: TcpListener,
+    http: TcpListener,
+    system: TcpListener,
+    peer_addr: String,
+    tag: u32,
+}
+
+/// Binds every listener before recording this server's peer address, so other
+/// servers never dial a closed port and a port in use fails before it joins.
+async fn bind_and_join(
+    config: &ServerConfig, store: &metrl_meta::Store, server: ServerId,
+) -> Result<Bound, Report<ServerError>> {
+    let grpc = bind(config.grpc_addr).await?;
+    let http = bind(config.http_addr).await?;
+    let system = bind(config.system_addr).await?;
+    let peer_addr = match &config.peer_addr {
+        Some(addr) => addr.clone(),
+        // Bound, so a port 0 reads as the one the system picked.
+        None => grpc.local_addr().change_context(ServerError)?.to_string(),
+    };
+    let tag = metrl_server::join(store, server, &peer_addr)
+        .await
+        .change_context(ServerError)?;
+    Ok(Bound {
+        grpc,
+        http,
+        system,
+        peer_addr,
+        tag,
+    })
+}
+
 async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Report<ServerError>> {
     use tracing::Instrument;
     let server = ServerId(Uuid::now_v7());
@@ -336,21 +369,15 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
             .run_until_cancelled_owned(sessions.clone().keep_alive())
             .instrument(tracing::info_span!("sessions", server_id = %server.0)),
     );
-    // Bound before the server records its peer address, so other servers
-    // never dial a closed port, and a port in use fails before it joins.
-    let grpc = bind(config.grpc_addr).await?;
-    let http = bind(config.http_addr).await?;
-    let system_listener = bind(config.system_addr).await?;
-    let peer_addr = match config.peer_addr {
-        Some(addr) => addr,
-        // Bound, so a port 0 reads as the one the system picked.
-        None => grpc.local_addr().change_context(ServerError)?.to_string(),
-    };
-    let tag = metrl_server::join(&store, server, &peer_addr)
-        .await
-        .change_context(ServerError)?;
-    let sampling =
-        metrl_server::Sampling::new(view.clone(), workers, store.clone(), sessions.clone(), tag);
+    let bound = bind_and_join(&config, &store, server).await?;
+    let sampling = metrl_server::Sampling::new(
+        server,
+        view.clone(),
+        workers,
+        store.clone(),
+        sessions.clone(),
+        bound.tag,
+    );
     // Samples the view's CDC lag and the held samples, which no request path
     // reports on a schedule.
     background.spawn(
@@ -359,43 +386,86 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     );
     let router = metrl_api::router(sampling.clone(), sessions, training, shutdown.clone());
     let system_router = system_router(&telemetry, view, shutdown.clone());
+    let foreground = Foreground {
+        server,
+        store,
+        sampling,
+        router,
+        http: bound.http,
+        grpc: bound.grpc,
+        peer_addr: bound.peer_addr,
+        tag: bound.tag,
+        shutdown,
+    };
     let (rest, system) = tokio::join!(
         async {
-            let rest = tokio::try_join!(
-                async {
-                    metrl_utils::shutdown_signal().await;
-                    shutdown.cancel();
-                    Ok::<(), Report<ServerError>>(())
-                },
-                async {
-                    // Releases this server's leases once shutdown starts, so
-                    // its models move within a renewal instead of once the
-                    // leases lapse.
-                    models.await;
-                    Ok(())
-                },
-                async {
-                    // Deleted once shutdown starts, so other servers answer 410
-                    // for this one's samples instead of waiting for its row to
-                    // lapse.
-                    metrl_server::stay(store.clone(), server, tag, peer_addr, shutdown.clone())
-                        .instrument(tracing::info_span!("membership", server_id = %server.0))
-                        .await;
-                    Ok(())
-                },
-                serve_http(http, router, shutdown.clone()),
-                serve_grpc(grpc, store.clone(), sampling, shutdown.clone()),
-            );
+            let rest = run_foreground(foreground, models).await;
             drained.cancel();
             rest
         },
-        serve_http(system_listener, system_router, drained.clone()),
+        serve_http(bound.system, system_router, drained.clone()),
     );
     background.close();
     background.wait().await;
     telemetry.flush().await;
     rest?;
     system
+}
+
+struct Foreground {
+    server: ServerId,
+    store: metrl_meta::Store,
+    sampling: metrl_server::Sampling,
+    router: axum::Router,
+    http: TcpListener,
+    grpc: TcpListener,
+    peer_addr: String,
+    tag: u32,
+    shutdown: CancellationToken,
+}
+
+async fn run_foreground(
+    foreground: Foreground, models: std::pin::Pin<Box<impl Future<Output = ()>>>,
+) -> Result<(), Report<ServerError>> {
+    use tracing::Instrument;
+    let shutdown = foreground.shutdown;
+    let server = foreground.server;
+    let stay_store = foreground.store.clone();
+    tokio::try_join!(
+        async {
+            metrl_utils::shutdown_signal().await;
+            shutdown.cancel();
+            Ok::<(), Report<ServerError>>(())
+        },
+        async {
+            // Releases this server's leases once shutdown starts, so its
+            // models move within a renewal instead of once the leases lapse.
+            models.await;
+            Ok(())
+        },
+        async {
+            // Deleted once shutdown starts, so other servers answer 410 for
+            // this one's samples instead of waiting for its row to lapse.
+            metrl_server::stay(
+                stay_store,
+                server,
+                foreground.tag,
+                foreground.peer_addr,
+                shutdown.clone(),
+            )
+            .instrument(tracing::info_span!("membership", server_id = %server.0))
+            .await;
+            Ok(())
+        },
+        serve_http(foreground.http, foreground.router, shutdown.clone()),
+        serve_grpc(
+            foreground.grpc,
+            foreground.store,
+            foreground.sampling,
+            shutdown.clone(),
+        ),
+    )
+    .map(|_| ())
 }
 
 /// The system port's router: metrics, `/live`, heap profiles on Linux, and

@@ -850,24 +850,30 @@ def renamed(file: bytes, old: str, new: str) -> bytes:
     return len(encoded).to_bytes(8, "little") + encoded + file[8 + length :]
 
 
-def mock_adapter(rank: int) -> bytes:
+def mock_adapter(
+    rank: int, modules: tuple[str, ...] = ("mock_attn", "mock_mlp", "mock_unembed")
+) -> bytes:
     """A safetensors file of zero tensors laid out as a mock base adapter of
-    `rank`: `lora_A` of shape (rank, 16) and `lora_B` of shape (16, rank)."""
+    `rank` for `modules`: `lora_A` of shape (rank, 16) and `lora_B` of shape
+    (16, rank) per module."""
     size = 4 * 16 * rank
-    header = {
-        "base_model.model.mock.lora_A.weight": {
+    header: dict[str, dict[str, object]] = {}
+    offset = 0
+    for mod in modules:
+        header[f"base_model.model.{mod}.lora_A.weight"] = {
             "dtype": "F32",
             "shape": [rank, 16],
-            "data_offsets": [0, size],
-        },
-        "base_model.model.mock.lora_B.weight": {
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
+        header[f"base_model.model.{mod}.lora_B.weight"] = {
             "dtype": "F32",
             "shape": [16, rank],
-            "data_offsets": [size, 2 * size],
-        },
-    }
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
     encoded = json.dumps(header).encode()
-    return len(encoded).to_bytes(8, "little") + encoded + bytes(2 * size)
+    return len(encoded).to_bytes(8, "little") + encoded + bytes(offset)
 
 
 def test_external_weights_export_download_and_upload(cluster: Cluster, tmp_path: Path) -> None:
@@ -953,7 +959,7 @@ def test_external_weights_export_download_and_upload(cluster: Cluster, tmp_path:
             (bytes(8) + adapter[8:], 8),
             (adapter, 4),
             # As large as the base's adapter, but of other modules.
-            (renamed(adapter, ".mock.", ".other."), 8),
+            (renamed(adapter, ".mock_attn.", ".other."), 8),
         ):
             response = await asyncio.to_thread(upload, client, invalid, rank)
             assert response.status_code == 400, response.text
@@ -1496,3 +1502,131 @@ def test_stale_multifile_save_rewrites_swept_first_file(cluster: Cluster) -> Non
         ).json()["request_id"]
         assert outcome(client, alpha, r_fb) == outcome(client, alpha, m_fb)
         assert outcome(client, alpha, r_step) == outcome(client, alpha, m_step)
+
+
+def test_lora_layer_selection_roundtrip(cluster: Cluster, tmp_path: Path) -> None:
+    """`train_mlp`, `train_attn`, and `train_unembed` select the adapted LoRA
+    modules across training, checkpoints, `weights_info`, sampling, state
+    resumption, and external weight export/upload."""
+    key = cluster.key("alpha")
+    headers = {"x-api-key": key}
+    client = tinker.ServiceClient(base_url=cluster.url, api_key=key)
+    rest = tinker.RestClient(base_url=cluster.url, api_key=key)
+
+    async def run() -> None:
+        full = await client.create_lora_training_client(base_model="mock", rank=4, seed=9)
+        attn = await client.create_lora_training_client(
+            base_model="mock",
+            rank=4,
+            seed=9,
+            train_attn=True,
+            train_mlp=False,
+            train_unembed=False,
+        )
+        mlp = await client.create_lora_training_client(
+            base_model="mock",
+            rank=4,
+            seed=9,
+            train_attn=False,
+            train_mlp=True,
+            train_unembed=False,
+        )
+        for model in (full, attn, mlp):
+            await model.forward_backward([datum([7, 11, 4, 9])], "cross_entropy")
+            await model.optim_step(ADAM)
+        full_lp, attn_lp, mlp_lp = await scored(full), await scored(attn), await scored(mlp)
+        assert len({tuple(full_lp), tuple(attn_lp), tuple(mlp_lp)}) == 3
+
+        state_ckpt = await attn.save_state("attn-state")
+        sampler_ckpt = await attn.save_weights_for_sampler("attn-sampler")
+        external_ckpt = await attn.save_weights_external("attn-ext")
+
+        for path in (state_ckpt.path, sampler_ckpt.path, external_ckpt.path):
+            info = await rest.get_weights_info_by_tinker_path(path)
+            assert (info.lora_rank, info.train_attn, info.train_mlp, info.train_unembed) == (
+                4,
+                True,
+                False,
+                False,
+            )
+
+        # On-policy sampling from the partial-layer adapter matches trainer logprobs.
+        sampler = await client.create_sampling_client(model_path=sampler_ckpt.path)
+        prompt_lps = await sampler.compute_logprobs(tinker.ModelInput.from_ints([2, 7, 11, 4, 9]))
+        assert prompt_lps[1:] == pytest.approx(attn_lp, abs=1e-5)
+
+        # Resuming from state preserves layers and matches subsequent training.
+        resumed = await client.create_training_client_from_state_with_optimizer(state_ckpt.path)
+        assert await scored(resumed) == attn_lp
+        for m in (attn, resumed):
+            await m.forward_backward([datum([3, 5, 1, 2])], "cross_entropy")
+            await m.optim_step(ADAM)
+        assert await scored(resumed) == await scored(attn)
+
+        # External export holds only `mock_attn` tensors and target_modules.
+        urls = (await rest.get_external_weights_urls(external_ckpt.path)).urls
+        async with httpx.AsyncClient() as storage:
+            files = {
+                name: (await storage.get(url)).raise_for_status().content
+                for name, url in urls.items()
+            }
+        config = json.loads(files["adapter_config.json"])
+        assert config["target_modules"] == ["mock_attn"], config
+        adapter_bytes = files["adapter_model.safetensors"]
+        header_len = int.from_bytes(adapter_bytes[:8], "little")
+        header = json.loads(adapter_bytes[8 : 8 + header_len])
+        assert {k for k in header if k != "__metadata__"} == {
+            "base_model.model.mock_attn.lora_A.weight",
+            "base_model.model.mock_attn.lora_B.weight",
+        }
+
+        def check_uploads() -> str:
+            with httpx.Client(base_url=cluster.url, timeout=30) as api:
+                # All-false layer config is refused at upload start.
+                bad_start = api.post(
+                    "/api/v1/external_weights_upload_start",
+                    headers=headers,
+                    json={
+                        "base_model": "mock",
+                        "lora_config": {
+                            "rank": 4,
+                            "train_mlp": False,
+                            "train_attn": False,
+                            "train_unembed": False,
+                        },
+                    },
+                )
+                assert bad_start.status_code == 400, bad_start.text
+
+                # Partial adapter uploaded under full LoraConfig is refused at finish.
+                mismatch = start_upload(api, headers, rank=4)
+                put_upload(mismatch, adapter_bytes, tmp_path)
+                assert finish_upload(api, headers, mismatch.upload_id).status_code == 400
+
+                # Full adapter uploaded under partial LoraConfig is refused at finish.
+                mismatch_rev = start_upload(
+                    api, headers, rank=4, train_attn=True, train_mlp=False, train_unembed=False
+                )
+                put_upload(mismatch_rev, mock_adapter(4), tmp_path)
+                assert finish_upload(api, headers, mismatch_rev.upload_id).status_code == 400
+
+                # Matching partial upload succeeds and preserves layer flags.
+                matched = start_upload(
+                    api, headers, rank=4, train_attn=True, train_mlp=False, train_unembed=False
+                )
+                put_upload(matched, adapter_bytes, tmp_path)
+                finished = finish_upload(api, headers, matched.upload_id).raise_for_status()
+                return str(finished.json()["tinker_path"])
+
+        uploaded_path = await asyncio.to_thread(check_uploads)
+        uploaded_info = await rest.get_weights_info_by_tinker_path(uploaded_path)
+        assert (
+            uploaded_info.lora_rank,
+            uploaded_info.train_attn,
+            uploaded_info.train_mlp,
+            uploaded_info.train_unembed,
+        ) == (4, True, False, False)
+        loaded_upload = await client.create_training_client_from_state(uploaded_path)
+        assert await scored(loaded_upload) == attn_lp
+
+    asyncio.run(run())

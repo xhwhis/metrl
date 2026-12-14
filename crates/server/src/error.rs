@@ -17,6 +17,20 @@ impl ServerError {
         }
     }
 
+    pub fn payload_too_large(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::PayloadTooLarge,
+            message: Cow::Borrowed(detail),
+        }
+    }
+
+    pub fn unsupported_media_type(detail: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::UnsupportedMediaType,
+            message: Cow::Borrowed(detail),
+        }
+    }
+
     pub(crate) const fn not_found() -> Self {
         Self {
             kind: ErrorKind::NotFound,
@@ -75,7 +89,7 @@ impl ServerError {
 
     /// A failure a retry cannot get past, such as a deployment whose object
     /// store denies access.
-    pub(crate) fn internal(detail: &'static str) -> Self {
+    pub fn internal(detail: &'static str) -> Self {
         Self {
             kind: ErrorKind::Internal,
             message: Cow::Owned(format!("internal error: {detail}")),

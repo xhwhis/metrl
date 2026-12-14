@@ -15,35 +15,20 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
-use crate::{external, futures, sampling, training};
-
-/// Larger request bodies get 413.
-const MAX_BODY: usize = 256 << 20;
+use crate::{external, futures, rest, sampling, training};
 
 /// Routes the Tinker SDK calls that Metrl does not implement. They answer
 /// 400 saying so, instead of 404, so a client tells them from an unknown id.
 /// Left out: `/telemetry`, which the SDK posts to on its own, keeps answering
 /// 404.
-const NOT_IMPLEMENTED: [&str; 20] = [
+const NOT_IMPLEMENTED: [&str; 8] = [
     "/audit",
     "/auth/apikey/me",
     "/auth/token",
     "/billing/usage/events",
-    "/cancel_future",
-    "/checkpoints",
-    "/checkpoints/search",
-    "/copy_weights",
     "/create_custom_loss",
-    "/join_sampling_session",
-    "/retrieve_futures",
-    "/sessions",
-    "/sessions/search",
-    "/sessions/{session_id}",
     "/sessions/{session_id}/project",
     "/sessions/{session_id}/trace_export",
-    "/training_runs",
-    "/training_runs/{model_id}",
-    "/training_runs/{model_id}/checkpoints",
     "/training_runs/{model_id}/checkpoints/{kind}/{name}/publish",
 ];
 
@@ -182,6 +167,27 @@ async fn healthz(State(service): State<Sampling>) -> Result<Json<HealthResponse>
     Ok(Json(HealthResponse { status: "ok" }))
 }
 
+fn rest_routes() -> Router<Services> {
+    Router::new()
+        .route("/sessions", routing::get(rest::list_sessions))
+        .route("/sessions/search", routing::post(rest::search_sessions))
+        .route("/sessions/{session_id}", routing::get(rest::get_session))
+        .route("/training_runs", routing::get(rest::list_training_runs))
+        .route(
+            "/training_runs/{model_id}",
+            routing::get(rest::get_training_run),
+        )
+        .route(
+            "/training_runs/{model_id}/checkpoints",
+            routing::get(rest::list_model_checkpoints),
+        )
+        .route("/checkpoints", routing::get(rest::list_user_checkpoints))
+        .route(
+            "/checkpoints/search",
+            routing::post(rest::search_checkpoints),
+        )
+}
+
 pub fn router(
     sampling: Sampling, sessions: Sessions, training: Training, shutdown: CancellationToken,
 ) -> Router {
@@ -203,16 +209,24 @@ pub fn router(
             routing::post(sampling::create_sampler),
         )
         .route(
+            "/join_sampling_session",
+            routing::post(sampling::join_sampler),
+        )
+        .route(
             "/get_server_capabilities",
             routing::get(sampling::capabilities),
         )
         .route("/samplers/{sampler_id}", routing::get(sampling::sampler))
-        .route("/asample", routing::post(sampling::sample))
+        .route(
+            "/asample",
+            routing::post(sampling::sample).layer(DefaultBodyLimit::max(sampling::MAX_BODY)),
+        )
         .route("/create_model", routing::post(training::create_model))
         .route("/get_info", routing::post(training::get_info))
         .route(
             "/forward_backward",
-            routing::post(training::forward_backward).layer(DefaultBodyLimit::max(MAX_BODY)),
+            routing::post(training::forward_backward)
+                .layer(DefaultBodyLimit::max(training::MAX_BODY)),
         )
         .route("/optim_step", routing::post(training::optim_step))
         .route(
@@ -225,6 +239,7 @@ pub fn router(
             routing::post(training::save_weights_external),
         )
         .route("/load_weights", routing::post(training::load_weights))
+        .route("/copy_weights", routing::post(training::copy_weights))
         .route("/weights_info", routing::post(training::weights_info))
         .route(
             "/training_runs/{model_id}/checkpoints/{kind}/{name}",
@@ -250,7 +265,10 @@ pub fn router(
             "/billing/usage/checkpoints/current",
             routing::get(training::checkpoint_storage_usage),
         )
-        .route("/retrieve_future", routing::post(futures::retrieve));
+        .route("/retrieve_future", routing::post(futures::retrieve))
+        .route("/retrieve_futures", routing::post(futures::retrieve_multi))
+        .route("/cancel_future", routing::post(futures::cancel))
+        .merge(rest_routes());
     let api = NOT_IMPLEMENTED
         .into_iter()
         .fold(api, |api, path| {

@@ -9,6 +9,9 @@ service WorkerService {
   // INVALID_ARGUMENT for a request the engine cannot run as given; its
   // message is shown to the user.
   rpc Sample(SampleRequest) returns (SampleResponse);
+  // Cooperatively stops an in-flight Sample call identified by `request_id`.
+  // Succeeds even if the call already finished or never reached this worker.
+  rpc CancelSample(CancelSampleRequest) returns (CancelSampleResponse);
   // Makes `generation` the model's owner on this worker, building the trainer
   // state on first bind or when `rebuild` is set, and answers with the last
   // seq the state reflects. ABORTED for an older generation than the bound
@@ -64,6 +67,14 @@ message BindRequest {
   // switching trainers within one generation fences older bindings and lets
   // registration drop the previous trainer.
   uint64 worker_epoch = 13;
+  // Which module groups the model's LoRA adapter adapts.
+  LoraLayers lora_layers = 14;
+}
+
+message LoraLayers {
+  bool mlp = 1;
+  bool attn = 2;
+  bool unembed = 3;
 }
 
 message BindResponse {
@@ -124,6 +135,9 @@ message ForwardBackwardDone {
   // The `output_key` of the call that ran the task. A repeated call after a
   // takeover returns the earlier generation's key.
   string output_key = 1;
+  // Size in bytes of the encoded `ForwardBackwardOutput` protobuf stored at
+  // `output_key`.
+  uint64 size_bytes = 2;
 }
 
 message OptimStepDone {
@@ -207,6 +221,13 @@ enum ErrorCategory {
   ERROR_CATEGORY_SERVER = 2;
 }
 
+message CancelSampleRequest {
+  string worker_id = 1;
+  string request_id = 2;
+}
+
+message CancelSampleResponse {}
+
 message SampleRequest {
   // The sampling session.
   string model_id = 1;
@@ -227,6 +248,27 @@ message SampleRequest {
   Stop stop = 12;
   bool prompt_logprobs = 13;
   Tenant tenant = 14;
+  uint32 topk_prompt_logprobs = 15;
+  uint32 topk_sample_logprobs = 16;
+  // Score only the last N prompt tokens (for `prompt_logprobs` and
+  // `topk_prompt_logprobs`).
+  optional uint32 prompt_logprobs_last_n = 17;
+  TargetPromptLogprobs target_prompt_logprobs = 18;
+  uint32 prompt_alt_tokens_k = 19;
+  // Request identifier used by CancelSample to stop an active generation.
+  string request_id = 20;
+}
+
+// Token ids to score at prompt positions `1..len(prompt)`. Dense requests carry
+// `rows * cols` entries with `-1` skipping a cell; sparse CSR requests carry
+// only the listed entries with `crow_indices` and `col_indices`.
+message TargetPromptLogprobs {
+  uint32 rows = 1;
+  uint32 cols = 2;
+  bool sparse = 3;
+  repeated sint64 token_ids = 4;
+  repeated int64 crow_indices = 5;
+  repeated int64 col_indices = 6;
 }
 
 // At most one of the lists is non-empty; both empty disables every stop.
@@ -235,11 +277,42 @@ message Stop {
   repeated string strings = 2;
 }
 
+// Dense (length, k) top-k token ids and logprobs; unscored positions are filled
+// with sentinel (token_id=0, logprob=-99999.0).
+message TopkLogprobs {
+  repeated int32 token_ids = 1;
+  repeated float logprobs = 2;
+  uint32 k = 3;
+  uint32 length = 4;
+}
+
+// Float32 logprobs matching the shape and dense/CSR layout of
+// `TargetPromptLogprobs` (`0.0` where the request held `-1`).
+message TargetPromptLogprobsResult {
+  uint32 rows = 1;
+  uint32 cols = 2;
+  bool sparse = 3;
+  repeated float values = 4;
+  repeated int64 crow_indices = 5;
+  repeated int64 col_indices = 6;
+}
+
+// Dense [len(prompt) - 1, k] draws and their model logprobs.
+message PromptAltTokens {
+  uint32 rows = 1;
+  uint32 k = 2;
+  repeated int64 tokens = 3;
+  repeated float logprobs = 4;
+}
+
 message SampleResponse {
   repeated SampledSequence sequences = 1;
-  // With `prompt_logprobs`, one per prompt token, NaN for the first, which has
-  // no context; otherwise empty.
+  // With `prompt_logprobs`, one per prompt token, NaN for unscored positions;
+  // otherwise empty.
   repeated float prompt_logprobs = 2;
+  TopkLogprobs topk_prompt_logprobs = 3;
+  TargetPromptLogprobsResult target_prompt_logprobs = 4;
+  PromptAltTokens prompt_alt_tokens = 5;
 }
 
 message SampledSequence {
@@ -247,6 +320,7 @@ message SampledSequence {
   // One per token, under the distribution it was drawn from.
   repeated float logprobs = 2;
   StopReason stop_reason = 3;
+  TopkLogprobs topk_logprobs = 4;
 }
 
 // Tinker's values. Every sequence stops for one of them, so there is no
@@ -282,9 +356,17 @@ message Base {
   map<string, LoraModule> lora_modules = 8;
 }
 
+enum LoraModuleGroup {
+  LORA_MODULE_GROUP_UNSPECIFIED = 0;
+  LORA_MODULE_GROUP_ATTN = 1;
+  LORA_MODULE_GROUP_MLP = 2;
+  LORA_MODULE_GROUP_UNEMBED = 3;
+}
+
 // An adapter of rank r holds `lora_A` of shape (r, input_dims) and `lora_B` of
 // shape (output_dims, r) for the module.
 message LoraModule {
   uint32 input_dims = 1;
   uint32 output_dims = 2;
+  LoraModuleGroup group = 3;
 }

@@ -10,9 +10,10 @@ what they actually loaded.
 - Workers alone advertise bases, from `worker.toml` `[[bases]]` (`name`, `path`,
   `roles`, optional `max_context_length`), each name at most once.
 - Registration reports `name`, `revision`, `arch`, `tokenizer_id`, `max_context_length`,
-  `max_lora_rank`, `roles`, and `lora_modules`, the input and output sizes of each
-  module an adapter adapts; servers store them in `workers.bases` and check uploaded
-  adapters against `lora_modules`. A worker keeps its id, address, and bases for its
+  `max_lora_rank`, `roles`, and `lora_modules`, the input and output sizes and layer
+  group (`attn`, `mlp`, `unembed`) of each module an adapter adapts; servers store them
+  in `workers.bases` and check uploaded adapters against `lora_modules`. A worker keeps
+  its id, address, and bases for its
   whole process, so periodic re-registration updates only `alive_until` (30s TTL)
   without rewriting `bases`; when Postgres omits an unchanged TOASTed `bases` value on
   `UPDATE`, CDC preserves the view's cached bases instead of resyncing.

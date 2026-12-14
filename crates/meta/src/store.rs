@@ -11,15 +11,22 @@ mod sweep;
 mod task;
 mod upload;
 
-pub use checkpoint::{ReplacedCheckpoint, StorageUsage};
+pub use checkpoint::{
+    CheckpointCursor, CheckpointPage, CheckpointRecord, CheckpointSearchPage,
+    CheckpointSearchQuery, CopyCheckpoint, CopyOutcome, CopyTarget, ReplacedCheckpoint,
+    StorageUsage,
+};
 pub use lease::{
     AutoCheckpoint, Ended, Lease, Load, MissingTask, NewCheckpoint, SaveRecord, TaskRecord,
 };
-pub use model::{Created, HeldModel};
+pub use model::{Created, HeldModel, TrainingRunPage, TrainingRunRecord};
 pub use org::ApiKey;
-use pool::bounded;
 pub use pool::{Store, connect};
-pub use session::{SampledCheckpoint, Sampler, SessionState};
+use pool::{bounded, read_snapshot, trim_page};
+pub use session::{
+    NewSession, SampledCheckpoint, Sampler, SessionCursor, SessionInfo, SessionSearchPage,
+    SessionSearchQuery, SessionState, SessionStatus, SessionStatusFilter, SessionSummary,
+};
 pub use sweep::{Retained, RetainedTask, Sweep};
 pub use task::{Answer, Append, Attempt, AttemptId, NewTask};
 pub use upload::{Finished, Upload};

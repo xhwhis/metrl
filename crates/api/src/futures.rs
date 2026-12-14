@@ -6,15 +6,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use error_stack::Report;
 use metrl_error::ErrorKind;
-use metrl_server::{Sampling, ServerError, Training};
-use metrl_types::RequestId;
+use metrl_server::{
+    CompletionState, FuturesPoll, MAX_PREV_CURSOR, Sampling, ServerError, Training,
+};
+use metrl_types::{RequestId, SamplerId};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
-use crate::extract::{self, ApiJson};
+use crate::extract::{self, ApiJson, Org};
 use crate::{sampling, training};
 
 /// How long `retrieve_future` holds a request it cannot answer yet. The SDK
@@ -22,9 +24,117 @@ use crate::{sampling, training};
 /// each call 45 seconds.
 const POLL: Duration = Duration::from_secs(25);
 
+/// Maximum acknowledged ids a single `retrieve_futures` poll forwards to
+/// peer drop RPCs; longer lists are truncated to this prefix rather than
+/// rejected because the SDK batches every id fetched since the last poll.
+const MAX_RETRIEVED_IDS: usize = 4096;
+
 #[derive(Deserialize)]
 pub(crate) struct Retrieve {
     request_id: RequestId,
+    #[serde(default)]
+    allow_metadata_only: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Cancel {
+    request_id: RequestId,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RetrieveMulti {
+    target: RetrieveTarget,
+    #[serde(default)]
+    prev_cursor: u64,
+    timeout: Option<f64>,
+    #[serde(default)]
+    retrieved_request_ids: Vec<RequestId>,
+}
+
+#[derive(Deserialize)]
+struct RetrieveTarget {
+    #[serde(rename = "type")]
+    kind: String,
+    sampling_session_id: SamplerId,
+    #[serde(default)]
+    cloned_sampler_id: u64,
+}
+
+pub(crate) async fn cancel(
+    Org(org): Org, State(service): State<Sampling>, ApiJson(request): ApiJson<Cancel>,
+) -> Result<Json<Value>, ApiError> {
+    service.cancel(&org, request.request_id).await?;
+    Ok(Json(json!({})))
+}
+
+pub(crate) async fn retrieve_multi(
+    Org(org): Org, State(service): State<Sampling>, State(shutdown): State<CancellationToken>,
+    ApiJson(request): ApiJson<RetrieveMulti>,
+) -> Result<Json<Value>, ApiError> {
+    if request.target.kind != "sampling_session" {
+        return Err(Report::new(ServerError::invalid(
+            "retrieve_futures target type must be sampling_session",
+        ))
+        .into());
+    }
+    if request.prev_cursor > MAX_PREV_CURSOR {
+        return Err(Report::new(ServerError::invalid(
+            "retrieve_futures prev_cursor exceeds limit",
+        ))
+        .into());
+    }
+    let mut retrieved = request.retrieved_request_ids;
+    retrieved.truncate(MAX_RETRIEVED_IDS);
+    let wait = match request.timeout {
+        None => POLL,
+        Some(secs) if secs.is_finite() && secs >= 0.0 => {
+            Duration::from_secs_f64(secs.min(POLL.as_secs_f64()))
+        }
+        Some(_) => {
+            return Err(Report::new(ServerError::invalid(
+                "retrieve_futures timeout must be a nonnegative finite number",
+            ))
+            .into());
+        }
+    };
+    let batch = service
+        .retrieve_futures(
+            &org,
+            FuturesPoll {
+                sampler: request.target.sampling_session_id,
+                clone_id: request.target.cloned_sampler_id,
+                prev_cursor: request.prev_cursor,
+                wait,
+                retrieved,
+            },
+            &shutdown,
+        )
+        .await?;
+    let completions: Vec<Value> = batch
+        .completions
+        .into_iter()
+        .map(|item| {
+            match item.state {
+                CompletionState::Finished { payload_size } => {
+                    json!({
+                        "state": "finished",
+                        "request_id": item.id,
+                        "response_payload_uncompressed_size": payload_size,
+                    })
+                }
+                CompletionState::Failed => {
+                    json!({
+                        "state": "failed",
+                        "request_id": item.id,
+                    })
+                }
+            }
+        })
+        .collect();
+    Ok(Json(json!({
+        "completions": completions,
+        "cursor": batch.cursor,
+    })))
 }
 
 /// Waits until the request is done, [`POLL`] passes, or the server starts
@@ -55,7 +165,14 @@ pub(crate) async fn retrieve(
     let deadline = time::Instant::now() + POLL;
     loop {
         let answer = tokio::select! {
-            answer = poll(&service, &training, &headers, request.request_id, deadline) => answer,
+            answer = poll(
+                &service,
+                &training,
+                &headers,
+                request.request_id,
+                request.allow_metadata_only,
+                deadline,
+            ) => answer,
             () = shutdown.cancelled() => Ok(None),
         };
         let waiting = match &answer {
@@ -100,16 +217,22 @@ pub(crate) async fn retrieve(
 /// `deadline`; training results are in the task log.
 async fn poll(
     service: &Sampling, training: &Training, headers: &HeaderMap, request: RequestId,
-    deadline: time::Instant,
+    allow_metadata_only: bool, deadline: time::Instant,
 ) -> Result<Option<Response>, Report<ServerError>> {
     let org = extract::org(service, headers)?;
     if request.sample_tag().is_some() {
         let wait = deadline.saturating_duration_since(time::Instant::now());
         return Ok(sampling::response(
-            service.retrieve(&org, request, wait).await?,
+            service
+                .retrieve(&org, request, wait, allow_metadata_only)
+                .await?,
         ));
     }
-    Ok(training::response(training.retrieve(&org, request).await?))
+    Ok(training::response(
+        training
+            .retrieve(&org, request, allow_metadata_only)
+            .await?,
+    ))
 }
 
 /// Why a pending request waits for capacity, if it does. Only training waits

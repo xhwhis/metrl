@@ -180,6 +180,21 @@ impl Sweep {
         .await
     }
 
+    /// Deletes client counters whose sampling session and checkpoint are both
+    /// gone. Returns how many it deleted.
+    pub async fn delete_expired_sampler_clones(&self) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../../sql/delete_expired_sampler_clones.sql"),
+                    &[],
+                )
+                .await
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
     /// Deletes the uploads whose signed URLs expired. Returns how many it
     /// deleted.
     pub async fn delete_expired_uploads(&self) -> Result<u64, Report<MetaError>> {
@@ -203,6 +218,23 @@ impl Sweep {
             self.0
                 .execute(
                     include_str!("../../sql/delete_ended_models.sql"),
+                    &[&ttl.as_secs_f64()],
+                )
+                .await
+                .change_context(MetaError::QUERY)
+        })
+        .await
+    }
+
+    /// Deletes `copy_weights` idempotency records older than `ttl`. Returns
+    /// how many it deleted.
+    pub async fn delete_expired_weight_copies(
+        &self, ttl: Duration,
+    ) -> Result<u64, Report<MetaError>> {
+        bounded(async {
+            self.0
+                .execute(
+                    include_str!("../../sql/delete_expired_weight_copies.sql"),
                     &[&ttl.as_secs_f64()],
                 )
                 .await
@@ -255,7 +287,7 @@ fn retained_task(row: &impl Columns) -> Result<RetainedTask, Report<MetaError>> 
     let outcome: Option<Json<Outcome>> = row.get("outcome")?;
     let expired: bool = row.get("expired")?;
     let output = match outcome.map(|Json(outcome)| outcome) {
-        Some(Outcome::ForwardBackward { output_key }) if !expired => Some(output_key),
+        Some(Outcome::ForwardBackward { output_key, .. }) if !expired => Some(output_key),
         _ => None,
     };
     Ok(RetainedTask {

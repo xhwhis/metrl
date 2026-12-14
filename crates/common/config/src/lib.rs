@@ -70,6 +70,12 @@ const MIN_GRACE: u64 = 600;
 /// well below the minimum `sweep.grace` (600s).
 pub const UPLOAD_FRESH: Duration = Duration::from_secs(MIN_GRACE / 4);
 
+/// Maximum response payload size returned inline on `retrieve_future` when the
+/// caller sets `allow_metadata_only = true`. Larger protobuf responses answer
+/// with `complete_metadata` first so the SDK can budget response bytes before
+/// fetching the body.
+pub const INLINE_PAYLOAD_LIMIT: u64 = 64 * 1024;
+
 fn grace<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     use serde::de::Error;
     let grace = u64::deserialize(deserializer)?;

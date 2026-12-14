@@ -8,12 +8,16 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
 use metrl_error::ErrorKind;
-use metrl_meta::{Append, Checkpoint, Created, NewTask, StorageUsage, Store, Task, View};
+use metrl_meta::{
+    Append, Checkpoint, CheckpointPage, CheckpointRecord, CheckpointSearchPage,
+    CheckpointSearchQuery, CopyTarget, Created, NewTask, StorageUsage, Store, Task,
+    TrainingRunPage, TrainingRunRecord, View,
+};
 use metrl_object::ObjectError;
 use metrl_telemetry::metric;
 use metrl_types::{
-    Base, CheckpointKind, ErrorCategory, Model, ModelId, OrgId, Outcome, RequestId, Restore, Role,
-    Seq, Source, TaskInput,
+    Base, CheckpointKind, ErrorCategory, LoraLayers, Model, ModelId, OrgId, Outcome, RequestId,
+    Restore, Role, Seq, Source, TaskInput,
 };
 use uuid::Uuid;
 
@@ -39,16 +43,19 @@ pub enum NewModel {
     Created {
         base: String,
         lora_rank: u32,
+        lora_layers: LoraLayers,
         /// Picked by the server when `None`.
         seed: Option<u64>,
+        user_metadata: BTreeMap<String, String>,
     },
-    /// `load_weights`: the checkpoint `path` names, on its base and rank.
-    /// Only a training checkpoint restores the optimizer.
+    /// `load_weights`: the checkpoint `path` names, on its base, rank, and
+    /// layers. Only a training checkpoint restores the optimizer.
     Loaded {
         path: String,
         optimizer: bool,
         /// Must name the checkpoint's base when set.
         base: Option<String>,
+        user_metadata: BTreeMap<String, String>,
     },
 }
 
@@ -59,17 +66,22 @@ impl NewModel {
             Self::Created {
                 base,
                 lora_rank,
+                lora_layers,
                 seed,
+                user_metadata,
             } => {
                 model.source.is_none()
                     && model.base == *base
                     && model.lora_rank == *lora_rank
+                    && model.lora_layers == *lora_layers
                     && seed.is_none_or(|seed| seed == model.seed)
+                    && model.user_metadata == *user_metadata
             }
             Self::Loaded {
                 path,
                 optimizer,
                 base,
+                user_metadata,
             } => {
                 model.source.as_ref().is_some_and(|source| {
                     source.path == *path
@@ -80,6 +92,15 @@ impl NewModel {
                             Restore::Adapter => !*optimizer,
                         }
                 }) && base.as_ref().is_none_or(|base| *base == model.base)
+                    && model.user_metadata == *user_metadata
+            }
+        }
+    }
+
+    fn user_metadata(&self) -> &BTreeMap<String, String> {
+        match self {
+            Self::Created { user_metadata, .. } | Self::Loaded { user_metadata, .. } => {
+                user_metadata
             }
         }
     }
@@ -89,10 +110,16 @@ impl NewModel {
 pub struct WeightsInfo {
     pub base: String,
     pub lora_rank: u32,
+    pub lora_layers: LoraLayers,
 }
 
 pub enum TrainingResult {
     Pending,
+    /// Returned instead of a large protobuf payload when the caller set
+    /// `allow_metadata_only = true`.
+    CompleteMetadata {
+        payload_size: u64,
+    },
     Created(ModelId),
     /// A Tinker `ForwardBackwardOutput`.
     ForwardBackward(Bytes),
@@ -120,11 +147,12 @@ pub enum TrainingResult {
     },
 }
 
-/// The validated base, rank, and optional checkpoint source for a new
-/// model.
+/// The validated base, rank, target layers, and optional checkpoint source for
+/// a new model.
 struct ModelSpec {
     base: Base,
     lora_rank: u32,
+    lora_layers: LoraLayers,
     source: Option<Source>,
 }
 
@@ -175,8 +203,9 @@ impl Training {
                 "model creation retry changed the model",
             ))
         };
-        // Only a finished upload's model names its own checkpoint as its
-        // source, and no call created it, so none may return it.
+        // Only a finished upload's or copied weights' model names its own
+        // checkpoint as its source, and no call created it, so none may return
+        // it.
         if let NewModel::Loaded { path, .. } = &request
             && checkpoint::parse(path).is_some_and(|parsed| parsed.model == id)
         {
@@ -197,6 +226,7 @@ impl Training {
         let ModelSpec {
             base,
             lora_rank,
+            lora_layers,
             source,
         } = self.resolve_model(org, &request).await?;
         let request_id = RequestId(Uuid::now_v7());
@@ -218,8 +248,10 @@ impl Training {
             arch: base.arch,
             tokenizer_id: base.tokenizer_id,
             lora_rank,
+            lora_layers,
             seed,
             source,
+            user_metadata: request.user_metadata().clone(),
         };
         // Another server may have created it for a concurrent retry. Only the
         // session's org gets past the heartbeat, so no other org holds the id.
@@ -249,19 +281,23 @@ impl Training {
         }
     }
 
-    /// Resolves and validates the base, rank, revision, and checkpoint source
-    /// for a new model.
+    /// Resolves and validates the base, rank, target layers, revision, and
+    /// checkpoint source for a new model.
     async fn resolve_model(
         &self, org: &OrgId, request: &NewModel,
     ) -> Result<ModelSpec, Report<ServerError>> {
-        let (base, expected_revision, lora_rank, source) = match request {
+        let (base, expected_revision, lora_rank, lora_layers, source) = match request {
             NewModel::Created {
-                base, lora_rank, ..
-            } => (base.clone(), None, *lora_rank, None),
+                base,
+                lora_rank,
+                lora_layers,
+                ..
+            } => (base.clone(), None, *lora_rank, *lora_layers, None),
             NewModel::Loaded {
                 path,
                 optimizer,
                 base,
+                ..
             } => {
                 let checkpoint = self.loaded(org, path, *optimizer, base.as_deref()).await?;
                 let restore = match checkpoint.kind {
@@ -281,11 +317,12 @@ impl Training {
                     checkpoint.base,
                     Some(checkpoint.base_revision),
                     checkpoint.lora_rank,
+                    checkpoint.lora_layers,
                     Some(source),
                 )
             }
         };
-        let base = self.trained_base(&base, lora_rank)?;
+        let base = self.trained_base(&base, lora_rank, lora_layers)?;
         if let Some(revision) = expected_revision
             && revision != base.revision
         {
@@ -300,15 +337,21 @@ impl Training {
         Ok(ModelSpec {
             base,
             lora_rank,
+            lora_layers,
             source,
         })
     }
 
     /// The base a registered trainer serves as `name`, which must take
-    /// adapters of `lora_rank`.
+    /// adapters of `lora_rank` on `lora_layers`.
     pub(crate) fn trained_base(
-        &self, name: &str, lora_rank: u32,
+        &self, name: &str, lora_rank: u32, lora_layers: LoraLayers,
     ) -> Result<Base, Report<ServerError>> {
+        if !lora_layers.any() {
+            return Err(Report::new(ServerError::invalid(
+                "at least one of train_mlp, train_attn, or train_unembed must be true",
+            )));
+        }
         let base = self.workers.base(name, Role::Trainer).ok_or_else(|| {
             Report::new(ServerError::invalid(
                 "base model is not served by a registered trainer",
@@ -319,6 +362,11 @@ impl Training {
                 "lora rank must be between 1 and the base's max_lora_rank",
             ))
             .attach(format!("max_lora_rank {}", base.max_lora_rank)));
+        }
+        if base.lora_modules_for(lora_layers).is_empty() {
+            return Err(Report::new(ServerError::invalid(
+                "selected LoRA layers match no modules on this base",
+            )));
         }
         Ok(base)
     }
@@ -361,6 +409,60 @@ impl Training {
             .ok_or_else(|| Report::new(ServerError::not_found()))
     }
 
+    pub async fn training_run(
+        &self, org: &OrgId, id: ModelId,
+    ) -> Result<TrainingRunRecord, Report<ServerError>> {
+        self.store
+            .training_run(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("model {id}"))?
+            .ok_or_else(|| Report::new(ServerError::not_found()))
+    }
+
+    pub async fn list_training_runs(
+        &self, org: &OrgId, limit: u32, offset: u64,
+    ) -> Result<TrainingRunPage, Report<ServerError>> {
+        self.store
+            .list_training_runs(org, limit, offset)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))
+    }
+
+    pub async fn list_model_checkpoints(
+        &self, org: &OrgId, id: ModelId,
+    ) -> Result<Vec<CheckpointRecord>, Report<ServerError>> {
+        // Verify the model exists in this org so an unknown or cross-org id
+        // returns 404 rather than an empty list.
+        self.model(org, id).await?;
+        self.store
+            .list_model_checkpoints(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("model {id}"))
+    }
+
+    pub async fn list_user_checkpoints(
+        &self, org: &OrgId, limit: u32, offset: u64,
+    ) -> Result<CheckpointPage, Report<ServerError>> {
+        self.store
+            .list_user_checkpoints(org, limit, offset)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))
+    }
+
+    pub async fn search_checkpoints(
+        &self, org: &OrgId, query: &CheckpointSearchQuery,
+    ) -> Result<CheckpointSearchPage, Report<ServerError>> {
+        self.store
+            .search_checkpoints(org, query)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))
+    }
+
     /// What the SDK needs to create a model for the checkpoint `path` names.
     /// Another org's checkpoint is not found.
     pub async fn weights_info(
@@ -377,6 +479,7 @@ impl Training {
         Ok(WeightsInfo {
             base: checkpoint.base,
             lora_rank: checkpoint.lora_rank,
+            lora_layers: checkpoint.lora_layers,
         })
     }
 
@@ -429,6 +532,21 @@ impl Training {
         deleted
             .then_some(())
             .ok_or_else(|| Report::new(ServerError::not_found()))
+    }
+
+    pub async fn copy_weights(
+        &self, org: &OrgId, source_path: &str, target: &CopyTarget, ttl_seconds: Option<u64>,
+        idempotency_key: Option<&str>,
+    ) -> Result<String, Report<ServerError>> {
+        checkpoint::copy_weights(
+            &self.store,
+            org,
+            source_path,
+            target,
+            ttl_seconds,
+            idempotency_key,
+        )
+        .await
     }
 
     /// Appends a task to the model's log. `body` is the forward-backward
@@ -582,9 +700,11 @@ impl Training {
         Ok(existing.request)
     }
 
-    /// The result of a `create_model` call or a task.
+    /// The result of a `create_model` call or a task. When
+    /// `allow_metadata_only` is true, large completed protobuf outputs return
+    /// [`TrainingResult::CompleteMetadata`] without reading the object store.
     pub async fn retrieve(
-        &self, org: &OrgId, request: RequestId,
+        &self, org: &OrgId, request: RequestId, allow_metadata_only: bool,
     ) -> Result<TrainingResult, Report<ServerError>> {
         let task = if let Some(task) = self.view.task_by_request(request) {
             Some(task)
@@ -633,7 +753,7 @@ impl Training {
             return Err(Report::new(ServerError::expired())
                 .attach(format!("model {}, seq {}", task.model, task.seq.0)));
         }
-        self.result(task).await
+        self.result(task, allow_metadata_only).await
     }
 
     /// Why a pending training request waits, when it waits for capacity: no
@@ -658,10 +778,20 @@ impl Training {
 
     /// What a task of the caller's org answers with while its result is
     /// readable.
-    async fn result(&self, task: Task) -> Result<TrainingResult, Report<ServerError>> {
+    async fn result(
+        &self, task: Task, allow_metadata_only: bool,
+    ) -> Result<TrainingResult, Report<ServerError>> {
         Ok(match task.outcome {
             None => TrainingResult::Pending,
-            Some(Outcome::ForwardBackward { output_key }) => {
+            Some(Outcome::ForwardBackward {
+                output_key,
+                size_bytes,
+            }) => {
+                if allow_metadata_only && size_bytes > metrl_config::INLINE_PAYLOAD_LIMIT {
+                    return Ok(TrainingResult::CompleteMetadata {
+                        payload_size: size_bytes,
+                    });
+                }
                 match self.object.get(&output_key).await {
                     Ok(output) => TrainingResult::ForwardBackward(output),
                     // The SDK retries a failed retrieve without limit, so an

@@ -12,8 +12,9 @@ use metrl_meta::{
     Append, AutoCheckpoint, Created, HeldModel, NewTask, Store, TaskRecord, Upload, View,
 };
 use metrl_types::{
-    Base, Generation, KeyHash, LoraModule, Model, ModelId, OrgId, Outcome, RequestId, Restore,
-    Role, Seq, ServerId, SessionId, Source, TaskInput, UploadId, WorkerId,
+    Base, Generation, KeyHash, LoraLayers, LoraModule, LoraModuleGroup, Model, ModelId, OrgId,
+    Outcome, RequestId, Restore, Role, Seq, ServerId, SessionId, Source, TaskInput, UploadId,
+    WorkerId,
 };
 use uuid::Uuid;
 
@@ -108,6 +109,7 @@ fn toasted_base() -> Base {
             LoraModule {
                 input_dims: 1024 + index,
                 output_dims: 2048 + index,
+                group: LoraModuleGroup::Attn,
             },
         );
     }
@@ -247,6 +249,7 @@ async fn verify_takeover_fencing_and_task_cdc(
 
     let outcome = Outcome::ForwardBackward {
         output_key: "orgs/alpha/out.pb".to_owned(),
+        size_bytes: 128,
     };
     let stale = store
         .complete_task(&first_lease, Seq(1), &outcome)
@@ -295,7 +298,16 @@ async fn create_model_and_insert_task(
     let session = SessionId(Uuid::now_v7());
     assert!(
         store
-            .create_session(session, org, Duration::from_secs(60), 4)
+            .create_session(&metrl_meta::NewSession {
+                id: session,
+                org,
+                ttl: Duration::from_secs(60),
+                max: 4,
+                tags: &[],
+                display_name: None,
+                user_metadata: &BTreeMap::new(),
+                sdk_version: "",
+            })
             .await
             .expect("create session"),
         "session must be created within org quota"
@@ -311,12 +323,14 @@ async fn create_model_and_insert_task(
             arch: "qwen3".to_owned(),
             tokenizer_id: "Qwen/Qwen3-0.6B".to_owned(),
             lora_rank: 4,
+            lora_layers: LoraLayers::ALL,
             seed: 5,
             source: Some(Source {
                 path: "tinker://source-model/weights/init".to_owned(),
                 prefix: "orgs/alpha/models/source-model/weights/init/g1/".to_owned(),
                 restore: Restore::State { optimizer: true },
             }),
+            user_metadata: BTreeMap::new(),
         })
         .await
         .expect("create model");
@@ -581,6 +595,7 @@ async fn verify_sweep_timeout_and_prefix_retirement(
                 &Upload {
                     base: "toasted-mock".to_owned(),
                     lora_rank: 4,
+                    lora_layers: LoraLayers::ALL,
                     prefix: upload_prefix.clone(),
                 },
                 Duration::ZERO,

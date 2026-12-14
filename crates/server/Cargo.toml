@@ -7,9 +7,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+failpoints = ["fail/failpoints"]
+
 [dependencies]
 bytes = { workspace = true }
 error-stack = { workspace = true }
+fail = { workspace = true }
+futures-util = { workspace = true }
 getrandom = { workspace = true }
 jiff = { workspace = true }
 metrics = { workspace = true }

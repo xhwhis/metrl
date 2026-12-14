@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::num::NonZeroU32;
 
 use metrl_proto::worker;
-use metrl_types::{Role, WorkerId};
+use metrl_types::{LoraModuleGroup, Role, WorkerId};
 use pyo3::coroutine::CancelHandle;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::inspect::PyStaticExpr;
@@ -192,10 +192,16 @@ fn resolve_bases(
                 lora_modules: loaded
                     .lora_modules
                     .iter()
-                    .map(|(path, [input_dims, output_dims])| {
+                    .map(|(path, module)| {
+                        let group = match module.group {
+                            LoraModuleGroup::Attn => worker::LoraModuleGroup::Attn as i32,
+                            LoraModuleGroup::Mlp => worker::LoraModuleGroup::Mlp as i32,
+                            LoraModuleGroup::Unembed => worker::LoraModuleGroup::Unembed as i32,
+                        };
                         let module = worker::LoraModule {
-                            input_dims: *input_dims,
-                            output_dims: *output_dims,
+                            input_dims: module.input_dims,
+                            output_dims: module.output_dims,
+                            group,
                         };
                         (path.clone(), module)
                     })

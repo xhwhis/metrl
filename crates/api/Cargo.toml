@@ -11,6 +11,7 @@ workspace = true
 axum = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
+jiff = { workspace = true }
 metrics = { workspace = true }
 metrl-error = { workspace = true }
 metrl-proto = { workspace = true }
@@ -24,6 +25,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+zstd = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

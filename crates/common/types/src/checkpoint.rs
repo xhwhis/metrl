@@ -15,3 +15,24 @@ pub enum CheckpointKind {
     /// back as weights alone.
     External,
 }
+
+impl CheckpointKind {
+    /// The Tinker checkpoint type name (`"training"`, `"sampler"`, or
+    /// `"external"`), matching the `checkpoints.kind` column.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Training => "training",
+            Self::Sampler => "sampler",
+            Self::External => "external",
+        }
+    }
+
+    /// The `tinker://<model>/<segment>/<name>` path segment for this kind.
+    pub const fn segment(self) -> &'static str {
+        match self {
+            Self::Training => "weights",
+            Self::Sampler => "sampler_weights",
+            Self::External => "external_weights",
+        }
+    }
+}

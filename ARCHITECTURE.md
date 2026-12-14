@@ -40,28 +40,37 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   gives the engine an `Adapter` whose `key` is the checkpoint's immutable prefix and
   whose `load()` returns those weights (or downloads and decodes on a fallback miss),
   and engines cache loaded adapters by key.
-- Sessions: sessions and sampling sessions are in Postgres (`sessions`, `samplers`,
-  not published), so any server answers for them. A session expires an hour after its
-  last heartbeat. A server extends a session when it answers a heartbeat for one it
-  does not hold in memory, then holds it there until 5 minutes pass without a heartbeat
-  and extends it every 30s while heartbeats come. A heartbeat is answered from memory
-  only while this server extended the session within 55 minutes, so when extensions
-  keep failing it extends the session itself or fails. Holding a session for 5 minutes
-  keeps the extensions batched behind a balancer that spreads a client's heartbeats
-  over many servers. `ServiceClient.close()` ends its session at once with
-  `POST /api/v1/sessions/{id}/finish`, whose reason is not kept; finishing an ended
-  session succeeds until a sweep deletes it (after 10 minutes), so a retried finish
-  does. Heartbeats for an ended session, and models, sampling sessions, and training
-  tasks created on it, answer 410, which stops the SDK's heartbeats. Another server
-  holding the session in memory answers its heartbeats as live until it forgets it,
-  about 5 minutes after the finish; models and sampling sessions created on it there
-  still answer 410, since their inserts check the session in Postgres. An ended
-  session's models end at their owner's next renewal (Ownership and recovery). A
-  sampling session is keyed by its session and `sampling_session_seq_id`, so a retry on
-  any server gets the one the first call created. One on a named checkpoint keeps the
-  files the path named then, even after the name is deleted or replaced, and sweeps keep
-  them while it lives. Each org holds at most 1024 live sessions and 1024 sampling
-  sessions on them.
+- Sessions: sessions, sampling sessions, and clone counters are in Postgres
+  (`sessions`, `samplers`, `sampler_clones`, not published), so any server answers for
+  them. A session expires an hour after its last heartbeat. A server extends a session
+  when it answers a heartbeat for one it does not hold in memory, then holds it there
+  until 5 minutes pass without a heartbeat and extends it every 30s while heartbeats
+  come. A heartbeat is answered from memory only while this server extended the session
+  within 55 minutes, so when extensions keep failing it extends the session itself or
+  fails. Holding a session for 5 minutes keeps the extensions batched behind a balancer
+  that spreads a client's heartbeats over many servers. `create_session` persists
+  `tags`, `display_name`, `user_metadata` (up to 4 KiB), and `sdk_version` in
+  `sessions`, and `ServiceClient.close()` ends its session at once with
+  `POST /api/v1/sessions/{id}/finish`, recording its client finish reason and detail
+  first-wins; finishing an ended session succeeds until a sweep deletes it (after 10 minutes),
+  so a retried finish does, and `RestClient` session queries (`GET /sessions`,
+  `GET /sessions/{id}`, `POST /sessions/search`) continue to show an ended session during
+  that 10-minute retention window until the sweep deletes its row. Heartbeats for an ended session, and models, sampling
+  sessions, and training tasks created on it, answer 410, which stops the SDK's
+  heartbeats. Another server holding the session in memory answers its heartbeats as
+  live until it forgets it, about 5 minutes after the finish; models and sampling
+  sessions created on it there still answer 410, since their inserts check the session
+  in Postgres. An ended session's models end at their owner's next renewal (Ownership
+  and recovery). A sampling session is keyed by its session and
+  `sampling_session_seq_id`, so a retry on any server gets the one the first call
+  created. One on a named checkpoint keeps the files the path named then, even after
+  the name is deleted or replaced, and sweeps keep them while it lives. Cloned sampling
+  clients (`get_sampler_handle` / `from_sampler_handle` or pickle) call
+  `POST /api/v1/join_sampling_session` (`sample_join_sampling_session: true`) to
+  allocate a monotonic `client_counter` (≥ 1; 0 is the original client) in
+  `sampler_clones`, valid for both live `samplers` rows and unexpired `kind = 'sampler'`
+  checkpoints (named or unnamed), so clones never collide on `seq_id`. Each org holds at most 1024 live
+  sessions and 1024 sampling sessions on them.
 - Sample results are in the memory of the server that took the sample, isolated by
   org. A sample's request id is a version 8 UUID that carries the millisecond and
   that server's tag, so any server knows whom to ask: it waits on the holder through
@@ -70,23 +79,49 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   the row every 10s for 30s, and deletes it on shutdown. A holder is gone when it has
   no live row, or when its address refuses connections or is answered by a process
   that did not issue the id, as after a crash and restart; its samples then answer 410
-  and the SDK samples again.
+  and the SDK samples again. `POST /api/v1/cancel_future` (`sample_cancel_enabled: true`)
+  routes by sample tag through peer `CancelSample`, cancels the holder's wait (freeing
+  queued worker gate places immediately), and sends cooperative `WorkerService::CancelSample`
+  so an active engine exits between decode steps; it is idempotent once finished or gone,
+  returns 404 for unknown or cross-org live samples, and 400 for training ids.
+  `POST /api/v1/retrieve_futures` (`sample_use_retrieve_futures: true`) long-polls one
+  completion queue per `(org, sampler, cloned_sampler_id)` on its rendezvous-hashed home
+  server, replicates `Started` to up to two remote ranked peers (replication factor 3
+  alongside the holder, tolerating two simultaneous server failures), hydrates from live
+  peers and probes remote holders every second on failover so killed holders emit `failed`
+  without Postgres writes, marks queues unhydrated on empty non-zero poll timeouts as a pull
+  safety net, and fans out `DropSamples` for up to 4096 acknowledged `retrieved_request_ids`
+  per poll to free held payloads at once (samples that expire after a `retrieve_future` read
+  or cancel without a `retrieve_futures` ack batch-clear their original backup entries in
+  the periodic observe sweep, avoiding per-read RPC overhead and 1-hour backup leaks).
   Retrying the same sampling session and sequence on the same server returns the same
   request; changed inputs return 400. Results expire one hour after submission, or 60s
   after a finished result is first read; then they are gone (410). The holder judges an
   id it no longer holds by its age, as tasks are: 410 once it is a minute old, before
   which no sample expires, and 404 before. Another org gets the same answer as for an
   id no org has. Each org holds at most 1024 samples per server.
-- Sampling options: `max_tokens` (1–256), `num_samples` (1–16), `seed`, `temperature`
+- Sampling options: `max_tokens` (≥ 1, or omitted/null to generate up to the base's
+  remaining `max_context_length - len(prompt)`, answering 400 if the prompt leaves no
+  room), `num_samples` (1–16), `seed`, `temperature`
   (≥ 0), `top_k` (-1 or ≥ 1), `top_p` (0, 1], `stop` (at most 64 strings or token ids),
-  and `prompt_logprobs`, each taking Tinker's default when left out or null, with a
-  nonempty prompt of nonnegative token IDs that, with `max_tokens`, fits the base's
-  `max_context_length` as `get_server_capabilities` reports it. Other values return
-  400, as do top-k logprobs, target or alternative prompt logprobs,
-  `prompt_logprobs_last_n`, and stability info. Sampled logprobs are under the
-  distribution the token was drawn from, after temperature, `top_k`, and `top_p`; prompt
-  logprobs are under the model's own distribution. An engine's rejection, such as a
-  string stop on the mock, fails the future as a user error with the engine's message.
+  `prompt_logprobs`, `prompt_logprobs_last_n` (requires `prompt_logprobs`, 1 to
+  `len(prompt) - 1`, restricting both `prompt_logprobs` and `topk_prompt_logprobs`),
+  `topk_prompt_logprobs` and `topk_sample_logprobs` (up to 1024, capped at 1,000,000
+  cells across prompt or generated tokens using the resolved `max_tokens`; unscored or
+  padded
+  cells carry sentinel `(0, -99999.0)`), `target_prompt_logprobs` (int64
+  `[len(prompt) - 1, K]`, dense with `-1` skips up to 2,000,000 cells or sparse CSR
+  with strictly increasing row columns up to 1,000,000 entries, returning float32 with
+  the same shape and layout), and `prompt_alt_tokens_k` (up to 1024; draws `k`
+  independent tokens with replacement at `temperature` for positions `1..len(prompt)`
+  and returns their model logprobs), each taking Tinker's default when left out or null,
+  with a nonempty prompt of nonnegative token IDs that, with `max_tokens`, fits the
+  base's `max_context_length` as `get_server_capabilities` reports it. Other values
+  return 400, as does `record_stability_info: true`. Sampled logprobs are under the
+  distribution the token was drawn from, after temperature, `top_k`, and `top_p`; prompt,
+  top-k, target, and alternative-token logprobs are under the model's raw `log_softmax`.
+  An engine's rejection, such as a string stop on the mock, fails the future as a user
+  error with the engine's message.
 - Mock sampler: a fake language model over token IDs below 256 whose logits follow from
   the weights (base name, or adapter digest) and the tokens before. A seed reproduces
   samples, and no seed draws a fresh one. It has no tokenizer and no end-of-sequence
@@ -143,21 +178,29 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   Forward-backward inputs and outputs are Tinker protobufs in the object store; the
   worker decodes them into `TensorData`, which crosses to Python through the buffer
   protocol.
-- Mock trainer: `cross_entropy` (`target_tokens`, `weights`) and `importance_sampling`
-  (`target_tokens`, sampler `logprobs`, `advantages`; loss `-Σ exp(logprob − sampler
-  logprob) · advantage`), both returning `logprobs` and `loss:sum`. Logprobs come from
-  the mock sampler's language model under the adapter the trainer would save, so
-  on-policy logprobs match the sampler's and every importance ratio is 1; targets must be
-  below 256. `optim_step` returns `state_hash:unique`, a digest of every applied step, so
-  tests can tell whether each step applied exactly once.
+- Mock trainer: `cross_entropy` (`target_tokens`, `weights`, 1-D `(N,)` or 2-D `(N, K)`
+  top-K distillation, dense or sparse CSR), `importance_sampling`, `ppo`
+  (`clip_low_threshold=0.8`, `clip_high_threshold=1.2`), `cispo` (`0.0`, `4.0`, detached
+  clipped ratio), `dro` (`beta=0.05`), and `gspo` (`sequence_ratio_mask`, `1 - 3e-4`,
+  `1 + 4e-4`, reporting `gspo_sequence_log_ratio:mean` and `gspo_clipped_fraction:mean`),
+  returning `logprobs` and `loss:sum` and rejecting extra `loss_fn_inputs` or unknown
+  `loss_fn_config` keys. Logprobs come from the mock sampler's language model under the
+  adapter the trainer would save, so on-policy logprobs match the sampler's and every
+  importance ratio is 1; targets must be below 256. `optim_step` returns
+  `state_hash:unique`, a digest of every applied step, so tests can tell whether each
+  step applied exactly once.
 - MLX engine (Apple silicon): loads each base with `mlx_lm` once for both roles; its
   revision is a digest of the loaded weights and config, and its `tokenizer_id` is the
   Hugging Face repository it loaded, or the name for a local directory. LoRA of rank up
-  to 64 covers every attention and MLP linear and the unembedding, as Tinker's default
-  `train_unembed` asks (a tied embedding only as the output projection), scaled by 32 /
-  rank as in Tinker, and trains with AdamW (bias-corrected, global grad-norm clipping);
-  losses as on the mock, with logprobs in float32. All models share the resident base:
-  each call installs its own low-rank deltas first. Sampling decodes all samples of a
+  to 64 wraps every attention (`q_proj`, `k_proj`, `v_proj`, `o_proj`) and MLP
+  (`gate_proj`, `up_proj`, `down_proj`) linear and the unembedding (`lm_head`, or a tied
+  embedding only as the output projection), tagged by group (`attn`, `mlp`, `unembed`),
+  and each model trains the subset selected by `train_attn`, `train_mlp`, and
+  `train_unembed`, scaled by 32 / rank as in Tinker, with AdamW (bias-corrected, global
+  grad-norm clipping); supports all six built-in losses (`cross_entropy` 1-D/2-D,
+  `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`) and `loss_fn_config` as on the
+  mock, with logprobs in float32. All models share the resident base: each call installs
+  its own low-rank deltas first and clears deltas on unselected layers. Sampling decodes all samples of a
   request as one batch over the prompt's KV cache; without `stop` it ends at the
   tokenizer's end-of-sequence tokens, and stop strings end a sequence once its decoded
   completion contains one. Inputs shorter than 9 tokens are padded for training, since
@@ -165,16 +208,34 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
 - Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which the
   SDK also derives itself, so a retry with the same session and `model_seq_id` finds the
   model the first call created, even on another server. `create_model` checks the base
-  and rank against a registered trainer, stores the model with a request id of its own,
-  and answers with that request as a finished future. It takes LoRA on every layer kind
-  (`train_unembed`, `train_mlp`, and `train_attn` true, as Tinker defaults them) and
-  AdamW. `forward_backward` (also `forward`) and `optim_step` append to the task log as
-  described in Training path; a datum longer than the base's `max_context_length`, or
-  with provenance spans, which no engine reads, and a request with head losses (Tinker
-  0.43) fail their task as a user error, and `adam_params` fields left out take
-  Tinker's defaults. `get_info` and `retrieve_future` read Postgres or the view. The
-  mock base reports the `Qwen/Qwen3-0.6B` tokenizer so that SDK tokenizer calls work,
-  and LoRA rank up to 64.
+  and rank against a registered trainer, stores the model with a request id of its own
+  and its `user_metadata` (up to 4 KiB, also on `load_weights`),
+  and answers with that request as a finished future. It takes LoRA on any non-empty
+  subset of `train_unembed`, `train_mlp`, and `train_attn` (each defaulting to true as
+  in Tinker, validated against the base's `lora_modules` groups and persisted across
+  models, checkpoints, and uploads) and AdamW. `forward_backward` (also `forward`)
+  accepts uncompressed or `Content-Encoding: zstd` protobuf bodies
+  (`proto_compress_fwdbwd: true` in `client/config`, bounded to 256 MiB both on the wire
+  and decompressed) and `optim_step` append to the task log as described in Training
+  path; a datum longer than the base's `max_context_length`, or with provenance spans,
+  which no engine reads, and a request with head losses (Tinker 0.43) fail their task as
+  a user error, and `adam_params` fields left out take Tinker's defaults. `get_info` and
+  `retrieve_future` read Postgres or the view; when `retrieve_future` sets
+  `allow_metadata_only: true`, completed protobuf responses larger than 64 KiB
+  (`ForwardBackward` and `Sample`) answer with `{"status": "complete_metadata",
+  "response_payload_size": <bytes>}` first without fetching the object or shortening a
+  sample's read TTL, so the SDK can acquire its response-byte budget before requesting
+  the payload with `allow_metadata_only: false`. The mock base reports the
+  `Qwen/Qwen3-0.6B` tokenizer so that SDK tokenizer calls work, and LoRA rank up to 64.
+- REST queries: `GET /training_runs`, `GET /training_runs/{model}`,
+  `GET /training_runs/{model}/checkpoints`, `GET /checkpoints`,
+  `POST /checkpoints/search`, `GET /sessions`, `GET /sessions/{id}`, and
+  `POST /sessions/search` read the caller org's rows from Postgres newest first. Offset
+  endpoints read counts and rows under a `REPEATABLE READ` read-only snapshot; search
+  endpoints use microsecond keyset cursors `(created_at, id)` over live named
+  checkpoints and sessions, reporting `owner` as `org_id` and ignoring `project_id` /
+  `project_ids` since Metrl has no projects. `GET /sessions/{id}` lists both explicit
+  `samplers` rows and live unnamed sampler checkpoints of that session.
 - Sampler saves: `save_weights_for_sampler` is a task. The trainer writes
   `adapter_model.safetensors`, `adapter_config.json`, then `manifest.json` under
   `orgs/{org}/models/{model}/sampler_weights/{request}/g{generation}/`, and the owner
@@ -210,7 +271,8 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   the seed, so a later save over the name does not change it. As in Tinker 0.42, it
   also loads sampler and external weights checkpoints, as weights alone with a fresh
   optimizer (`Trainer.load_adapter`); asking for their optimizer state is 400.
-  `weights_info` reports a checkpoint's base and rank. Samplers never read training
+  `weights_info` reports a checkpoint's base, rank, and `train_unembed` / `train_mlp` /
+  `train_attn` flags. Samplers never read training
   checkpoints. A save's name holds at most 128 bytes and its `user_metadata` at most
   512 bytes of JSON, so its task and checkpoint rows stay inline (0009).
 - External weights: `save_weights_external` is a task that writes the files of a
@@ -223,12 +285,13 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   of another kind loads it into a new model, exports that to a temporary checkpoint,
   renews its ttl with `PUT /training_runs/{model}/checkpoints/{kind}/{name}/ttl`, and
   deletes it.
-  `external_weights_upload_start` checks the base, rank, storage limit, and per-org
-  unfinished upload limit (16), records an `uploads` row, and answers with a URL signed
-  for an hour to put `adapter_model.safetensors` under `orgs/{org}/uploads/{upload}/`.
-  `external_weights_upload_finish` checks the upload against the `lora_modules` that
-  the trainer serving its base reports at registration, each module's path and input
-  and output sizes, and answers 503, which the SDK retries, while no trainer serves
+  `external_weights_upload_start` checks the base, rank, LoRA layer selection, storage
+  limit, and per-org unfinished upload limit (16), records an `uploads` row, and answers
+  with a URL signed for an hour to put `adapter_model.safetensors` under
+  `orgs/{org}/uploads/{upload}/`. `external_weights_upload_finish` checks the upload
+  against the subset of `lora_modules` selected by the upload's layer flags that the
+  trainer serving its base reports at registration, each module's path, layer group, and
+  input and output sizes, and answers 503, which the SDK retries, while no trainer serves
   it. A file whose size cannot hold those modules' F32 `lora_A` and `lora_B` at the
   upload's rank plus an 8-byte length prefix and a 2-byte to 16 MiB safetensors header
   is 400 before anything reads it, and the storage limit is checked again against
@@ -247,9 +310,21 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   credentials, checked at startup, which names the bucket's host when the store's URL
   is virtual-hosted, as `endpoint` does. `age_encryption_recipients` is
   400, and `destination_project_id` is ignored, as Metrl has no projects.
+  `POST /copy_weights` (`RestClient.copy_weights` / `ServiceClient.copy_weights`)
+  zero-copy clones a live named checkpoint (`weights`, `sampler_weights`, or
+  `external_weights`) into a new ended (read-only) model and checkpoint sharing the
+  source's object prefix, keeping its kind, name, `size_bytes`, and `user_metadata`
+  with an independent `ttl_seconds` (not inherited from the source). It targets either
+  a synthetic standalone model (`destination_project_id`, whose synthetic `session_id` has
+  no row in `sessions`) or a live session slot
+  (`session_id` + `model_seq_id`), locks the source row `FOR KEY SHARE` so concurrent
+  deletes or overwrites keep the shared prefix retained, and deduplicates retries
+  across servers via `X-Idempotency-Key` in `weight_copies` (400 if parameters differ).
 - Storage: all of an org's live checkpoints (named and unnamed, excluding auto
   checkpoints) count against its `orgs.max_storage_bytes`, set with
-  `metrl-server org set-storage-limit --org <org> [--max-bytes <n>]` (none by default).
+  `metrl-server org set-storage-limit --org <org> [--max-bytes <n>]` (none by default);
+  copies sharing an object prefix are counted once in usage, quota checks, and session
+  search totals.
   A save that would run while the org's other live checkpoints hold at least the limit
   fails as a user error before it writes anything, so the log moves past it; saves
   running at once may pass the limit together. A `save_weights` with `overwrite`
@@ -274,8 +349,10 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   sweep reads retained rows, well above the `UPLOAD_FRESH` upload/commit bound) that no
   row names; then sessions
   ended for over 10 minutes with their sampling sessions, checkpoints and uploads past
-  `expires_at`, and ended released models past `sweep.result_ttl` whose session, tasks,
-  auto checkpoints, and checkpoints are gone, even when deleting objects failed, whose
+  `expires_at`, orphaned `sampler_clones` rows whose sampling session and checkpoint are
+  both gone, ended released models past `sweep.result_ttl` whose session, tasks,
+  auto checkpoints, and checkpoints are gone, and `weight_copies` idempotency rows past
+  `sweep.result_ttl`, even when deleting objects failed, whose
   files go in the next sweep. An expired checkpoint reads as deleted before then:
   lookups, storage usage, and a new save of its name ignore it. Rows name task inputs,
   unexpired forward-backward outputs, checkpoint, retired-prefix, and auto checkpoint
@@ -291,9 +368,8 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
 
 Not implemented yet:
 
-- Loss functions other than `cross_entropy` and `importance_sampling`,
-  `loss_fn_config`, losses on output heads, optimizers other than AdamW, and zstd
-  request bodies.
+- `stable_reinforce` and server-side custom losses (`create_custom_loss` / `loss_fn="custom"`),
+  losses on output heads, and optimizers other than AdamW.
 - Model placement by load; TLS to Postgres; and authenticated worker registration. A
   server restart loses the samples it holds.
 - An org's `max_sampling_inflight` is split evenly over the live servers, so a balancer
@@ -485,12 +561,23 @@ effects.
 Sampling skips the task log. The receiving server picks a sampler by adapter affinity,
 then session stickiness, and keeps the result in memory (1h TTL, at most 16384 results
 and 1024 per org on each server). The sample's request id names the server, so other
-servers wait on it with peer `GetSampleResult`, looking the holder up in Postgres when
-their view does not have it; if the holder is gone they return 410 and the SDK
-resubmits. A holder that starts shutting down tells other servers at once that its
-unfinished samples are gone, and they answer 410. A sample whose task ends without a
-result fails. Bases stay resident; LoRA adapters load lazily from immutable paths into
-an LRU of `cached_adapters` (8).
+servers fetch payloads with peer `GetSampleResult` and cancel in-flight work with peer
+`CancelSample` (followed by cooperative `WorkerService::CancelSample`), looking the
+holder up in Postgres when their view does not have it; if the holder is gone
+`GetSampleResult` returns 410 and the SDK resubmits. `retrieve_futures` routes to each
+`(org, sampler, cloned_sampler_id)`'s rendezvous home server: holders replicate `Started`
+to up to two remote ranked peers concurrently with worker execution (replication factor 3
+alongside the holder, tolerating two simultaneous server failures), deliver `Finished` or
+`Failed` to the first reachable ranked server, and keep backup `in_flight` entries live
+until `retrieved_request_ids` drops them or the holder's periodic observe sweep batch-drops
+them when read/cancelled samples expire after 60s. Failover hydrates via `ListTargetSamples`, probes remote
+holders every second to emit `failed` for crashed holders, and re-hydrates on the next poll
+after any empty non-zero timeout; acknowledged `retrieved_request_ids` (truncated to 4096
+per poll) fan out `DropSamples` to free held payloads immediately. A holder
+that starts shutting down tells
+other servers at once that its unfinished samples are gone, and they answer 410. A sample
+whose task ends without a result fails. Bases stay resident; LoRA adapters load lazily
+from immutable paths into an LRU of `cached_adapters` (8).
 
 ## Ownership and recovery
 
@@ -602,15 +689,17 @@ cached via CDC. `metrl-server key create --org <org>` creates one,
 `key list [--org <org>]` prints their hashes, and `key revoke --hash <hash>` deletes
 one, which servers refuse once the deletion reaches their views. The API key is
 checked before a body is read. Requests are accepted then queued; 413 above 256 MiB
-for `forward_backward` and 2 MiB elsewhere.
+for `forward_backward` (with at most four concurrent zstd decompressions), 32 MiB for
+`asample`, and 2 MiB elsewhere.
 
 Quotas are columns of `orgs`, which every view follows, set with `metrl-server org
 set-quotas --org <org> [--weight <n>] [--max-models <n>] [--max-pending-per-model <n>]
 [--max-sampling-inflight <n>]`; an omitted flag takes its default. A request over a
 quota fails early with 429 instead of queueing, as Tinker does:
 
-- `max_models` (no limit by default): models whose session is live. `create_model`
-  checks it in its insert, and a retry of an existing model passes.
+- `max_models` (no limit by default): live (non-ended) models whose session is live.
+  `create_model` checks it in its insert, a retry of an existing model passes, and
+  ended read-only models (such as uploads and copied weights) do not count.
 - `max_pending_per_model` (64): pending tasks of a model, except the seq it runs next.
   `parallel_fwdbwd_chunks` is off so a split call's chunks arrive in seq order.
 - `max_sampling_inflight` (no limit): the org's unfinished samples, of which each live

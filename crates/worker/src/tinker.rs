@@ -1,15 +1,21 @@
 //! Tinker wire format of forward-backward inputs and outputs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use error_stack::Report;
 
 use crate::tinker_public::{self, chunk, tensor};
-use crate::{DType, Datum, ForwardBackward, ForwardBackwardOutput, Tensor, WorkerError};
+use crate::{
+    DType, Datum, ForwardBackward, ForwardBackwardOutput, LossConfigValue, Tensor, WorkerError,
+};
 
 /// The SDK names the output class by this tag.
 const OUTPUT_TYPE: &str = "ArrayRecord";
+
+/// Maximum dense size a sparse CSR input tensor may expand to, matching the
+/// HTTP body cap so a tiny crafted CSR cannot allocate unbounded memory.
+const MAX_SPARSE_DENSE_BYTES: usize = 256 << 20;
 
 /// Decodes the Tinker `ForwardBackwardRequest` a server stored as a task's
 /// input. Rejects inputs this worker cannot run as given rather than ignoring
@@ -23,11 +29,6 @@ pub(crate) fn decode(
         tinker_public::ForwardBackwardRequest::decode(input).change_context_lazy(|| {
             WorkerError::invalid("forward-backward input is not a Tinker request".to_owned())
         })?;
-    if !request.loss_fn_config.is_empty() || !request.loss_fn_config_v2.is_empty() {
-        return Err(Report::new(WorkerError::invalid(
-            "loss_fn_config is not supported".to_owned(),
-        )));
-    }
     if !request.head_losses.is_empty() {
         return Err(Report::new(WorkerError::invalid(
             "head_losses are not supported".to_owned(),
@@ -39,21 +40,62 @@ pub(crate) fn decode(
             "loss_fn is required".to_owned(),
         )));
     };
+    let loss_fn_config = decode_loss_config(request.loss_fn_config, request.loss_fn_config_v2)?;
+    let mut sparse_budget = MAX_SPARSE_DENSE_BYTES;
     let data = request
         .data
         .into_iter()
         .enumerate()
-        .map(|(index, datum)| self::datum(index, datum, max_context_length))
+        .map(|(index, datum)| self::datum(index, datum, max_context_length, &mut sparse_budget))
         .collect::<Result<_, _>>()?;
     Ok(ForwardBackward {
         data,
         loss_fn,
+        loss_fn_config,
         forward_only: request.forward_only,
     })
 }
 
+/// Decodes `loss_fn_config` and `loss_fn_config_v2`. The SDK dual-writes
+/// numbers to both maps and puts strings only in v2; v2 wins on overlap.
+fn decode_loss_config(
+    legacy: HashMap<String, f64>, v2: HashMap<String, tinker_public::LossConfigValue>,
+) -> Result<BTreeMap<String, LossConfigValue>, Report<WorkerError>> {
+    let mut config = BTreeMap::new();
+    for (key, value) in legacy {
+        if !value.is_finite() {
+            return Err(Report::new(WorkerError::invalid(format!(
+                "loss_fn_config[{key}]: value must be finite"
+            ))));
+        }
+        config.insert(key, LossConfigValue::Number(value));
+    }
+    for (key, entry) in v2 {
+        let value = match entry.value {
+            Some(tinker_public::loss_config_value::Value::Number(number)) => {
+                if !number.is_finite() {
+                    return Err(Report::new(WorkerError::invalid(format!(
+                        "loss_fn_config[{key}]: value must be finite"
+                    ))));
+                }
+                LossConfigValue::Number(number)
+            }
+            Some(tinker_public::loss_config_value::Value::Text(text)) => {
+                LossConfigValue::Text(text)
+            }
+            None => {
+                return Err(Report::new(WorkerError::invalid(format!(
+                    "loss_fn_config[{key}]: missing value"
+                ))));
+            }
+        };
+        config.insert(key, value);
+    }
+    Ok(config)
+}
+
 fn datum(
-    index: usize, datum: tinker_public::Datum, max_context_length: u32,
+    index: usize, datum: tinker_public::Datum, max_context_length: u32, sparse_budget: &mut usize,
 ) -> Result<Datum, Report<WorkerError>> {
     // Provenance spans tie tokens to the samples they came from; no engine
     // reads them, so a datum that names them cannot run as given.
@@ -110,7 +152,7 @@ fn datum(
         .loss_fn_inputs
         .into_iter()
         .map(|(name, tensor)| {
-            self::tensor(tensor)
+            self::tensor(tensor, sparse_budget)
                 .map(|tensor| (name.clone(), tensor))
                 .map_err(|report| {
                     let message = format!(
@@ -127,7 +169,9 @@ fn datum(
     })
 }
 
-fn tensor(tensor: tinker_public::Tensor) -> Result<Tensor, Report<WorkerError>> {
+fn tensor(
+    tensor: tinker_public::Tensor, sparse_budget: &mut usize,
+) -> Result<Tensor, Report<WorkerError>> {
     use error_stack::ResultExt;
     let dtype = match tensor.dtype() {
         tinker_public::DType::DtypeFloat32 => DType::Float32,
@@ -138,28 +182,113 @@ fn tensor(tensor: tinker_public::Tensor) -> Result<Tensor, Report<WorkerError>> 
             ))));
         }
     };
-    let Some(tensor::Encoding::Dense(data)) = tensor.encoding else {
-        return Err(Report::new(WorkerError::invalid(
-            "only dense tensors are supported".to_owned(),
-        )));
-    };
-    // The SDK leaves the shape out of one-dimensional tensors.
-    let shape = if tensor.shape.is_empty() {
-        vec![data.len() / dtype.size()]
-    } else {
-        tensor
-            .shape
-            .iter()
-            .map(|dim| usize::try_from(*dim))
-            .collect::<Result<_, _>>()
-            .change_context_lazy(|| WorkerError::invalid("shape is negative".to_owned()))?
-    };
-    Tensor::new(Bytes::from(data), dtype, shape)
+    let shape = tensor
+        .shape
+        .iter()
+        .map(|dim| usize::try_from(*dim))
+        .collect::<Result<Vec<_>, _>>()
+        .change_context_lazy(|| WorkerError::invalid("shape is negative".to_owned()))?;
+    match tensor.encoding {
+        Some(tensor::Encoding::Dense(data)) => {
+            // The SDK leaves the shape out of one-dimensional tensors.
+            let shape = if shape.is_empty() {
+                vec![data.len() / dtype.size()]
+            } else {
+                shape
+            };
+            Tensor::new(Bytes::from(data), dtype, shape)
+        }
+        Some(tensor::Encoding::SparseCsr(csr)) => {
+            decode_sparse_csr(&csr, dtype, shape, sparse_budget)
+        }
+        None => {
+            Err(Report::new(WorkerError::invalid(
+                "tensor encoding is missing".to_owned(),
+            )))
+        }
+    }
 }
 
-/// Encodes `output` as a Tinker `ForwardBackwardOutput` with one record that
-/// batches every datum. Fails when the outputs cannot batch: every datum
-/// must have the same fields, each with the same dtype and trailing shape.
+/// Densifies a Tinker 2-D `SparseCsr` tensor with zero in unlisted entries,
+/// matching `TensorData.from_torch_sparse` with its default `pad_value = 0`.
+fn decode_sparse_csr(
+    csr: &tinker_public::SparseCsr, dtype: DType, shape: Vec<usize>, sparse_budget: &mut usize,
+) -> Result<Tensor, Report<WorkerError>> {
+    use error_stack::ResultExt;
+    let [rows, cols] = shape.as_slice() else {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR tensor must be 2-dimensional".to_owned(),
+        )));
+    };
+    let (rows, cols) = (*rows, *cols);
+    let elem = dtype.size();
+    let Some((dense_bytes, remaining)) = rows
+        .checked_mul(cols)
+        .and_then(|elems| elems.checked_mul(elem))
+        .and_then(|bytes| sparse_budget.checked_sub(bytes).map(|rem| (bytes, rem)))
+    else {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR dense size exceeds limit".to_owned(),
+        )));
+    };
+    let (crow_chunks, crow_rem) = csr.crow_indices.as_chunks::<8>();
+    if !crow_rem.is_empty() || rows.checked_add(1) != Some(crow_chunks.len()) {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR crow_indices length does not match rows + 1".to_owned(),
+        )));
+    }
+    let (col_chunks, col_rem) = csr.col_indices.as_chunks::<8>();
+    if !col_rem.is_empty() {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR col_indices are not int64".to_owned(),
+        )));
+    }
+    let nnz = col_chunks.len();
+    if csr.values.len() != nnz.saturating_mul(elem) {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR values length does not match col_indices".to_owned(),
+        )));
+    }
+    let crow: Vec<usize> = crow_chunks
+        .iter()
+        .map(|bytes| usize::try_from(i64::from_le_bytes(*bytes)))
+        .collect::<Result<_, _>>()
+        .change_context_lazy(|| {
+            WorkerError::invalid("sparse CSR crow_indices negative".to_owned())
+        })?;
+    if crow[0] != 0 || crow[rows] != nnz || crow.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Report::new(WorkerError::invalid(
+            "sparse CSR crow_indices must start at 0, be non-decreasing, and end at nnz".to_owned(),
+        )));
+    }
+    *sparse_budget = remaining;
+    // Zero bytes represent 0i64 and 0.0f32 alike.
+    let mut dense = vec![0_u8; dense_bytes];
+    for (row, bounds) in crow.windows(2).enumerate() {
+        let mut prev_col: Option<usize> = None;
+        for (offset, col_bytes) in col_chunks[bounds[0]..bounds[1]].iter().enumerate() {
+            let col =
+                usize::try_from(i64::from_le_bytes(*col_bytes)).change_context_lazy(|| {
+                    WorkerError::invalid("sparse CSR column index negative".to_owned())
+                })?;
+            if col >= cols || prev_col.is_some_and(|prev| col <= prev) {
+                return Err(Report::new(WorkerError::invalid(
+                    "sparse CSR col_indices must be strictly increasing within each row".to_owned(),
+                )));
+            }
+            prev_col = Some(col);
+            let src = (bounds[0] + offset) * elem;
+            let dst = (row * cols + col) * elem;
+            dense[dst..dst + elem].copy_from_slice(&csr.values[src..src + elem]);
+        }
+    }
+    Tensor::new(Bytes::from(dense), dtype, shape)
+}
+
+/// Encodes `output` as a Tinker `ForwardBackwardOutput`. Every datum must have
+/// the same field names; contiguous runs whose fields share dtypes and trailing
+/// shapes batch into one `ArrayRecord`, so variable-K 2-D outputs emit one
+/// rectangular record per run.
 pub(crate) fn encode(output: ForwardBackwardOutput) -> Result<Bytes, Report<WorkerError>> {
     use prost::Message;
     let invalid = |reason: String| {
@@ -185,28 +314,41 @@ pub(crate) fn encode(output: ForwardBackwardOutput) -> Result<Bytes, Report<Work
             "datum {index} has other fields than datum 0"
         )));
     }
+    let records = output
+        .loss_fn_outputs
+        .chunk_by(|left, right| same_layout(&names, left, right))
+        .map(|chunk| array_record(&names, chunk))
+        .collect();
+    let encoded = tinker_public::ForwardBackwardOutput {
+        loss_fn_output_type: OUTPUT_TYPE.to_owned(),
+        loss_fn_outputs: records,
+        metrics: output.metrics.into_iter().collect(),
+        // Requests with head losses fail before an engine runs them.
+        head_outputs: Vec::new(),
+    };
+    Ok(Bytes::from(encoded.encode_to_vec()))
+}
+
+fn same_layout(
+    names: &[String], left: &BTreeMap<String, Tensor>, right: &BTreeMap<String, Tensor>,
+) -> bool {
+    names.iter().all(|name| {
+        let (a, b) = (&left[name], &right[name]);
+        // A scalar and a 1-D tensor both have an empty trailing shape.
+        a.dtype() == b.dtype()
+            && a.shape().get(1..).unwrap_or_default() == b.shape().get(1..).unwrap_or_default()
+    })
+}
+
+fn array_record(
+    names: &[String], chunk: &[BTreeMap<String, Tensor>],
+) -> tinker_public::ArrayRecord {
     let fields = names
         .iter()
         .map(|name| {
-            let tensors: Vec<&Tensor> = output
-                .loss_fn_outputs
-                .iter()
-                .map(|fields| &fields[name])
-                .collect();
+            let tensors: Vec<&Tensor> = chunk.iter().map(|fields| &fields[name]).collect();
             let first = tensors[0];
-            // A scalar contributes one value per datum. The batched wire
-            // format represents that as an empty trailing shape, just like
-            // a one-dimensional tensor does when its leading dimension is
-            // the number of values in that datum.
             let trailing = first.shape().get(1..).unwrap_or_default();
-            if let Some(index) = tensors.iter().position(|tensor| {
-                tensor.dtype() != first.dtype()
-                    || tensor.shape().get(1..).unwrap_or_default() != trailing
-            }) {
-                return Err(invalid(format!(
-                    "{name} of datum {index} differs in dtype or trailing shape"
-                )));
-            }
             let offsets = tensors.iter().scan(0_i64, |offset, tensor| {
                 *offset += tensor.data().len() as i64;
                 Some(*offset)
@@ -227,28 +369,18 @@ pub(crate) fn encode(output: ForwardBackwardOutput) -> Result<Bytes, Report<Work
                 } as i32,
                 trailing_shape: trailing.iter().map(|dim| *dim as i64).collect(),
             };
-            Ok((name.clone(), batched))
+            (name.clone(), batched)
         })
-        .collect::<Result<HashMap<_, _>, _>>()?;
-    let record = tinker_public::ArrayRecord {
+        .collect();
+    tinker_public::ArrayRecord {
         type_tag: OUTPUT_TYPE.to_owned(),
         fields,
-        num_datums: output.loss_fn_outputs.len() as i64,
-    };
-    let encoded = tinker_public::ForwardBackwardOutput {
-        loss_fn_output_type: OUTPUT_TYPE.to_owned(),
-        loss_fn_outputs: vec![record],
-        metrics: output.metrics.into_iter().collect(),
-        // Requests with head losses fail before an engine runs them.
-        head_outputs: Vec::new(),
-    };
-    Ok(Bytes::from(encoded.encode_to_vec()))
+        num_datums: chunk.len() as i64,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use prost::Message;
 
     use super::*;
@@ -332,6 +464,176 @@ mod tests {
         assert!(
             decode(&misaligned.encode_to_vec(), 16).is_err(),
             "non-4-byte token chunk must be rejected"
+        );
+    }
+
+    // Catches loss_fn_config / loss_fn_config_v2 merge bugs, v2 precedence
+    // inversions, or accepting NaN/Inf/unset values.
+    #[test]
+    fn decodes_loss_fn_config_with_v2_precedence_and_rejects_invalid_values() {
+        let mut request = tinker_public::ForwardBackwardRequest {
+            loss_fn: Some("ppo".to_owned()),
+            loss_fn_config: HashMap::from([
+                ("clip_low_threshold".to_owned(), 0.7),
+                ("legacy_only".to_owned(), 1.5),
+            ]),
+            loss_fn_config_v2: HashMap::from([
+                (
+                    "clip_low_threshold".to_owned(),
+                    tinker_public::LossConfigValue {
+                        value: Some(tinker_public::loss_config_value::Value::Number(0.9)),
+                    },
+                ),
+                (
+                    "tag".to_owned(),
+                    tinker_public::LossConfigValue {
+                        value: Some(tinker_public::loss_config_value::Value::Text(
+                            "custom".to_owned(),
+                        )),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let decoded = decode(&request.encode_to_vec(), 16).expect("valid loss_fn_config");
+        assert_eq!(
+            decoded.loss_fn_config,
+            BTreeMap::from([
+                (
+                    "clip_low_threshold".to_owned(),
+                    LossConfigValue::Number(0.9)
+                ),
+                ("legacy_only".to_owned(), LossConfigValue::Number(1.5)),
+                ("tag".to_owned(), LossConfigValue::Text("custom".to_owned())),
+            ]),
+            "v2 entries must override legacy entries and keep legacy-only keys"
+        );
+
+        request.loss_fn_config_v2.insert(
+            "bad".to_owned(),
+            tinker_public::LossConfigValue {
+                value: Some(tinker_public::loss_config_value::Value::Number(f64::NAN)),
+            },
+        );
+        assert!(
+            decode(&request.encode_to_vec(), 16).is_err(),
+            "non-finite config number must be rejected"
+        );
+
+        request.loss_fn_config_v2.insert(
+            "bad".to_owned(),
+            tinker_public::LossConfigValue { value: None },
+        );
+        assert!(
+            decode(&request.encode_to_vec(), 16).is_err(),
+            "missing LossConfigValue oneof must be rejected"
+        );
+    }
+
+    // Catches SparseCsr densification indexing bugs, pad-zero errors, or
+    // malformed CSR inputs bypassing bounds and OOM checks.
+    #[test]
+    fn decodes_sparse_csr_tensors_and_rejects_malformed_csr() {
+        let i64_bytes = |vals: &[i64]| vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f32_bytes = |vals: &[f32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let make_csr = |shape: Vec<i64>, crow: &[i64], col: &[i64], vals: &[f32]| {
+            tinker_public::Tensor {
+                encoding: Some(tensor::Encoding::SparseCsr(tinker_public::SparseCsr {
+                    values: f32_bytes(vals),
+                    crow_indices: i64_bytes(crow),
+                    col_indices: i64_bytes(col),
+                })),
+                dtype: tinker_public::DType::DtypeFloat32 as i32,
+                shape,
+            }
+        };
+
+        // 3x2 matrix: [[0.25, 0.75], [0.0, 0.0], [0.0, 1.0]]
+        let valid = make_csr(vec![3, 2], &[0, 2, 2, 3], &[0, 1, 1], &[0.25, 0.75, 1.0]);
+        let mut budget = MAX_SPARSE_DENSE_BYTES;
+        let dense = tensor(valid, &mut budget).expect("valid sparse CSR densifies");
+        assert_eq!(dense.shape(), &[3, 2], "dense shape matches CSR shape");
+        let floats: Vec<f32> = dense
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(
+            floats,
+            [0.25, 0.75, 0.0, 0.0, 0.0, 1.0],
+            "unlisted CSR entries must densify to 0.0"
+        );
+
+        let dup_col = make_csr(vec![2, 2], &[0, 2, 2], &[1, 1], &[0.5, 0.5]);
+        assert!(
+            tensor(dup_col, &mut budget).is_err(),
+            "duplicate column index in a row must be rejected"
+        );
+        let oob_col = make_csr(vec![1, 2], &[0, 1], &[2], &[1.0]);
+        assert!(
+            tensor(oob_col, &mut budget).is_err(),
+            "out-of-bounds column index must be rejected"
+        );
+        let huge = make_csr(vec![100_000, 100_000], &[0], &[], &[]);
+        assert!(
+            tensor(huge, &mut budget).is_err(),
+            "sparse CSR expanding above MAX_SPARSE_DENSE_BYTES must be rejected"
+        );
+
+        // Two tensors that individually fit a 32-byte budget must fail when
+        // combined across one request so multi-tensor CSR cannot OOM.
+        let mut tight = 32;
+        let small = make_csr(vec![2, 3], &[0, 0, 0], &[], &[]);
+        tensor(small.clone(), &mut tight).expect("first 24-byte CSR fits 32-byte budget");
+        assert!(
+            tensor(small, &mut tight).is_err(),
+            "second 24-byte CSR must exhaust the shared 32-byte request budget"
+        );
+    }
+
+    // Catches batched output encoding breaking when datums carry different
+    // trailing shapes (e.g. variable-K 2-D cross_entropy outputs).
+    #[test]
+    fn encodes_variable_trailing_shapes_as_multiple_array_records() {
+        let mat = |rows: usize, cols: usize, vals: &[f32]| {
+            Tensor::new(
+                Bytes::from(
+                    vals.iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                ),
+                DType::Float32,
+                vec![rows, cols],
+            )
+            .expect("values fill 2-D tensor")
+        };
+        let output = ForwardBackwardOutput {
+            loss_fn_outputs: vec![
+                BTreeMap::from([(String::from("logprobs"), mat(2, 2, &[1.0, 2.0, 3.0, 4.0]))]),
+                BTreeMap::from([(String::from("logprobs"), mat(1, 2, &[5.0, 6.0]))]),
+                BTreeMap::from([(String::from("logprobs"), mat(1, 3, &[7.0, 8.0, 9.0]))]),
+            ],
+            metrics: BTreeMap::from([(String::from("loss:sum"), 1.0)]),
+        };
+        let encoded = encode(output).expect("variable-K outputs encode across records");
+        let decoded = tinker_public::ForwardBackwardOutput::decode(encoded)
+            .expect("encoded output is valid Tinker protobuf");
+        assert_eq!(
+            decoded.loss_fn_outputs.len(),
+            2,
+            "adjacent same-K datums must batch together while different K starts a new record"
+        );
+        assert_eq!(decoded.loss_fn_outputs[0].num_datums, 2);
+        assert_eq!(
+            decoded.loss_fn_outputs[0].fields["logprobs"].trailing_shape,
+            [2]
+        );
+        assert_eq!(decoded.loss_fn_outputs[1].num_datums, 1);
+        assert_eq!(
+            decoded.loss_fn_outputs[1].fields["logprobs"].trailing_shape,
+            [3]
         );
     }
 }

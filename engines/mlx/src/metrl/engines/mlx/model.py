@@ -33,9 +33,14 @@ class Loaded:
 
 def score(model: LanguageModel, tokens: mx.array, targets: mx.array) -> mx.array:
     """Each target's logprob given the tokens up to and including its position,
-    in float32."""
+    in float32. `targets` has shape `(N,)` or `(N, K)`, and the result matches
+    its shape."""
     length = tokens.size
     padded = mx.pad(tokens, (0, max(0, MIN_LENGTH - length)))
     logits = model(padded[None])[0, :length].astype(mx.float32)
+    lse = mx.logsumexp(logits, axis=-1)
+    if targets.ndim == 2:
+        picked = mx.take_along_axis(logits, targets, axis=-1)
+        return picked - lse[:, None]
     picked = mx.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-    return picked - mx.logsumexp(logits, axis=-1)
+    return picked - lse

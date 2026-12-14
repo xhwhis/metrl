@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use error_stack::Report;
 use metrl_error::ErrorKind;
 use metrl_worker::WorkerError;
@@ -26,6 +29,15 @@ impl Engine {
         &self, method: &'static str,
         args: impl FnOnce(Python<'_>, Context) -> PyResult<Py<PyTuple>> + Send,
     ) -> Result<Py<PyAny>, Report<WorkerError>> {
+        self.call_cancellable(method, Arc::new(AtomicBool::new(false)), args)
+            .await
+    }
+
+    /// Like [`Self::call`], wiring `cancel` into `Context::is_cancelled`.
+    pub(crate) async fn call_cancellable(
+        &self, method: &'static str, cancel: Arc<AtomicBool>,
+        args: impl FnOnce(Python<'_>, Context) -> PyResult<Py<PyTuple>> + Send,
+    ) -> Result<Py<PyAny>, Report<WorkerError>> {
         use tracing::Instrument;
         let span = tracing::info_span!(
             "engine",
@@ -36,7 +48,10 @@ impl Engine {
             // Taken inside the span, so the context names it. The engine may
             // keep `ctx` past the call; holding only the context, it cannot
             // hold the span open.
-            let context = Context(metrl_telemetry::trace::current());
+            let context = Context {
+                trace: metrl_telemetry::trace::current(),
+                cancel,
+            };
             let future = Python::attach(|py| {
                 let args = args(py, context)?;
                 let coroutine = self.object.call_method1(py, method, args.bind(py))?;
@@ -57,9 +72,13 @@ impl Engine {
 }
 
 /// What every engine call carries first. `span(name)` times a phase of the
-/// call, such as loading an adapter, in its trace.
+/// call, such as loading an adapter, in its trace; `is_cancelled()` reports
+/// whether a server explicitly cancelled a sampling call.
 #[pyclass(frozen, module = "metrl._core")]
-pub(crate) struct Context(pub(crate) metrl_telemetry::trace::Context);
+pub(crate) struct Context {
+    pub(crate) trace: metrl_telemetry::trace::Context,
+    cancel: Arc<AtomicBool>,
+}
 
 #[pymethods]
 impl Context {
@@ -72,8 +91,14 @@ impl Context {
             otel.name = name,
             otel.status_code = tracing::field::Empty,
         );
-        metrl_telemetry::trace::follow(&span, &self.0);
+        metrl_telemetry::trace::follow(&span, &self.trace);
         Phase(Some(span))
+    }
+
+    /// True once a server explicitly cancelled this call; samplers check it
+    /// between decode steps to stop early.
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 }
 

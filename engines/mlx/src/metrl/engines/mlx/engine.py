@@ -12,7 +12,7 @@ from metrl.engines.mlx.lora import LanguageModel
 from metrl.engines.mlx.model import Loaded
 from metrl.engines.mlx.sampler import Sampler
 from metrl.engines.mlx.trainer import Trainer
-from metrl.worker import Base, BaseConfig, ComputeThread, Engine
+from metrl.worker import Base, BaseConfig, ComputeThread, Engine, LoraModule
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 import mlx.core as mx
@@ -71,7 +71,8 @@ def _load(config: BaseConfig) -> Loaded:
             max_context_length=model_config.get("max_position_embeddings") or 4096,
             max_lora_rank=MAX_LORA_RANK,
             lora_modules={
-                path: [layer.input_dims, layer.output_dims] for path, layer in layers.items()
+                path: LoraModule(layer.input_dims, layer.output_dims, layer.group)
+                for path, layer in layers.items()
             },
         ),
     )

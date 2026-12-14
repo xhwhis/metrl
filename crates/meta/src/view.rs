@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use error_stack::Report;
 use metrl_types::{
-    Base, CheckpointKind, KeyHash, ModelId, OrgId, Outcome, RequestId, Restore, Seq, ServerId,
-    TaskInput, WorkerId,
+    Base, CheckpointKind, KeyHash, LoraLayers, ModelId, OrgId, Outcome, RequestId, Restore, Seq,
+    ServerId, TaskInput, WorkerId,
 };
 use tokio::sync::watch;
 use tokio_postgres::types::{FromSql, Json, Type};
@@ -59,7 +59,7 @@ impl Worker {
 pub struct Server {
     pub id: ServerId,
     /// What its sample request ids carry.
-    tag: u32,
+    pub tag: u32,
     /// Where other servers reach its peer service.
     pub peer_addr: String,
     /// Local monotonic deadline while the server is considered alive; `None`
@@ -72,6 +72,11 @@ impl Server {
     /// monotonic clock.
     pub fn alive(&self) -> bool {
         self.alive_at(Instant::now())
+    }
+
+    /// Local monotonic deadline while this server is considered alive.
+    pub fn alive_until(&self) -> Option<Instant> {
+        self.alive_until
     }
 
     fn alive_at(&self, now: Instant) -> bool {
@@ -151,6 +156,7 @@ pub struct Checkpoint {
     pub base: String,
     pub base_revision: String,
     pub lora_rank: u32,
+    pub lora_layers: LoraLayers,
     expiry: Expiry,
 }
 
@@ -784,6 +790,7 @@ pub(crate) struct CheckpointFields {
     base: String,
     base_revision: String,
     lora_rank: u32,
+    lora_layers: LoraLayers,
 }
 
 impl CheckpointFields {
@@ -800,6 +807,7 @@ impl CheckpointFields {
             base: self.base,
             base_revision: self.base_revision,
             lora_rank: self.lora_rank,
+            lora_layers: self.lora_layers,
             expiry: expiry(at, expires_in),
         }
     }
@@ -869,6 +877,7 @@ fn checkpoint_fields(row: &impl Columns) -> Result<CheckpointFields, Report<Meta
         base: row.get("base")?,
         base_revision: row.get("base_revision")?,
         lora_rank: row.get::<i32>("lora_rank")? as u32,
+        lora_layers: lora_layers(row)?,
     })
 }
 
@@ -899,11 +908,7 @@ pub(crate) fn streamed_checkpoint(
 
 /// How the `kind` column holds `kind`.
 pub(crate) fn kind_text(kind: CheckpointKind) -> &'static str {
-    match kind {
-        CheckpointKind::Training => "training",
-        CheckpointKind::Sampler => "sampler",
-        CheckpointKind::External => "external",
-    }
+    kind.as_str()
 }
 
 /// What a model's `source_adapter` and `source_optimizer` columns say its
@@ -916,8 +921,16 @@ pub(crate) fn restore(adapter: bool, optimizer: bool) -> Restore {
     }
 }
 
+pub(crate) fn lora_layers(row: &impl Columns) -> Result<LoraLayers, Report<MetaError>> {
+    Ok(LoraLayers {
+        mlp: row.get("train_mlp")?,
+        attn: row.get("train_attn")?,
+        unembed: row.get("train_unembed")?,
+    })
+}
+
 /// The kind a `kind` column holds.
-fn kind(text: &str) -> Result<CheckpointKind, Report<MetaError>> {
+pub(crate) fn kind(text: &str) -> Result<CheckpointKind, Report<MetaError>> {
     [
         CheckpointKind::Training,
         CheckpointKind::Sampler,
@@ -1406,11 +1419,45 @@ mod tests {
                     type_oid: Type::INT4.oid(),
                 },
                 Column {
+                    name: "train_mlp".to_owned(),
+                    type_oid: Type::BOOL.oid(),
+                },
+                Column {
+                    name: "train_attn".to_owned(),
+                    type_oid: Type::BOOL.oid(),
+                },
+                Column {
+                    name: "train_unembed".to_owned(),
+                    type_oid: Type::BOOL.oid(),
+                },
+                Column {
                     name: "expires_at".to_owned(),
                     type_oid: Type::TIMESTAMPTZ.oid(),
                 },
             ],
         }
+    }
+
+    fn checkpoint_row(
+        model: ModelId, id: &[u8; 16], seq: i64, name: &str, expires_at: Value,
+    ) -> [Value; 15] {
+        [
+            Value::Binary(Bytes::copy_from_slice(id)),
+            encode(&Type::TEXT, &"alpha"),
+            encode(&Type::TEXT, &model.to_string()),
+            encode(&Type::INT8, &seq),
+            encode(&Type::TEXT, &"training"),
+            encode(&Type::TEXT, &name),
+            encode(&Type::BOOL, &false),
+            encode(&Type::TEXT, &"orgs/alpha/checkpoints/p/"),
+            encode(&Type::TEXT, &"mock"),
+            encode(&Type::TEXT, &"rev1"),
+            encode(&Type::INT4, &8_i32),
+            encode(&Type::BOOL, &true),
+            encode(&Type::BOOL, &true),
+            encode(&Type::BOOL, &true),
+            expires_at,
+        ]
     }
 
     // Catches `tasks.created_at` and `tasks.completed_at` comparing Postgres
@@ -1535,35 +1582,21 @@ mod tests {
             request_id(&[4_u8; 16]),
             request_id(&[5_u8; 16]),
         );
-        let checkpoint_row = |id: &[u8; 16], seq: i64, name: &str, expires_at: Value| {
-            [
-                Value::Binary(Bytes::copy_from_slice(id)),
-                encode(&Type::TEXT, &"alpha"),
-                encode(&Type::TEXT, &model.to_string()),
-                encode(&Type::INT8, &seq),
-                encode(&Type::TEXT, &"training"),
-                encode(&Type::TEXT, &name),
-                encode(&Type::BOOL, &false),
-                encode(&Type::TEXT, &"orgs/alpha/checkpoints/p/"),
-                encode(&Type::TEXT, &"mock"),
-                encode(&Type::TEXT, &"rev1"),
-                encode(&Type::INT4, &8_i32),
-                expires_at,
-            ]
-        };
         let expired_values = checkpoint_row(
+            model,
             &[3_u8; 16],
             1,
             "expired",
             encode(&Type::TIMESTAMPTZ, &(ahead - Duration::from_secs(5))),
         );
         let live_values = checkpoint_row(
+            model,
             &[4_u8; 16],
             2,
             "live",
             encode(&Type::TIMESTAMPTZ, &(behind + Duration::from_secs(60))),
         );
-        let permanent_values = checkpoint_row(&[5_u8; 16], 3, "permanent", Value::Null);
+        let permanent_values = checkpoint_row(model, &[5_u8; 16], 3, "permanent", Value::Null);
         let changes = [
             streamed_checkpoint(
                 &ChangedRow {

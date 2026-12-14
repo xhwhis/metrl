@@ -178,6 +178,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v7", "v8"] }
+zstd = { version = "0.14", default-features = false }
 
 [workspace.metadata.cargo-shear]
 ignored = ["prost", "tonic-prost"]

@@ -7,8 +7,9 @@ CREATE TABLE orgs (
     max_storage_bytes bigint CHECK (max_storage_bytes >= 0),
     -- The org's share of each worker's engine calls while orgs wait for them.
     weight integer NOT NULL DEFAULT 1 CHECK (weight > 0),
-    -- Models whose session is live; creating one more answers 429. NULL has
-    -- no limit.
+    -- Live (`ended_at IS NULL`) models whose session is live; creating one more
+    -- answers 429. Ended read-only models (uploads, copies) do not count. NULL
+    -- has no limit.
     max_models integer CHECK (max_models > 0),
     -- Pending tasks a model holds before submitting another answers 429.
     max_pending_per_model integer NOT NULL DEFAULT 64 CHECK (max_pending_per_model > 0),
@@ -59,7 +60,7 @@ CREATE TABLE models (
     org_id text NOT NULL REFERENCES orgs (id),
     UNIQUE (id, org_id),
     -- The session in its id. The model counts toward the org's `max_models`
-    -- while the session is live.
+    -- while it has not ended and the session is live.
     session_id uuid NOT NULL,
     -- The call that created it, whose future answers with the model.
     request_id uuid NOT NULL UNIQUE,
@@ -68,6 +69,10 @@ CREATE TABLE models (
     arch text NOT NULL,
     tokenizer_id text NOT NULL,
     lora_rank integer NOT NULL CHECK (lora_rank > 0),
+    train_mlp boolean NOT NULL DEFAULT true,
+    train_attn boolean NOT NULL DEFAULT true,
+    train_unembed boolean NOT NULL DEFAULT true,
+    CHECK (train_mlp OR train_attn OR train_unembed),
     seed bigint NOT NULL,
     -- The checkpoint a model created by `load_weights` starts from: the path
     -- the request named, the files it named then, whether they are an adapter
@@ -102,6 +107,7 @@ CREATE TABLE models (
     -- When its owner ended the model, after its session ended. It takes no
     -- more tasks, and no server takes it once its trainer dropped its state.
     ended_at timestamptz,
+    user_metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -175,6 +181,10 @@ CREATE TABLE checkpoints (
     base text NOT NULL,
     base_revision text NOT NULL,
     lora_rank integer NOT NULL CHECK (lora_rank > 0),
+    train_mlp boolean NOT NULL DEFAULT true,
+    train_attn boolean NOT NULL DEFAULT true,
+    train_unembed boolean NOT NULL DEFAULT true,
+    CHECK (train_mlp OR train_attn OR train_unembed),
     size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
     -- NULL never expires. Unnamed saves always expire within 24h.
     ttl_seconds bigint CHECK (ttl_seconds >= 3600),
@@ -209,6 +219,10 @@ CREATE TABLE uploads (
     org_id text NOT NULL REFERENCES orgs (id),
     base text NOT NULL,
     lora_rank integer NOT NULL CHECK (lora_rank > 0),
+    train_mlp boolean NOT NULL DEFAULT true,
+    train_attn boolean NOT NULL DEFAULT true,
+    train_unembed boolean NOT NULL DEFAULT true,
+    CHECK (train_mlp OR train_attn OR train_unembed),
     -- Object key prefix the client puts the files under, ending in `/`.
     prefix text NOT NULL,
     -- When the signed URLs to put the files expire.
@@ -241,11 +255,22 @@ CREATE TABLE sessions (
     org_id text NOT NULL REFERENCES orgs (id),
     UNIQUE (id, org_id),
     expires_at timestamptz NOT NULL,
+    tags text[] NOT NULL DEFAULT '{}',
+    display_name text,
+    user_metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+    sdk_version text NOT NULL DEFAULT '',
+    -- First-wins client-reported terminal reason from `POST /sessions/{id}/finish`.
+    finish_reason text CHECK (finish_reason IN ('success', 'errored', 'interrupted')),
+    finish_detail text,
+    CHECK (finish_detail IS NULL OR finish_reason IS NOT NULL),
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- Counts an org's live sessions for its limit.
 CREATE INDEX sessions_org_id ON sessions (org_id, expires_at);
+
+-- Lists and searches an org's sessions newest first.
+CREATE INDEX sessions_org_created ON sessions (org_id, created_at DESC, id DESC);
 
 -- Sampling sessions, each created on a session and ending with it. Rows never
 -- change, and servers read them from Postgres, so they are not published.
@@ -278,11 +303,52 @@ CREATE TABLE samplers (
 -- Counts an org's sampling sessions for its limit.
 CREATE INDEX samplers_org_id ON samplers (org_id);
 
+-- Client counters allocated by `join_sampling_session` across servers.
+-- Neither samplers nor clones are published; sweeps drop rows whose
+-- sampler and checkpoint are both gone.
+CREATE TABLE sampler_clones (
+    sampler_id uuid PRIMARY KEY,
+    org_id text NOT NULL REFERENCES orgs (id),
+    client_counter bigint NOT NULL CHECK (client_counter > 0)
+);
+
+-- Idempotency records for `POST /copy_weights`, keyed by the caller's
+-- `X-Idempotency-Key` header so retries across servers return the same copy
+-- without duplicating checkpoints. Only `copy_weights` and sweeps touch this
+-- table, so it is not published.
+CREATE TABLE weight_copies (
+    org_id text NOT NULL REFERENCES orgs (id),
+    idempotency_key text NOT NULL,
+    source_path text NOT NULL,
+    ttl_seconds bigint,
+    session_id uuid,
+    model_seq_id bigint,
+    destination_project_id text,
+    tinker_path text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, idempotency_key)
+);
+
+CREATE INDEX weight_copies_created_at ON weight_copies (created_at);
+
 -- Storage checks sum an org's checkpoints.
 CREATE INDEX checkpoints_org_id ON checkpoints (org_id);
 
+-- Lists and searches an org's named checkpoints newest first.
+CREATE INDEX checkpoints_org_created ON checkpoints (org_id, created_at DESC, id DESC)
+WHERE name IS NOT NULL;
+
+-- Lists a model's named checkpoints and resolves its latest checkpoints.
+CREATE INDEX checkpoints_model_created ON checkpoints (
+    org_id, model_id, created_at DESC, seq DESC, id DESC
+)
+WHERE name IS NOT NULL;
+
 -- Counts an org's models for its limit.
 CREATE INDEX models_org_id ON models (org_id, session_id);
+
+-- Lists an org's training runs newest first.
+CREATE INDEX models_org_created ON models (org_id, created_at DESC, id DESC);
 
 -- Lease renewals and retention scans touch only models still active or waiting
 -- for their trainer to drop state, so ended models kept for checkpoints do not

@@ -5,19 +5,37 @@ package metrl.peer;
 import "worker.proto";
 
 // Served by every server on its gRPC port. Sample results live in the memory
-// of the server that took the sample; other servers fetch them here.
+// of the server that took the sample; other servers fetch, cancel, and poll
+// completion queues through peers here.
 service PeerService {
   // Waits up to `wait_ms` for the sample to finish. NOT_FOUND when this server
   // issued no such sample for the org; `gone` when the sample expired or its
   // holder is gone, as when this process did not issue the id (after a
   // restart) or, for an unfinished sample, has started shutting down.
   rpc GetSampleResult(GetSampleResultRequest) returns (GetSampleResultResponse);
+  // Cancels a sample held by this server. NOT_FOUND when unknown or another
+  // org's live sample; succeeds when already finished, expired, or issued by
+  // another process.
+  rpc CancelSample(CancelSampleRequest) returns (CancelSampleResponse);
+  // Notifies the rendezvous home (or backup) that a sample started or finished.
+  rpc NotifySample(NotifySampleRequest) returns (NotifySampleResponse);
+  // Long-polls a target's completion queue on its rendezvous home server.
+  rpc RetrieveFutures(RetrieveFuturesRequest) returns (RetrieveFuturesResponse);
+  // Lists live samples (and backup in-flight entries) for a target, or checks
+  // that the server still holds `expected_tag`.
+  rpc ListTargetSamples(ListTargetSamplesRequest) returns (ListTargetSamplesResponse);
+  // Drops retrieved sample payloads from their holder server immediately.
+  rpc DropSamples(DropSamplesRequest) returns (DropSamplesResponse);
 }
 
 message GetSampleResultRequest {
   string org_id = 1;
   string request_id = 2;
   uint32 wait_ms = 3;
+  // When true, the holder may answer with `metadata` instead of `complete` if
+  // the finished payload exceeds the inline limit, without starting the
+  // read-sample grace period.
+  bool allow_metadata_only = 4;
 }
 
 message GetSampleResultResponse {
@@ -29,7 +47,12 @@ message GetSampleResultResponse {
     // Expired, read and kept past its grace period, or lost with the process
     // that held it.
     Gone gone = 4;
+    CompleteMetadata metadata = 5;
   }
+}
+
+message CompleteMetadata {
+  uint64 payload_size = 1;
 }
 
 message Pending {}
@@ -40,3 +63,88 @@ message Failed {
 }
 
 message Gone {}
+
+message CancelSampleRequest {
+  string org_id = 1;
+  string request_id = 2;
+}
+
+message CancelSampleResponse {}
+
+message FuturesTarget {
+  string org_id = 1;
+  string sampling_session_id = 2;
+  uint64 cloned_sampler_id = 3;
+}
+
+message NotifySampleRequest {
+  FuturesTarget target = 1;
+  string request_id = 2;
+  uint32 holder_tag = 3;
+  oneof event {
+    SampleStarted started = 4;
+    SampleFinished finished = 5;
+    SampleFailed failed = 6;
+  }
+  // When set, answers `wrong_tag = true` without recording if this server holds
+  // another tag (for instance after a peer address was reused by a restart).
+  optional uint32 expected_tag = 7;
+}
+
+message SampleStarted {}
+
+message SampleFinished {
+  uint64 payload_size = 1;
+}
+
+message SampleFailed {}
+
+message NotifySampleResponse {
+  bool wrong_tag = 1;
+}
+
+message RetrieveFuturesRequest {
+  FuturesTarget target = 1;
+  uint64 prev_cursor = 2;
+  uint32 wait_ms = 3;
+  repeated string retrieved_request_ids = 4;
+}
+
+message FutureCompletion {
+  string request_id = 1;
+  bool finished = 2;
+  optional uint64 payload_size = 3;
+}
+
+message RetrieveFuturesResponse {
+  repeated FutureCompletion completions = 1;
+  uint64 cursor = 2;
+}
+
+message ListTargetSamplesRequest {
+  FuturesTarget target = 1;
+  // When set, answers `wrong_tag = true` if this server holds another tag.
+  optional uint32 expected_tag = 2;
+}
+
+message TargetSample {
+  string request_id = 1;
+  uint32 holder_tag = 2;
+  oneof state {
+    Pending pending = 3;
+    SampleFinished finished = 4;
+    SampleFailed failed = 5;
+  }
+}
+
+message ListTargetSamplesResponse {
+  bool wrong_tag = 1;
+  repeated TargetSample samples = 2;
+}
+
+message DropSamplesRequest {
+  FuturesTarget target = 1;
+  repeated string request_ids = 2;
+}
+
+message DropSamplesResponse {}

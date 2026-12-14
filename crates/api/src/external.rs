@@ -35,12 +35,17 @@ pub(crate) struct UploadStart {
 pub(crate) async fn upload_start(
     Org(org): Org, State(training): State<Training>, ApiJson(request): ApiJson<UploadStart>,
 ) -> Result<Json<Value>, ApiError> {
-    request.lora_config.check_layers()?;
+    let lora_layers = request.lora_config.layers()?;
     let Started {
         id,
         urls: SignedUrls { urls, expires },
     } = training
-        .start_upload(&org, &request.base_model, request.lora_config.rank)
+        .start_upload(
+            &org,
+            &request.base_model,
+            request.lora_config.rank,
+            lora_layers,
+        )
         .await?;
     // A presigned PUT needs no headers.
     let urls: serde_json::Map<String, Value> = urls

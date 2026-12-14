@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
 use metrl_types::{
-    CheckpointKind, Generation, ModelId, OrgId, Outcome, RequestId, Restore, Seq, ServerId,
-    TaskInput, WorkerId,
+    CheckpointKind, Generation, LoraLayers, ModelId, OrgId, Outcome, RequestId, Restore, Seq,
+    ServerId, TaskInput, WorkerId,
 };
 use tokio_postgres::types::Json;
 
@@ -28,6 +28,7 @@ pub struct Lease {
     pub base: String,
     pub base_revision: String,
     pub lora_rank: u32,
+    pub lora_layers: LoraLayers,
     pub seed: u64,
     /// The trainer that holds the model's state, recorded when an owner binds
     /// one; `None` until the first bind.
@@ -446,6 +447,7 @@ fn lease(row: &impl Columns) -> Result<Lease, Report<MetaError>> {
         base: row.get("base")?,
         base_revision: row.get("base_revision")?,
         lora_rank: row.get::<i32>("lora_rank")? as u32,
+        lora_layers: view::lora_layers(row)?,
         seed: row.get::<i64>("seed")? as u64,
         worker: row.get::<Option<_>>("worker_id")?.map(WorkerId),
         source: match (

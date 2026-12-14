@@ -3,8 +3,9 @@
 //! table maps them to objects.
 
 use error_stack::{Report, ResultExt};
-use metrl_meta::{Checkpoint, Store, View};
-use metrl_types::{CheckpointKind, ModelId, OrgId, RequestId};
+use metrl_meta::{Checkpoint, CopyCheckpoint, CopyOutcome, CopyTarget, Store, View};
+use metrl_types::{CheckpointKind, ModelId, OrgId, RequestId, SessionId};
+use uuid::Uuid;
 
 use crate::ServerError;
 use crate::error::DATABASE;
@@ -18,17 +19,8 @@ pub(crate) struct Path<'a> {
     pub(crate) name: &'a str,
 }
 
-/// The path segment Tinker gives each kind.
-fn segment(kind: CheckpointKind) -> &'static str {
-    match kind {
-        CheckpointKind::Training => "weights",
-        CheckpointKind::Sampler => "sampler_weights",
-        CheckpointKind::External => "external_weights",
-    }
-}
-
 pub(crate) fn format(model: ModelId, kind: CheckpointKind, name: &str) -> String {
-    format!("{SCHEME}{model}/{}/{name}", segment(kind))
+    format!("{SCHEME}{model}/{}/{name}", kind.segment())
 }
 
 /// `None` unless `path` names a checkpoint.
@@ -46,7 +38,7 @@ pub(crate) fn parse(path: &str) -> Option<Path<'_>> {
         CheckpointKind::External,
     ]
     .into_iter()
-    .find(|known| segment(*known) == kind)?;
+    .find(|known| known.segment() == kind)?;
     (!name.is_empty()).then_some(Path { model, kind, name })
 }
 
@@ -78,4 +70,77 @@ pub(crate) async fn by_path(
         .await
         .change_context(DATABASE)
         .attach(format!("model {}, checkpoint {}", path.model, path.name))
+}
+
+/// Zero-copy clones a live named checkpoint into a new ended (read-only)
+/// training run sharing the source's object prefix, with independent expiry
+/// and optional `X-Idempotency-Key` deduplication.
+pub(crate) async fn copy_weights(
+    store: &Store, org: &OrgId, source_path: &str, target: &CopyTarget, ttl_seconds: Option<u64>,
+    idempotency_key: Option<&str>,
+) -> Result<String, Report<ServerError>> {
+    let parsed = parse(source_path).ok_or_else(|| {
+        Report::new(ServerError::invalid(
+            "source_path must be tinker://<model_id>/{weights,sampler_weights,external_weights}/<name>",
+        ))
+    })?;
+    let dest_checkpoint = RequestId(Uuid::now_v7());
+    let dest_model = match target {
+        CopyTarget::Session {
+            session,
+            model_seq_id,
+        } => {
+            if i64::try_from(*model_seq_id).is_err() {
+                return Err(Report::new(ServerError::invalid(
+                    "model_seq_id exceeds signed 64-bit integer limit",
+                )));
+            }
+            ModelId {
+                session: *session,
+                index: *model_seq_id,
+            }
+        }
+        CopyTarget::Project(_) => {
+            ModelId {
+                session: SessionId(dest_checkpoint.0),
+                index: 0,
+            }
+        }
+    };
+    let dest_tinker_path = format(dest_model, parsed.kind, parsed.name);
+    let request = CopyCheckpoint {
+        source_path,
+        source_model: parsed.model,
+        source_kind: parsed.kind,
+        source_name: parsed.name,
+        target,
+        dest_model,
+        dest_request: RequestId(Uuid::now_v7()),
+        dest_checkpoint,
+        dest_tinker_path: &dest_tinker_path,
+        ttl_seconds,
+        idempotency_key,
+    };
+    match store
+        .copy_checkpoint(org, &request)
+        .await
+        .change_context(DATABASE)
+        .attach(format!("copy {source_path}"))?
+    {
+        CopyOutcome::Copied(path) => Ok(path),
+        CopyOutcome::IdempotencyConflict => {
+            Err(Report::new(ServerError::invalid(
+                "copy_weights retry changed request",
+            )))
+        }
+        CopyOutcome::SessionNotFound | CopyOutcome::SourceNotFound => {
+            Err(Report::new(ServerError::not_found()))
+        }
+        CopyOutcome::SessionEnded => Err(Report::new(ServerError::session_ended())),
+        CopyOutcome::ModelSlotTaken => {
+            Err(Report::new(ServerError::invalid(
+                "model_seq_id is already in use in this session",
+            )))
+        }
+    }
 }

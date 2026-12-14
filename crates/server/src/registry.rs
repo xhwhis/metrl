@@ -13,7 +13,7 @@ use metrl_proto::server::{
 use metrl_proto::worker::worker_service_client::WorkerServiceClient;
 use metrl_proto::worker::{self, DescribeRequest};
 use metrl_telemetry::trace::Propagate;
-use metrl_types::{Base, Generation, LoraModule, ModelId, Role, WorkerId};
+use metrl_types::{Base, Generation, LoraModule, LoraModuleGroup, ModelId, Role, WorkerId};
 use parking_lot::Mutex;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
@@ -45,6 +45,16 @@ pub(crate) struct Live {
     /// Each call continues the caller's trace on the worker.
     pub(crate) client: WorkerServiceClient<InterceptedService<Channel, Propagate>>,
     bases: Vec<Base>,
+}
+
+impl Live {
+    /// Context window of `name` on this worker, if it serves `name`.
+    pub(crate) fn max_context_length(&self, name: &str) -> Option<usize> {
+        self.bases
+            .iter()
+            .find(|known| known.name == name)
+            .map(|known| known.max_context_length as usize)
+    }
 }
 
 impl Workers {
@@ -79,7 +89,9 @@ impl Workers {
                 };
                 Some(Live {
                     id: worker.id,
-                    client: WorkerServiceClient::with_interceptor(channel, Propagate),
+                    client: WorkerServiceClient::with_interceptor(channel, Propagate)
+                        .max_decoding_message_size(metrl_proto::MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(metrl_proto::MAX_MESSAGE_BYTES),
                     bases: worker.bases,
                 })
             })
@@ -327,7 +339,10 @@ fn status(report: &Report<ServerError>) -> Status {
     let error = report.current_context();
     let message = error.to_string();
     match error.kind {
-        ErrorKind::InvalidArgument | ErrorKind::Expired => Status::invalid_argument(message),
+        ErrorKind::InvalidArgument
+        | ErrorKind::Expired
+        | ErrorKind::PayloadTooLarge
+        | ErrorKind::UnsupportedMediaType => Status::invalid_argument(message),
         ErrorKind::NotFound | ErrorKind::Gone => Status::not_found(message),
         ErrorKind::Unauthorized => Status::unauthenticated(message),
         ErrorKind::Overloaded => Status::resource_exhausted(message),
@@ -389,13 +404,25 @@ fn base(base: worker::Base) -> Result<Base, Report<ServerError>> {
         .lora_modules
         .into_iter()
         .map(|(path, module)| {
+            let group = match module.group() {
+                worker::LoraModuleGroup::Attn => Ok(LoraModuleGroup::Attn),
+                worker::LoraModuleGroup::Mlp => Ok(LoraModuleGroup::Mlp),
+                worker::LoraModuleGroup::Unembed => Ok(LoraModuleGroup::Unembed),
+                worker::LoraModuleGroup::Unspecified => {
+                    Err(Report::new(ServerError::invalid(
+                        "a base's lora_modules must name each module's group",
+                    ))
+                    .attach(format!("base {}, module {path}", base.name)))
+                }
+            }?;
             let module = LoraModule {
                 input_dims: module.input_dims,
                 output_dims: module.output_dims,
+                group,
             };
-            (path, module)
+            Ok((path, module))
         })
-        .collect();
+        .collect::<Result<_, Report<ServerError>>>()?;
     if lora_modules.is_empty()
         || lora_modules.iter().any(|(path, module)| {
             path.is_empty() || module.input_dims == 0 || module.output_dims == 0

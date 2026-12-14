@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use error_stack::Report;
 use metrl_types::ModelId;
-use metrl_worker::WorkerError;
+use metrl_worker::{LossConfigValue, WorkerError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::engine::{Engine, engine_error};
 use crate::tensor::TensorData;
@@ -30,8 +32,9 @@ impl Datum {
 }
 
 /// What `Trainer.forward` and `Trainer.forward_backward` return: one output
-/// map per input datum, each with the same fields, dtypes, and trailing
-/// shapes, and metrics keyed `name:reduction`.
+/// map per input datum, each with the same fields (contiguous runs sharing
+/// dtypes and trailing shapes batch into one `ArrayRecord`), and metrics keyed
+/// `name:reduction`.
 #[pyclass(frozen, module = "metrl._core")]
 pub(crate) struct ForwardBackwardOutput(metrl_worker::ForwardBackwardOutput);
 
@@ -53,6 +56,28 @@ impl ForwardBackwardOutput {
                 .collect(),
             metrics,
         })
+    }
+}
+
+/// Which module groups a model's low-rank adapter adapts.
+#[pyclass(frozen, get_all, module = "metrl._core")]
+pub(crate) struct LoraLayers {
+    mlp: bool,
+    attn: bool,
+    unembed: bool,
+}
+
+#[pymethods]
+impl LoraLayers {
+    #[new]
+    #[pyo3(signature = (*, mlp = true, attn = true, unembed = true))]
+    fn new(mlp: bool, attn: bool, unembed: bool) -> PyResult<Self> {
+        if !(mlp || attn || unembed) {
+            return Err(PyValueError::new_err(
+                "at least one of mlp, attn, or unembed must be true",
+            ));
+        }
+        Ok(Self { mlp, attn, unembed })
     }
 }
 
@@ -172,10 +197,16 @@ pub(crate) struct PythonTrainer(pub(crate) Engine);
 impl metrl_worker::Trainer for PythonTrainer {
     async fn create_model(
         &self, model: ModelId, base_model: &str, rank: u32, seed: u64,
+        lora_layers: metrl_types::LoraLayers,
     ) -> Result<(), Report<WorkerError>> {
         self.0
             .call("create_model", |py, ctx| {
-                Ok((ctx, model.to_string(), base_model, rank, seed)
+                let layers = LoraLayers {
+                    mlp: lora_layers.mlp,
+                    attn: lora_layers.attn,
+                    unembed: lora_layers.unembed,
+                };
+                Ok((ctx, model.to_string(), base_model, rank, seed, layers)
                     .into_pyobject(py)?
                     .unbind())
             })
@@ -199,7 +230,14 @@ impl metrl_worker::Trainer for PythonTrainer {
                     .into_iter()
                     .map(|datum| Py::new(py, Datum(datum)))
                     .collect::<PyResult<Vec<_>>>()?;
-                Ok((ctx, model.to_string(), data, request.loss_fn)
+                let config = PyDict::new(py);
+                for (key, value) in request.loss_fn_config {
+                    match value {
+                        LossConfigValue::Number(number) => config.set_item(key, number)?,
+                        LossConfigValue::Text(text) => config.set_item(key, text)?,
+                    }
+                }
+                Ok((ctx, model.to_string(), data, request.loss_fn, config)
                     .into_pyobject(py)?
                     .unbind())
             })

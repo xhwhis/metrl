@@ -26,6 +26,9 @@ pub async fn observe(view: View, sampling: Sampling, stop: CancellationToken) {
             metrics::gauge!(metric::CDC_LAG_SECONDS).set(lag.behind.as_secs_f64());
             metrics::gauge!(metric::VIEW_STALE).set(f64::from(u8::from(lag.stale)));
         }
-        sampling.observe();
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = sampling.observe() => {}
+        }
     }
 }

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
-use metrl_types::{Base, ModelId, OrgId, RequestId, UploadId};
+use metrl_types::{Base, LoraLayers, ModelId, OrgId, RequestId, UploadId};
 
-use crate::view::Columns;
+use crate::view::{self, Columns};
 use crate::{MetaError, Store};
 
 /// An upload started and not finished.
@@ -14,6 +14,7 @@ use crate::{MetaError, Store};
 pub struct Upload {
     pub base: String,
     pub lora_rank: u32,
+    pub lora_layers: LoraLayers,
     /// Where the client puts the files, ending in `/`.
     pub prefix: String,
 }
@@ -64,6 +65,9 @@ impl Store {
                     &upload.prefix,
                     &ttl.as_secs_f64(),
                     &i64::from(max),
+                    &upload.lora_layers.mlp,
+                    &upload.lora_layers.attn,
+                    &upload.lora_layers.unembed,
                 ],
             )
             .await
@@ -91,6 +95,7 @@ impl Store {
                 Ok(Upload {
                     base: Columns::get(&row, "base")?,
                     lora_rank: Columns::get::<i32>(&row, "lora_rank")? as u32,
+                    lora_layers: view::lora_layers(&row)?,
                     prefix: Columns::get(&row, "prefix")?,
                 })
             })

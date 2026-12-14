@@ -53,8 +53,8 @@ WHERE
         )
     )
 RETURNING
-    id, org_id, base, base_revision, lora_rank, seed, generation, worker_epoch, applied,
-    worker_id, source_prefix, source_adapter, source_optimizer,
+    id, org_id, base, base_revision, lora_rank, train_mlp, train_attn, train_unembed, seed,
+    generation, worker_epoch, applied, worker_id, source_prefix, source_adapter, source_optimizer,
     ended_at IS NOT NULL OR NOT EXISTS (
         SELECT FROM sessions s
         WHERE s.id = models.session_id AND s.org_id = models.org_id AND s.expires_at > now()

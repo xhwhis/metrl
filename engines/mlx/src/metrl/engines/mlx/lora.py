@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol, cast
 
 import numpy as np
-from metrl.worker import AdapterWeights, TensorData
+from metrl.worker import AdapterWeights, LoraLayers, TensorData
 from mlx_lm.models.cache import KVCache
 
 import mlx.core as mx
@@ -17,7 +17,8 @@ from mlx.utils import tree_unflatten
 
 # Tinker scales LoRA by 32 / rank, so its learning rate guidance applies here.
 ALPHA = 32.0
-LAYER_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+ATTN_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
+MLP_MODULES = ("gate_proj", "up_proj", "down_proj")
 # Tinker's `train_unembed`, which defaults to true, adapts the output projection.
 UNEMBEDDING = "lm_head"
 
@@ -44,11 +45,12 @@ class Lora(nn.Module):
     """A base linear plus the installed `Delta`, if any. The base stays the
     only parameter, so gradients are taken with respect to the deltas alone."""
 
-    def __init__(self, base: nn.Module, input_dims: int, output_dims: int) -> None:
+    def __init__(self, base: nn.Module, input_dims: int, output_dims: int, group: str) -> None:
         super().__init__()
         self.base = base
         self.input_dims = input_dims
         self.output_dims = output_dims
+        self.group = group
         self.delta: Delta | None = None
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -84,11 +86,16 @@ def wrap(model: nn.Module) -> dict[str, Lora]:
     for index, layer in enumerate(layers):
         replaced = []
         for name, module in layer.named_modules():
-            if name.rsplit(".", 1)[-1] not in LAYER_MODULES:
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf in ATTN_MODULES:
+                group = "attn"
+            elif leaf in MLP_MODULES:
+                group = "mlp"
+            else:
                 continue
             if not isinstance(module, nn.Linear | nn.QuantizedLinear):
                 raise ValueError(f"cannot apply LoRA to {name}, a {type(module).__name__}")
-            lora = Lora(module, *_dims(module))
+            lora = Lora(module, *_dims(module), group)
             replaced.append((name, lora))
             wrapped[f"model.layers.{index}.{name}"] = lora
         if not replaced:
@@ -97,16 +104,30 @@ def wrap(model: nn.Module) -> dict[str, Lora]:
     # `mlx_lm` models without an `lm_head` project with their tied embedding.
     head = getattr(model, UNEMBEDDING, None)
     if isinstance(head, nn.Linear | nn.QuantizedLinear):
-        wrapped[UNEMBEDDING] = Lora(head, *_dims(head))
+        wrapped[UNEMBEDDING] = Lora(head, *_dims(head), "unembed")
         model.update_modules({UNEMBEDDING: wrapped[UNEMBEDDING]})
     else:
         inner = getattr(model, "model", None)
         embedding = getattr(inner, "embed_tokens", None)
         if head is not None or not isinstance(embedding, nn.Embedding | nn.QuantizedEmbedding):
             raise ValueError("cannot apply LoRA to the unembedding of this model")
-        wrapped[UNEMBEDDING] = TiedUnembedding(embedding, *_dims(embedding))
+        wrapped[UNEMBEDDING] = TiedUnembedding(embedding, *_dims(embedding), "unembed")
         cast(nn.Module, inner).update_modules({"embed_tokens": wrapped[UNEMBEDDING]})
     return wrapped
+
+
+def selected_layers(layers: Mapping[str, Lora], lora_layers: LoraLayers) -> dict[str, Lora]:
+    """Subset of `layers` enabled by `lora_layers`."""
+    selected = {
+        path: layer
+        for path, layer in layers.items()
+        if (layer.group == "attn" and lora_layers.attn)
+        or (layer.group == "mlp" and lora_layers.mlp)
+        or (layer.group == "unembed" and lora_layers.unembed)
+    }
+    if not selected:
+        raise ValueError("lora_layers selects no modules on this base")
+    return selected
 
 
 def _dims(module: nn.Module) -> tuple[int, int]:
@@ -134,7 +155,9 @@ def to_weights(deltas: Mapping[str, Delta], rank: int) -> AdapterWeights:
             tensors[f"base_model.model.{path}.{name}.weight"] = TensorData(
                 bytes(memoryview(data)), "float32", list(data.shape)
             )
-    target_modules = [*LAYER_MODULES, UNEMBEDDING]
+    present = {path.rsplit(".", 1)[-1] for path in deltas}
+    ordered = (*ATTN_MODULES, *MLP_MODULES, UNEMBEDDING)
+    target_modules = [name for name in ordered if name in present]
     return AdapterWeights(rank=rank, alpha=ALPHA, target_modules=target_modules, tensors=tensors)
 
 

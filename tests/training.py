@@ -26,11 +26,14 @@ def forward_backward(
     seq: int,
     loss_fn: types.LossFnType = "cross_entropy",
     data: list[tinker.Datum] | None = None,
+    loss_fn_config: dict[str, float | str] | None = None,
 ) -> bytes:
     """A forward-backward request body as the SDK encodes it."""
     request = types.ForwardBackwardRequest(
         forward_backward_input=types.ForwardBackwardInput(
-            data=data or [datum([7, 11, 4, 9])], loss_fn=loss_fn
+            data=data or [datum([7, 11, 4, 9])],
+            loss_fn=loss_fn,
+            loss_fn_config=loss_fn_config,
         ),
         model_id=model,
         seq_id=seq,

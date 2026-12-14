@@ -7,18 +7,20 @@
 -- recorded the name-taken outcome. A task that is already applied records
 -- nothing.
 WITH owner AS (
-    SELECT applied, base, base_revision, lora_rank FROM models
+    SELECT applied, base, base_revision, lora_rank, train_mlp, train_attn, train_unembed FROM models
     WHERE id = $1 AND generation = $2 AND org_id = $6 AND ended_at IS NULL
     FOR NO KEY UPDATE
 ),
 inserted AS (
     INSERT INTO checkpoints (
         id, org_id, model_id, seq, kind, name, inflight, prefix, base, base_revision,
-        lora_rank, size_bytes, ttl_seconds, expires_at, user_metadata
+        lora_rank, train_mlp, train_attn, train_unembed,
+        size_bytes, ttl_seconds, expires_at, user_metadata
     )
     SELECT
         $7::uuid, $6::text, $1::text, $3::bigint, $13::text, $8::text, $15::boolean, $9::text,
-        base, base_revision, lora_rank, $10::bigint, $11::bigint,
+        base, base_revision, lora_rank, train_mlp, train_attn, train_unembed,
+        $10::bigint, $11::bigint,
         now() + make_interval(secs => $11::bigint), $12::jsonb
     FROM owner
     WHERE applied < $3

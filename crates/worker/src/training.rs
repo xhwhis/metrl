@@ -15,7 +15,7 @@ use metrl_proto::worker::{
     execute_request, execute_response,
 };
 use metrl_telemetry::metric;
-use metrl_types::{AdamParams, Generation, ModelId, Seq};
+use metrl_types::{AdamParams, Generation, LoraLayers, ModelId, Seq};
 
 use crate::gate::{self, Gate};
 use crate::sync::{self, AsyncMutex, Mutex, OwnedMutexGuard};
@@ -354,6 +354,21 @@ impl<T: Trainer> Training<T> {
     ) -> Result<Seq, Report<WorkerError>> {
         let model = model_id(&request.model_id)?;
         let tenant = gate::tenant(request.tenant.as_ref())?;
+        let lora_layers = request
+            .lora_layers
+            .map(|layers| {
+                LoraLayers {
+                    mlp: layers.mlp,
+                    attn: layers.attn,
+                    unembed: layers.unembed,
+                }
+            })
+            .filter(|layers| layers.any())
+            .ok_or_else(|| {
+                Report::new(WorkerError::invalid(
+                    "lora_layers must enable at least one of mlp, attn, or unembed".to_owned(),
+                ))
+            })?;
         let generation = Generation(request.generation);
         let worker_epoch = request.worker_epoch;
         let mut held = self.hold(model, self.slot(model)).await?;
@@ -380,7 +395,7 @@ impl<T: Trainer> Training<T> {
                 // Dropped first, so a failure below leaves no state that a
                 // later Bind would trust.
                 *held.state() = None;
-                if let Err(report) = self.create(model, tenant, &request).await {
+                if let Err(report) = self.create(model, tenant, &request, lora_layers).await {
                     // The engine may hold part of the state, which no Release
                     // reaches once the server binds another trainer.
                     let place = self.gate.enter(gate::Kind::Train, tenant).await;
@@ -411,11 +426,18 @@ impl<T: Trainer> Training<T> {
     /// it names one.
     async fn create(
         &self, model: ModelId, tenant: &worker::Tenant, request: &BindRequest,
+        lora_layers: LoraLayers,
     ) -> Result<(), Report<WorkerError>> {
         let place = self.gate.enter(gate::Kind::Train, tenant).await;
         place.finish(
             self.trainer
-                .create_model(model, &request.base, request.lora_rank, request.seed)
+                .create_model(
+                    model,
+                    &request.base,
+                    request.lora_rank,
+                    request.seed,
+                    lora_layers,
+                )
                 .await,
         )?;
         match &request.source {
@@ -755,9 +777,11 @@ impl<T: Trainer> Training<T> {
                         let limit = bound.max_context_length;
                         match self.forward_backward(model, tenant, &input, limit).await {
                             Ok(body) => {
+                                let size_bytes = body.len() as u64;
                                 let done = execute_response::Outcome::ForwardBackward(
                                     ForwardBackwardDone {
                                         output_key: task.output_key.clone(),
+                                        size_bytes,
                                     },
                                 );
                                 let output = Output {

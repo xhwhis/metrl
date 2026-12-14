@@ -9,7 +9,7 @@
 WITH upload AS (
     DELETE FROM uploads
     WHERE id = $1 AND org_id = $9 AND expires_at > now()
-    RETURNING id, org_id, base, lora_rank, prefix
+    RETURNING id, org_id, base, lora_rank, train_mlp, train_attn, train_unembed, prefix
 ),
 retired AS (
     INSERT INTO retired_prefixes (prefix, org_id)
@@ -20,22 +20,23 @@ retired AS (
 model AS (
     INSERT INTO models (
         id, org_id, session_id, request_id, base, base_revision, arch, tokenizer_id,
-        lora_rank, seed, source_path, source_prefix, source_adapter, source_optimizer,
-        ended_at
+        lora_rank, train_mlp, train_attn, train_unembed, seed,
+        source_path, source_prefix, source_adapter, source_optimizer, ended_at
     )
     SELECT
-        $2::text, org_id, id, $10::uuid, base, $6::text, $7::text, $8::text, lora_rank, 0,
+        $2::text, org_id, id, $10::uuid, base, $6::text, $7::text, $8::text,
+        lora_rank, train_mlp, train_attn, train_unembed, 0,
         $11::text, $5::text, true, false, now()
     FROM upload
 ),
 checkpoint AS (
     INSERT INTO checkpoints (
         id, org_id, model_id, seq, kind, name, inflight, prefix, base, base_revision,
-        lora_rank, size_bytes, user_metadata
+        lora_rank, train_mlp, train_attn, train_unembed, size_bytes, user_metadata
     )
     SELECT
         id, org_id, $2::text, 0, 'external', $3::text, false, $5::text, base, $6::text,
-        lora_rank, $4::bigint, '{}'::jsonb
+        lora_rank, train_mlp, train_attn, train_unembed, $4::bigint, '{}'::jsonb
     FROM upload
     RETURNING id
 )

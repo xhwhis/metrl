@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from metrl._core import Adapter, Context, SampleResponse, SamplingParams
+from metrl._core import Adapter, Context, SampleOptions, SampleResponse, SamplingParams
 
 
 class Sampler(Protocol):
@@ -14,7 +14,8 @@ class Sampler(Protocol):
     save, many samples of the new adapter arrive at once.
 
     `ctx` traces the call: wrap each of its phases, such as loading an adapter
-    and computing, in `with ctx.span(name):`.
+    and computing, in `with ctx.span(name):`. Check `ctx.is_cancelled()`
+    between decode steps to stop promptly when a server cancels the sample.
     """
 
     def has_adapter(self, key: str) -> bool:
@@ -33,10 +34,11 @@ class Sampler(Protocol):
         prompt: list[int],
         num_samples: int,
         sampling_params: SamplingParams,
-        include_prompt_logprobs: bool,
+        options: SampleOptions,
     ) -> SampleResponse:
         """Returns `num_samples` sequences of at most `sampling_params.max_tokens`
         tokens each, sampled on `base_model` with `adapter` applied when it is
-        set. `model_id` is the sampling session. With `include_prompt_logprobs`,
-        also one logprob per prompt token, `None` for the first."""
+        set. `model_id` is the sampling session. `options` selects prompt
+        logprobs (full or last N), top-k prompt/sample logprobs, target prompt
+        token logprobs, and prompt alternative token draws."""
         ...

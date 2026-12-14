@@ -3,16 +3,26 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use error_stack::{Report, ResultExt};
-use metrl_server::{NewModel, ServerError, Sessions, Training, TrainingResult, WeightsInfo};
-use metrl_types::{AdamParams, ModelId, Seq, SessionId, TaskInput};
+use metrl_server::{
+    CopyTarget, NewModel, ServerError, Sessions, Training, TrainingResult, WeightsInfo,
+};
+use metrl_types::{AdamParams, LoraLayers, ModelId, Seq, SessionId, TaskInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
-use crate::extract::{ApiJson, ApiPath, Org};
+use crate::extract::{ApiJson, ApiPath, MAX_ENTITY_METADATA_BYTES, Org, check_metadata_limit};
+
+/// Larger forward-backward request bodies (wire or decompressed) get 413.
+pub(crate) const MAX_BODY: usize = 256 << 20;
+
+/// Bounds concurrent `MAX_BODY` zstd decompressions so bursty compressed
+/// uploads cannot spike server memory without bound (at most 1 GiB transient).
+static ZSTD_PERMITS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Deserialize)]
 pub(crate) struct CreateModel {
@@ -21,6 +31,7 @@ pub(crate) struct CreateModel {
     base_model: String,
     lora_config: Option<LoraConfig>,
     optimizer_config: Option<OptimizerConfig>,
+    user_metadata: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -33,15 +44,20 @@ pub(crate) struct LoraConfig {
 }
 
 impl LoraConfig {
-    /// The trainer adapts every layer; a narrower adapter cannot be trained
-    /// or loaded as given.
-    pub(crate) fn check_layers(&self) -> Result<(), Report<ServerError>> {
-        if [self.train_unembed, self.train_mlp, self.train_attn].contains(&Some(false)) {
+    /// Parses the requested low-rank target layer flags, defaulting omitted
+    /// flags to true and requiring at least one group to be trained.
+    pub(crate) fn layers(&self) -> Result<LoraLayers, Report<ServerError>> {
+        let layers = LoraLayers {
+            mlp: self.train_mlp.unwrap_or(true),
+            attn: self.train_attn.unwrap_or(true),
+            unembed: self.train_unembed.unwrap_or(true),
+        };
+        if !layers.any() {
             return Err(Report::new(ServerError::invalid(
-                "train_unembed, train_mlp, and train_attn must be true",
+                "at least one of train_mlp, train_attn, or train_unembed must be true",
             )));
         }
-        Ok(())
+        Ok(layers)
     }
 }
 
@@ -60,7 +76,7 @@ pub(crate) async fn create_model(
             "lora_config is required; full fine-tuning is not implemented",
         ))
     })?;
-    lora.check_layers()?;
+    let lora_layers = lora.layers()?;
     if request
         .optimizer_config
         .is_some_and(|optimizer| optimizer.kind != "adamw")
@@ -70,6 +86,8 @@ pub(crate) async fn create_model(
         ))
         .into());
     }
+    let user_metadata = request.user_metadata.unwrap_or_default();
+    check_metadata_limit(&user_metadata, MAX_ENTITY_METADATA_BYTES)?;
     let id = ModelId {
         session: request.session_id,
         index: request.model_seq_id,
@@ -77,7 +95,9 @@ pub(crate) async fn create_model(
     let new = NewModel::Created {
         base: request.base_model,
         lora_rank: lora.rank,
+        lora_layers,
         seed: lora.seed,
+        user_metadata,
     };
     let model = training.create_model(&org, &sessions, id, new).await?;
     // The model is created before this returns, so its future is done.
@@ -109,11 +129,16 @@ pub(crate) async fn get_info(
 }
 
 /// Forward and forward-backward share this route; the body is a Tinker
-/// `ForwardBackwardRequest` whose `forward_only` tells them apart.
+/// `ForwardBackwardRequest` whose `forward_only` tells them apart. Accepts
+/// uncompressed (`identity` / unset) or `Content-Encoding: zstd` payloads.
 pub(crate) async fn forward_backward(
-    Org(org): Org, State(training): State<Training>, body: Bytes,
+    Org(org): Org, State(training): State<Training>, headers: HeaderMap, body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     use prost::Message;
+    let body = match content_encoding(&headers)? {
+        ContentEncoding::Identity => body,
+        ContentEncoding::Zstd => decompress_zstd(body).await?,
+    };
     let request =
         crate::tinker_public::ForwardBackwardRequest::decode(body).change_context_lazy(|| {
             ServerError::invalid("body is not a Tinker ForwardBackwardRequest")
@@ -125,7 +150,7 @@ pub(crate) async fn forward_backward(
     let seq = u64::try_from(request.seq_id)
         .change_context_lazy(|| ServerError::invalid("seq_id must be at least 1"))?;
     // Re-encoded so that a retry compares equal however its client ordered
-    // the maps.
+    // the maps or compressed the request body.
     let input = Bytes::from(request.encode_to_vec());
     let id = training
         .submit(
@@ -137,6 +162,71 @@ pub(crate) async fn forward_backward(
         )
         .await?;
     Ok(Json(json!({"request_id": id, "model_id": model})))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContentEncoding {
+    Identity,
+    Zstd,
+}
+
+fn content_encoding(headers: &HeaderMap) -> Result<ContentEncoding, Report<ServerError>> {
+    let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
+    let Some(first) = values.next() else {
+        return Ok(ContentEncoding::Identity);
+    };
+    if values.next().is_some() {
+        return Err(unsupported_encoding());
+    }
+    let Ok(raw) = first.to_str() else {
+        return Err(unsupported_encoding());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+        Ok(ContentEncoding::Identity)
+    } else if trimmed.eq_ignore_ascii_case("zstd") {
+        Ok(ContentEncoding::Zstd)
+    } else {
+        Err(unsupported_encoding())
+    }
+}
+
+fn unsupported_encoding() -> Report<ServerError> {
+    Report::new(ServerError::unsupported_media_type(
+        "unsupported Content-Encoding; only identity and zstd are supported",
+    ))
+}
+
+/// Decompresses a zstd payload while capping output at `limit` bytes so a
+/// decompression bomb cannot exhaust memory.
+fn decode_zstd(compressed: &[u8], limit: usize) -> Result<Bytes, Report<ServerError>> {
+    use std::io::Read;
+    if compressed.is_empty() {
+        return Err(Report::new(ServerError::invalid("empty zstd request body")));
+    }
+    let decoder = zstd::stream::Decoder::new(compressed)
+        .change_context_lazy(|| ServerError::invalid("invalid zstd request body"))?;
+    let mut out = Vec::with_capacity(compressed.len().min(limit));
+    decoder
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut out)
+        .change_context_lazy(|| ServerError::invalid("invalid zstd request body"))?;
+    if out.len() > limit {
+        return Err(Report::new(ServerError::payload_too_large(
+            "decompressed request body exceeds limit",
+        )));
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn decompress_zstd(body: Bytes) -> Result<Bytes, Report<ServerError>> {
+    let _permit = ZSTD_PERMITS
+        .acquire()
+        .await
+        .expect("ZSTD_PERMITS semaphore is static and never closed");
+    tokio::task::spawn_blocking(move || decode_zstd(&body, MAX_BODY))
+        .await
+        .change_context_lazy(|| ServerError::internal("zstd decompression task failed"))?
 }
 
 #[derive(Deserialize)]
@@ -288,16 +378,7 @@ fn check_name(name: &str) -> Result<(), Report<ServerError>> {
 }
 
 fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<(), Report<ServerError>> {
-    let bytes = serde_json::to_vec(metadata)
-        .expect("a map of strings always serializes")
-        .len();
-    if bytes > MAX_METADATA_BYTES {
-        return Err(Report::new(ServerError::invalid(
-            "user_metadata may hold at most 512 bytes of JSON",
-        ))
-        .attach(format!("{bytes} bytes")));
-    }
-    Ok(())
+    check_metadata_limit(metadata, MAX_METADATA_BYTES)
 }
 
 /// Below the table's check, a ttl would fail the commit forever.
@@ -411,6 +492,7 @@ pub(crate) struct LoadWeights {
     path: String,
     optimizer: bool,
     optimizer_config: Option<OptimizerConfig>,
+    user_metadata: Option<BTreeMap<String, String>>,
 }
 
 /// Creates the model `{session_id}:train:{model_seq_id}` from a checkpoint
@@ -429,10 +511,13 @@ pub(crate) async fn load_weights(
         ))
         .into());
     }
+    let user_metadata = request.user_metadata.unwrap_or_default();
+    check_metadata_limit(&user_metadata, MAX_ENTITY_METADATA_BYTES)?;
     let new = NewModel::Loaded {
         path: request.path,
         optimizer: request.optimizer,
         base: request.base_model,
+        user_metadata,
     };
     let id = ModelId {
         session: request.session_id,
@@ -453,16 +538,19 @@ pub(crate) struct GetWeightsInfo {
 pub(crate) async fn weights_info(
     Org(org): Org, State(training): State<Training>, ApiJson(request): ApiJson<GetWeightsInfo>,
 ) -> Result<Json<Value>, ApiError> {
-    let WeightsInfo { base, lora_rank } = training.weights_info(&org, &request.tinker_path).await?;
-    // Models adapt every layer with AdamW; see `create_model`.
+    let WeightsInfo {
+        base,
+        lora_rank,
+        lora_layers,
+    } = training.weights_info(&org, &request.tinker_path).await?;
     Ok(Json(json!({
         "base_model": base,
         "optimizer_config": {"type": "adamw"},
         "is_lora": true,
         "lora_rank": lora_rank,
-        "train_unembed": true,
-        "train_mlp": true,
-        "train_attn": true,
+        "train_unembed": lora_layers.unembed,
+        "train_mlp": lora_layers.mlp,
+        "train_attn": lora_layers.attn,
     })))
 }
 
@@ -507,6 +595,93 @@ pub(crate) async fn set_checkpoint_ttl(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const MAX_PROJECT_ID_BYTES: usize = 256;
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+#[derive(Deserialize)]
+pub(crate) struct CopyWeights {
+    source_path: String,
+    destination_project_id: Option<String>,
+    session_id: Option<SessionId>,
+    model_seq_id: Option<u64>,
+    ttl_seconds: Option<u64>,
+}
+
+fn copy_target(request: &CopyWeights) -> Result<CopyTarget, Report<ServerError>> {
+    match (
+        request.destination_project_id.as_deref(),
+        request.session_id,
+        request.model_seq_id,
+    ) {
+        (Some(project), None, None) => {
+            if project.is_empty()
+                || project.len() > MAX_PROJECT_ID_BYTES
+                || project.chars().any(char::is_control)
+            {
+                return Err(Report::new(ServerError::invalid(
+                    "destination_project_id must be a non-empty string of at most 256 bytes",
+                )));
+            }
+            Ok(CopyTarget::Project(project.to_owned()))
+        }
+        (None, Some(session), Some(model_seq_id)) => {
+            Ok(CopyTarget::Session {
+                session,
+                model_seq_id,
+            })
+        }
+        _ => {
+            Err(Report::new(ServerError::invalid(
+                "provide either destination_project_id or both session_id and model_seq_id",
+            )))
+        }
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Report<ServerError>> {
+    let mut values = headers.get_all("x-idempotency-key").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Report::new(ServerError::invalid(
+            "X-Idempotency-Key must appear at most once",
+        )));
+    }
+    let raw = first
+        .to_str()
+        .change_context_lazy(|| ServerError::invalid("X-Idempotency-Key must be UTF-8"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(Report::new(ServerError::invalid(
+            "X-Idempotency-Key must be a non-empty string of at most 128 bytes",
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
+pub(crate) async fn copy_weights(
+    Org(org): Org, State(training): State<Training>, headers: HeaderMap,
+    ApiJson(request): ApiJson<CopyWeights>,
+) -> Result<Json<Value>, ApiError> {
+    check_ttl(request.ttl_seconds)?;
+    let target = copy_target(&request)?;
+    let key = idempotency_key(&headers)?;
+    let path = training
+        .copy_weights(
+            &org,
+            &request.source_path,
+            &target,
+            request.ttl_seconds,
+            key,
+        )
+        .await?;
+    Ok(Json(json!({"tinker_path": path})))
+}
+
 /// Storage of the org's live checkpoints. Metrl has no projects or owners,
 /// so one item covers the org, and it has no storage rate.
 pub(crate) async fn checkpoint_storage_usage(
@@ -528,6 +703,13 @@ pub(crate) async fn checkpoint_storage_usage(
 pub(crate) fn response(result: TrainingResult) -> Option<Response> {
     let response = match result {
         TrainingResult::Pending => return None,
+        TrainingResult::CompleteMetadata { payload_size } => {
+            Json(json!({
+                "status": "complete_metadata",
+                "response_payload_size": payload_size,
+            }))
+            .into_response()
+        }
         TrainingResult::Created(model) => {
             Json(json!({"model_id": model, "type": "create_model"})).into_response()
         }
@@ -557,4 +739,72 @@ pub(crate) fn response(result: TrainingResult) -> Option<Response> {
         }
     };
     Some(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Bytes;
+    use metrl_error::ErrorKind;
+
+    use super::decode_zstd;
+
+    fn compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).expect("zstd encoder");
+        encoder.write_all(data).expect("write payload");
+        encoder.finish().expect("finish zstd frame")
+    }
+
+    #[test]
+    fn zstd_decodes_valid_frame_and_enforces_exact_limit() {
+        let payload = b"hello metrl forward_backward protobuf payload";
+        let compressed = compress(payload);
+        assert_eq!(
+            decode_zstd(&compressed, payload.len()).expect("exact-limit payload must decode"),
+            Bytes::from_static(payload)
+        );
+        let over = decode_zstd(&compressed, payload.len() - 1)
+            .expect_err("payload 1 byte past limit must be rejected");
+        assert_eq!(
+            over.current_context().kind,
+            ErrorKind::PayloadTooLarge,
+            "payload 1 byte past limit must map to PayloadTooLarge"
+        );
+    }
+
+    #[test]
+    fn zstd_rejects_bomb_empty_corrupt_and_trailing_garbage() {
+        let bomb = compress(&vec![0_u8; 64 * 1024]);
+        assert!(bomb.len() < 1024, "zero bomb must compress small");
+        let bomb_err = decode_zstd(&bomb, 1024).expect_err("zstd bomb must be rejected");
+        assert_eq!(
+            bomb_err.current_context().kind,
+            ErrorKind::PayloadTooLarge,
+            "zstd bomb must map to PayloadTooLarge"
+        );
+
+        let empty_err = decode_zstd(&[], 1024).expect_err("empty body must be rejected");
+        assert_eq!(
+            empty_err.current_context().kind,
+            ErrorKind::InvalidArgument,
+            "empty body must map to InvalidArgument"
+        );
+        let corrupt_err =
+            decode_zstd(b"not-zstd", 1024).expect_err("non-zstd bytes must fail decoding");
+        assert_eq!(
+            corrupt_err.current_context().kind,
+            ErrorKind::InvalidArgument,
+            "non-zstd bytes must map to InvalidArgument"
+        );
+
+        let mut with_trailing = compress(b"valid");
+        with_trailing.extend_from_slice(b"junk");
+        let trailing_err = decode_zstd(&with_trailing, 1024)
+            .expect_err("trailing non-zstd bytes must fail decoding");
+        assert_eq!(
+            trailing_err.current_context().kind,
+            ErrorKind::InvalidArgument,
+            "trailing non-zstd bytes must map to InvalidArgument"
+        );
+    }
 }

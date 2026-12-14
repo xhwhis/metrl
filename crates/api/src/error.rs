@@ -23,6 +23,8 @@ impl IntoResponse for ApiError {
         let body = Json(json!({"error": context.to_string()}));
         let status = match context.kind {
             ErrorKind::InvalidArgument | ErrorKind::Expired => StatusCode::BAD_REQUEST,
+            ErrorKind::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorKind::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Gone => StatusCode::GONE,

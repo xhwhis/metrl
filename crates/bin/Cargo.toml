@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-failpoints = ["metrl-meta/failpoints"]
+failpoints = ["metrl-meta/failpoints", "metrl-server/failpoints"]
 
 [[bin]]
 name = "metrl-server"

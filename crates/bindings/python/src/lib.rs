@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 #[pymodule]
 mod _core {
     #[pymodule_export]
-    use crate::base::Base;
+    use crate::base::{Base, LoraModule};
     #[pymodule_export]
     use crate::config::{BaseConfig, Config};
     #[pymodule_export]
@@ -24,9 +24,14 @@ mod _core {
     #[pymodule_export]
     use crate::runtime::{check_health, serve};
     #[pymodule_export]
-    use crate::sampler::{Adapter, SampleResponse, SampledSequence, SamplingParams};
+    use crate::sampler::{
+        Adapter, PromptAltTokens, SampleOptions, SampleResponse, SampledSequence, SamplingParams,
+        TopkLogprobs,
+    };
     #[pymodule_export]
     use crate::tensor::TensorData;
     #[pymodule_export]
-    use crate::trainer::{AdamParams, AdapterWeights, Datum, ForwardBackwardOutput, TrainingState};
+    use crate::trainer::{
+        AdamParams, AdapterWeights, Datum, ForwardBackwardOutput, LoraLayers, TrainingState,
+    };
 }

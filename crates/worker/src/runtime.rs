@@ -132,28 +132,13 @@ pub async fn serve<S: Sampler, T: Trainer>(
         )
         .instrument(tracing::info_span!("register")),
     );
-    // Ready while a server accepted its latest registration, so servers
-    // route to it, and until shutdown starts.
-    let system = system.merge(metrl_telemetry::ready({
-        let shutdown = shutdown.clone();
-        move || !shutdown.is_cancelled() && registered.load(Ordering::Relaxed)
-    }));
-    // Stopped only after the drain, so health checks and scrapes answer while
-    // requests finish.
     let system_stop = CancellationToken::new();
-    let system_served = tokio::spawn(
-        {
-            let stop = system_stop.clone();
-            async move {
-                if let Err(error) = axum::serve(system_listener, system)
-                    .with_graceful_shutdown(stop.cancelled_owned())
-                    .await
-                {
-                    tracing::warn!(%error, "system endpoint stopped");
-                }
-            }
-        }
-        .instrument(tracing::info_span!("system")),
+    let system_served = spawn_system(
+        system_listener,
+        system,
+        Arc::clone(&registered),
+        shutdown.clone(),
+        system_stop.clone(),
     );
     let worker = Worker {
         id: identity.id,
@@ -163,6 +148,7 @@ pub async fn serve<S: Sampler, T: Trainer>(
         object,
         downloads: Downloads::default(),
         gate,
+        active_samples: Arc::default(),
     };
     let listening = serve_grpc(listener, worker, shutdown.clone(), unregistered.clone());
     let served = tokio::select! {
@@ -180,6 +166,29 @@ pub async fn serve<S: Sampler, T: Trainer>(
     system_stop.cancel();
     system_served.await.ok();
     served
+}
+
+/// Serves the worker's system router (`/live`, `/ready`, `/metrics`) until
+/// `stop` is cancelled after the gRPC drain finishes.
+fn spawn_system(
+    listener: TcpListener, router: axum::Router, registered: Arc<AtomicBool>,
+    shutdown: CancellationToken, stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use tracing::Instrument;
+    let router = router.merge(metrl_telemetry::ready(move || {
+        !shutdown.is_cancelled() && registered.load(Ordering::Relaxed)
+    }));
+    tokio::spawn(
+        async move {
+            if let Err(error) = axum::serve(listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+            {
+                tracing::warn!(%error, "system endpoint stopped");
+            }
+        }
+        .instrument(tracing::info_span!("system")),
+    )
 }
 
 /// Serves the worker gRPC API and health service until `unregistered` cancels,
@@ -217,7 +226,11 @@ async fn serve_grpc<S: Sampler, T: Trainer>(
     tonic::transport::Server::builder()
         .trace_fn(metrl_telemetry::trace::grpc_span)
         .add_service(health_service)
-        .add_service(WorkerServiceServer::new(worker))
+        .add_service(
+            WorkerServiceServer::new(worker)
+                .max_decoding_message_size(metrl_proto::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(metrl_proto::MAX_MESSAGE_BYTES),
+        )
         .serve_with_incoming_shutdown(TcpIncoming::from(listener), stop)
         .await
         .change_context(WorkerError::failed())

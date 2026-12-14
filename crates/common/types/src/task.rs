@@ -78,8 +78,8 @@ impl Default for AdamParams {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Outcome {
-    /// The output is the object at `output_key`.
-    ForwardBackward { output_key: String },
+    /// The output is the object at `output_key`, of `size_bytes` bytes.
+    ForwardBackward { output_key: String, size_bytes: u64 },
     /// Metric values are finite, because the column is JSON.
     OptimStep { metrics: BTreeMap<String, f64> },
     /// The adapter's files are under `prefix`, and the task's checkpoint row

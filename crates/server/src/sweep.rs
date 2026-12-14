@@ -90,12 +90,20 @@ async fn round(
         .delete_expired_checkpoints()
         .await
         .change_context(DATABASE)?;
+    let sampler_clones = sweep
+        .delete_expired_sampler_clones()
+        .await
+        .change_context(DATABASE)?;
     let uploads = sweep
         .delete_expired_uploads()
         .await
         .change_context(DATABASE)?;
     let models = sweep
         .delete_ended_models(ttl)
+        .await
+        .change_context(DATABASE)?;
+    let weight_copies = sweep
+        .delete_expired_weight_copies(ttl)
         .await
         .change_context(DATABASE)?;
     let objects = objects?;
@@ -107,8 +115,10 @@ async fn round(
         retired,
         sessions,
         checkpoints,
+        sampler_clones,
         uploads,
         models,
+        weight_copies,
         objects,
         "swept"
     );

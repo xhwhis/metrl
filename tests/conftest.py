@@ -349,12 +349,25 @@ def cluster(
 
 
 def start_upload(
-    client: httpx.Client, headers: dict[str, str], base: str = "mock", rank: int = 8
+    client: httpx.Client,
+    headers: dict[str, str],
+    base: str = "mock",
+    rank: int = 8,
+    *,
+    train_mlp: bool = True,
+    train_attn: bool = True,
+    train_unembed: bool = True,
 ) -> upload_types.ExternalWeightsUploadStartResponse:
     """Starts an upload as the SDK's experimental upload method does, with its
     wire types."""
     request = upload_types.ExternalWeightsUploadStartRequest(
-        base_model=base, lora_config=types.LoraConfig(rank=rank)
+        base_model=base,
+        lora_config=types.LoraConfig(
+            rank=rank,
+            train_mlp=train_mlp,
+            train_attn=train_attn,
+            train_unembed=train_unembed,
+        ),
     )
     body = request.model_dump(mode="json", exclude_none=True)
     response = client.post("/api/v1/external_weights_upload_start", headers=headers, json=body)

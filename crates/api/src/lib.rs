@@ -4,6 +4,7 @@ mod error;
 mod external;
 mod extract;
 mod futures;
+mod rest;
 mod sampling;
 mod service;
 #[allow(

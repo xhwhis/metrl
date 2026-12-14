@@ -3,10 +3,12 @@
 //! wire format by the runtime.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use error_stack::Report;
 use metrl_proto::worker::{SampleRequest, SampleResponse};
-use metrl_types::{AdamParams, ModelId};
+use metrl_types::{AdamParams, LoraLayers, ModelId};
 
 use crate::{
     Adapter, AdapterWeights, ForwardBackward, ForwardBackwardOutput, TrainingState, WorkerError,
@@ -18,8 +20,10 @@ pub trait Sampler: Send + Sync + 'static {
     fn has_adapter(&self, key: &str) -> bool;
 
     /// Samples `request` on its base, with `adapter` applied when it is set.
+    /// `cancel` turns true when a server explicitly cancels the request; the
+    /// engine may stop generating early and return cleanly.
     fn sample(
-        &self, request: SampleRequest, adapter: Option<Adapter>,
+        &self, request: SampleRequest, adapter: Option<Adapter>, cancel: Arc<AtomicBool>,
     ) -> impl Future<Output = Result<SampleResponse, Report<WorkerError>>> + Send;
 }
 
@@ -27,7 +31,7 @@ pub trait Sampler: Send + Sync + 'static {
 pub trait Trainer: Send + Sync + 'static {
     /// Creates the model's fresh trainer state, replacing any it holds.
     fn create_model(
-        &self, model: ModelId, base_model: &str, rank: u32, seed: u64,
+        &self, model: ModelId, base_model: &str, rank: u32, seed: u64, lora_layers: LoraLayers,
     ) -> impl Future<Output = Result<(), Report<WorkerError>>> + Send;
 
     fn forward_backward(

@@ -1,9 +1,10 @@
 import math
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
-from metrl.engines.mlx import lora
+from metrl.engines.mlx import lora, loss
 from metrl.engines.mlx.model import Loaded, score
 from metrl.worker import (
     AdamParams,
@@ -12,6 +13,7 @@ from metrl.worker import (
     Context,
     Datum,
     ForwardBackwardOutput,
+    LoraLayers,
     TensorData,
     TrainingState,
 )
@@ -20,37 +22,25 @@ import mlx.core as mx
 import mlx.optimizers as optim
 from mlx.utils import tree_map
 
-# `a` and `b` of every wrapped layer, by its path.
+# `a` and `b` of every adapted layer of a model, by its path.
 type Weights = dict[str, dict[str, mx.array]]
-
-LOSS_INPUTS = {
-    "cross_entropy": ("weights",),
-    "importance_sampling": ("logprobs", "advantages"),
-}
 
 
 @dataclass(slots=True)
 class _Model:
     base: Loaded
     rank: int
+    layers: dict[str, lora.Lora]
     weights: Weights
     optimizer: optim.AdamW
     # Gradients summed since the last optimizer step.
     pending: Weights | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _Example:
-    """One datum, checked and on the device."""
-
-    tokens: mx.array
-    targets: mx.array
-    inputs: dict[str, mx.array]
-
-
 class Trainer:
-    """LoRA on the attention and MLP linears and the unembedding, trained with
-    AdamW. Supports `cross_entropy` and `importance_sampling`; each loss is a
+    """LoRA on the selected attention, MLP, and unembedding modules, trained
+    with AdamW. Supports `cross_entropy` (1-D and 2-D top-K),
+    `importance_sampling`, `ppo`, `cispo`, `dro`, and `gspo`; each loss is a
     sum over tokens, and gradients add up over `forward_backward` calls until
     `optim_step`."""
 
@@ -60,16 +50,23 @@ class Trainer:
         self._models: dict[str, _Model] = {}
 
     async def create_model(
-        self, ctx: Context, model_id: str, base_model: str, rank: int, seed: int
+        self,
+        ctx: Context,
+        model_id: str,
+        base_model: str,
+        rank: int,
+        seed: int,
+        lora_layers: LoraLayers,
     ) -> None:
         base = self._bases.get(base_model)
         if base is None:
             raise ValueError(f"this worker does not train {base_model}")
 
         def run() -> None:
+            selected = lora.selected_layers(base.layers, lora_layers)
             # As PEFT initializes: `a` uniform in ±1/√in and `b` zero, so a new
             # model scores exactly as its base.
-            keys = mx.random.split(mx.random.key(seed), len(base.layers))
+            keys = mx.random.split(mx.random.key(seed), len(selected))
             weights = {
                 path: {
                     "a": mx.random.uniform(
@@ -80,28 +77,38 @@ class Trainer:
                     ),
                     "b": mx.zeros((rank, layer.output_dims)),
                 }
-                for key, (path, layer) in zip(keys, base.layers.items(), strict=True)
+                for key, (path, layer) in zip(keys, selected.items(), strict=True)
             }
             mx.eval(weights)
-            self._models[model_id] = _Model(base, rank, weights, _optimizer())
+            self._models[model_id] = _Model(base, rank, selected, weights, _optimizer())
 
         with ctx.span("compute"):
             await self._compute.run(run)
 
     async def forward(
-        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
     ) -> ForwardBackwardOutput:
         with ctx.span("compute"):
             return await self._compute.run(
-                lambda: self._run(model_id, data, loss_fn, backward=False)
+                lambda: self._run(model_id, data, loss_fn, loss_fn_config, backward=False)
             )
 
     async def forward_backward(
-        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
     ) -> ForwardBackwardOutput:
         with ctx.span("compute"):
             return await self._compute.run(
-                lambda: self._run(model_id, data, loss_fn, backward=True)
+                lambda: self._run(model_id, data, loss_fn, loss_fn_config, backward=True)
             )
 
     async def optim_step(
@@ -174,13 +181,13 @@ class Trainer:
                     "a": [layer.input_dims, model.rank],
                     "b": [model.rank, layer.output_dims],
                 }
-                for path, layer in model.base.layers.items()
+                for path, layer in model.layers.items()
             }
             names = {f"{path}.{name}" for path, arrays in shapes.items() for name in arrays}
             # The binding builds a new dict on every read.
             tensors = state.weights
             if tensors.keys() != names:
-                raise ValueError("the state does not fit this model's base and rank")
+                raise ValueError("the state does not fit this model's base, rank, and layers")
             weights = {
                 path: {
                     name: _array(tensors[f"{path}.{name}"], "float32", shape)
@@ -204,8 +211,8 @@ class Trainer:
                 raise ValueError(f"the adapter has rank {weights.rank}, not {model.rank}")
             # The binding builds the tensors anew on every read.
             tensors = weights.tensors
-            deltas = lora.from_weights(model.base.layers, weights.rank, weights.alpha, tensors)
-            if deltas.keys() != model.base.layers.keys() or len(tensors) != 2 * len(deltas):
+            deltas = lora.from_weights(model.layers, weights.rank, weights.alpha, tensors)
+            if deltas.keys() != model.layers.keys() or len(tensors) != 2 * len(deltas):
                 raise ValueError("the adapter must adapt exactly the layers this trainer trains")
             # The trainer scales by ALPHA / rank and the adapter by alpha /
             # rank, at the same rank.
@@ -235,31 +242,57 @@ class Trainer:
             await self._compute.run(run)
 
     def _run(
-        self, model_id: str, data: list[Datum], loss_fn: str, *, backward: bool
+        self,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
+        *,
+        backward: bool,
     ) -> ForwardBackwardOutput:
-        names = LOSS_INPUTS.get(loss_fn)
-        if names is None:
-            raise ValueError(f"loss_fn {loss_fn} is not supported")
+        spec = loss.parse(loss_fn, loss_fn_config)
         model = self._models[model_id]
-        examples = [_example(model.base, d, i, loss_fn, names) for i, d in enumerate(data)]
+        examples = [loss.check_example(model.base, spec, loss_fn, d, i) for i, d in enumerate(data)]
         pending = model.pending
         outputs: list[dict[str, TensorData]] = []
         total = 0.0
+        gspo_log_ratio_sum = 0.0
+        gspo_clipped = 0
         step = mx.value_and_grad(_objective)
         for example in examples:
             if backward:
-                (loss, logprobs), gradients = step(model.weights, model, example, loss_fn)
+                (value, logprobs, log_ratio), gradients = step(model.weights, model, example, spec)
                 pending = gradients if pending is None else tree_map(mx.add, pending, gradients)
-                mx.eval(loss, logprobs, pending)
+                mx.eval(value, logprobs, log_ratio, pending)
             else:
-                loss, logprobs = _objective(model.weights, model, example, loss_fn)
-                mx.eval(loss, logprobs)
-            total += float(loss)
+                value, logprobs, log_ratio = _objective(model.weights, model, example, spec)
+                mx.eval(value, logprobs, log_ratio)
+            total += float(value)
+            if isinstance(spec, loss.Gspo):
+                lr = float(log_ratio)
+                gspo_log_ratio_sum += lr
+                seq_ratio = math.inf if lr > 709.0 else math.exp(lr)
+                if seq_ratio < spec.clip_low or seq_ratio > spec.clip_high:
+                    gspo_clipped += 1
             outputs.append(
-                {"logprobs": TensorData(bytes(memoryview(logprobs)), "float32", [logprobs.size])}
+                {
+                    "logprobs": TensorData(
+                        bytes(memoryview(logprobs)), "float32", list(logprobs.shape)
+                    )
+                }
             )
         if backward:
             model.pending = pending
+        if isinstance(spec, loss.Gspo):
+            count = len(examples)
+            return ForwardBackwardOutput(
+                outputs,
+                {
+                    "loss:sum": total,
+                    "gspo_sequence_log_ratio:mean": gspo_log_ratio_sum / count if count else 0.0,
+                    "gspo_clipped_fraction:mean": gspo_clipped / count if count else 0.0,
+                },
+            )
         return ForwardBackwardOutput(outputs, {"loss:sum": total})
 
 
@@ -320,40 +353,11 @@ def _deltas(model: _Model, weights: Weights) -> dict[str, lora.Delta]:
 
 
 def _objective(
-    weights: Weights, model: _Model, example: _Example, loss_fn: str
-) -> tuple[mx.array, mx.array]:
-    """The loss under `weights` and the target logprobs it came from."""
+    weights: Weights, model: _Model, example: loss.Example, spec: loss.Loss
+) -> tuple[mx.array, mx.array, mx.array]:
+    """The loss under `weights`, the target logprobs it came from, and the
+    GSPO sequence log-ratio (0.0 for other losses)."""
     lora.install(model.base.layers, _deltas(model, weights))
     logprobs = score(model.base.model, example.tokens, example.targets)
-    inputs = example.inputs
-    if loss_fn == "cross_entropy":
-        loss = -(inputs["weights"] * logprobs).sum()
-    else:
-        ratio = mx.exp(logprobs - inputs["logprobs"])
-        loss = -(ratio * inputs["advantages"]).sum()
-    return loss, logprobs
-
-
-def _example(
-    base: Loaded, datum: Datum, index: int, loss_fn: str, names: tuple[str, ...]
-) -> _Example:
-    tokens = datum.tokens
-    if not tokens:
-        raise ValueError(f"data[{index}]: model_input is empty")
-    base.check(tokens, f"data[{index}].model_input")
-    targets = np.frombuffer(_input(datum, index, loss_fn, "target_tokens", "int64"), np.int64)
-    base.check(targets.tolist(), f"data[{index}].target_tokens")
-    inputs = {
-        name: mx.array(np.frombuffer(_input(datum, index, loss_fn, name, "float32"), np.float32))
-        for name in names
-    }
-    return _Example(mx.array(tokens), mx.array(targets, dtype=mx.int32), inputs)
-
-
-def _input(datum: Datum, index: int, loss_fn: str, name: str, dtype: str) -> memoryview:
-    """The bytes of loss input `name`, one value per model input token."""
-    tensor = datum.loss_fn_inputs.get(name)
-    length = len(datum.tokens)
-    if tensor is None or tensor.dtype != dtype or tensor.shape != [length]:
-        raise ValueError(f"data[{index}]: {loss_fn} needs {name} as {dtype} of shape ({length},)")
-    return tensor.view()
+    value, log_ratio = loss.evaluate(spec, logprobs, example.inputs)
+    return value, logprobs, log_ratio

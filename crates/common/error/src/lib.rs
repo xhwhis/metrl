@@ -6,6 +6,12 @@
 pub enum ErrorKind {
     /// The caller sent a malformed or unsupported request (HTTP 400).
     InvalidArgument,
+    /// The request body or decompressed payload exceeds the route limit (HTTP
+    /// 413).
+    PayloadTooLarge,
+    /// The request carries an unsupported media type or Content-Encoding (HTTP
+    /// 415).
+    UnsupportedMediaType,
     /// The caller is not authenticated (HTTP 401).
     Unauthorized,
     /// The resource does not exist or belongs to another org (HTTP 404).

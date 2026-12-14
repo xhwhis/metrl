@@ -264,6 +264,35 @@ impl Store {
     }
 }
 
+/// Opens a `REPEATABLE READ` read-only transaction so multi-query reads share
+/// a single snapshot without acquiring locks.
+pub(super) async fn read_snapshot(
+    client: &mut deadpool_postgres::Object,
+) -> Result<deadpool_postgres::Transaction<'_>, Report<MetaError>> {
+    client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .change_context(MetaError::QUERY)
+}
+
+/// Trims a `limit + 1` keyset query result down to `limit` items and produces
+/// the next-page cursor when more rows exist.
+pub(super) fn trim_page<T, C>(
+    rows: &mut Vec<T>, limit: u32, cursor: impl FnOnce(&T) -> C,
+) -> Option<C> {
+    if rows.len() <= limit as usize {
+        return None;
+    }
+    rows.truncate(limit as usize);
+    let last = rows
+        .last()
+        .expect("rows exceeded limit so truncated page is non-empty");
+    Some(cursor(last))
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;

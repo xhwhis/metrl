@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Protocol
 
 from metrl._core import (
@@ -6,6 +7,7 @@ from metrl._core import (
     Context,
     Datum,
     ForwardBackwardOutput,
+    LoraLayers,
     TrainingState,
 )
 
@@ -24,18 +26,34 @@ class Trainer(Protocol):
     """
 
     async def create_model(
-        self, ctx: Context, model_id: str, base_model: str, rank: int, seed: int
+        self,
+        ctx: Context,
+        model_id: str,
+        base_model: str,
+        rank: int,
+        seed: int,
+        lora_layers: LoraLayers,
     ) -> None:
         """Creates the model's fresh LoRA state on `base_model`, replacing any it
         holds."""
         ...
 
     async def forward(
-        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
     ) -> ForwardBackwardOutput: ...
 
     async def forward_backward(
-        self, ctx: Context, model_id: str, data: list[Datum], loss_fn: str
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
     ) -> ForwardBackwardOutput:
         """Like `forward`, and accumulates gradients for the next step."""
         ...

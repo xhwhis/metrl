@@ -809,6 +809,11 @@ async fn bind(owner: &Owner, live: &mut Live, binding: &mut Binding) -> Result<S
         worker_epoch: epoch,
         base: lease.base.clone(),
         lora_rank: lease.lora_rank,
+        lora_layers: Some(worker::LoraLayers {
+            mlp: lease.lora_layers.mlp,
+            attn: lease.lora_layers.attn,
+            unembed: lease.lora_layers.unembed,
+        }),
         seed: lease.seed,
         revision: lease.base_revision.clone(),
         source,
@@ -1079,6 +1084,7 @@ fn outcome(response: worker::ExecuteResponse) -> Outcome {
         Some(execute_response::Outcome::ForwardBackward(done)) => {
             Outcome::ForwardBackward {
                 output_key: done.output_key,
+                size_bytes: done.size_bytes,
             }
         }
         Some(execute_response::Outcome::OptimStep(done)) => {

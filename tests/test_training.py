@@ -285,9 +285,9 @@ def test_training_routes(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
         rest = tinker.RestClient(base_url=cluster.url, api_key=alpha["x-api-key"])
         started = time.monotonic()
         with pytest.raises(tinker.BadRequestError, match="does not implement"):
-            rest.get_training_run(model).result()
+            rest.assign_session_project(session, "proj-1").result()
         assert time.monotonic() - started < 10, "the SDK retried a route Metrl lacks"
-        assert client.post("/api/v1/copy_weights", headers=alpha).status_code == 400
+        assert client.post("/api/v1/create_custom_loss", headers=alpha).status_code == 400
         assert client.post("/api/v1/telemetry", headers=alpha).status_code == 404
         changed_retry = body | {"lora_config": {"rank": 4, "seed": 5}}
         response = client.post("/api/v1/create_model", headers=alpha, json=changed_retry)
@@ -296,12 +296,24 @@ def test_training_routes(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
             {"base_model": "missing"},
             {"lora_config": {"rank": 65}},
             {"lora_config": {"rank": 0}},
-            {"lora_config": {"rank": 8, "train_mlp": False}},
+            {
+                "lora_config": {
+                    "rank": 8,
+                    "train_mlp": False,
+                    "train_attn": False,
+                    "train_unembed": False,
+                }
+            },
             {"optimizer_config": {"type": "dimuon"}},
         ):
             request = body | {"model_seq_id": 1} | invalid
             response = client.post("/api/v1/create_model", headers=alpha, json=request)
             assert response.status_code == 400, invalid
+        changed_layers = body | {"lora_config": {"rank": 8, "seed": 5, "train_mlp": False}}
+        assert (
+            client.post("/api/v1/create_model", headers=alpha, json=changed_layers).status_code
+            == 400
+        )
         assert result(client, alpha, created["request_id"]).json() == {
             "model_id": model,
             "type": "create_model",
@@ -354,10 +366,12 @@ def test_training_routes(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
         assert len(logprobs["logprobs"].tolist()) == 4
         assert "state_hash:unique" in result(client, alpha, step["request_id"]).json()["metrics"]
         unsupported = client.post(
-            "/api/v1/forward_backward", headers=alpha, content=forward_backward(model, 3, "ppo")
+            "/api/v1/forward_backward",
+            headers=alpha,
+            content=forward_backward(model, 3, "stable_reinforce"),
         ).json()
         assert result(client, alpha, unsupported["request_id"]).json() == {
-            "error": "loss_fn ppo is not supported",
+            "error": "loss_fn stable_reinforce is not supported",
             "category": "user",
         }
         # Longer than the base's max_context_length, or with provenance no
@@ -1567,11 +1581,13 @@ def test_trainer_engine_runtime_error_drops_dirty_state_and_cleans_failed_bind(
         # which must keep the model's state on the trainer without replaying.
         assert isinstance(outcome(client, alpha, submit(client, alpha, model, 1)), list)
         user_req = client.post(
-            "/api/v1/forward_backward", headers=alpha, content=forward_backward(model, 2, "ppo")
+            "/api/v1/forward_backward",
+            headers=alpha,
+            content=forward_backward(model, 2, "stable_reinforce"),
         )
         assert user_req.status_code == 200, user_req.text
         assert outcome(client, alpha, user_req.json()["request_id"]) == {
-            "error": "loss_fn ppo is not supported",
+            "error": "loss_fn stable_reinforce is not supported",
             "category": "user",
         }
         assert cluster.metrics(cluster.worker_metrics_url).get("metrl_trainer_models") == 1
@@ -1828,3 +1844,99 @@ def test_frozen_postgres_link_fences_marks_stale_and_recovers(
         )
         assert outcome(client, alpha, submit(client, alpha, model, 5)) == expected[4]
         assert outcome(client, alpha, submit(client, alpha, model, 6)) == expected[5]
+
+
+def test_retrieve_future_allow_metadata_only(cluster: Cluster) -> None:
+    """`retrieve_future` with `allow_metadata_only=True` returns inline for small
+    or failed training outputs, and returns `complete_metadata` with the exact
+    protobuf byte size for payloads over 64 KiB before serving the payload on
+    `allow_metadata_only=False`."""
+    alpha_key = cluster.key("alpha")
+    headers = {"x-api-key": alpha_key}
+    # 10 datums x 2000 tokens -> 20,000 float32 logprobs (~80 KiB > 64 KiB).
+    big_tokens = [i % 200 + 1 for i in range(2000)]
+    big_datum = tinker.Datum(
+        model_input=tinker.ModelInput.from_ints(big_tokens),
+        loss_fn_inputs={
+            "target_tokens": tinker.TensorData(data=big_tokens, dtype="int64"),
+            "weights": tinker.TensorData(data=[1.0] * len(big_tokens), dtype="float32"),
+        },
+    )
+    large_batch = [big_datum] * 10
+
+    def poll_raw(
+        client: httpx.Client, request_id: str, *, allow_metadata_only: bool
+    ) -> httpx.Response:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            resp = client.post(
+                "/api/v1/retrieve_future",
+                headers=headers,
+                json={"request_id": request_id, "allow_metadata_only": allow_metadata_only},
+            )
+            if resp.status_code != 408:
+                return resp
+            time.sleep(0.05)
+        pytest.fail(f"request {request_id} never finished")
+
+    with httpx.Client(base_url=cluster.url, timeout=30) as client:
+        session = client.post("/api/v1/create_session", headers=headers).json()["session_id"]
+        model = create(client, headers, session, 0)
+
+        # Small forward_backward (<= 64 KiB) returns protobuf inline even with allow_metadata_only.
+        small_req = client.post(
+            "/api/v1/forward_backward",
+            headers=headers,
+            content=forward_backward(model, 1),
+        ).json()["request_id"]
+        small_resp = poll_raw(client, small_req, allow_metadata_only=True)
+        assert small_resp.status_code == 200
+        assert small_resp.headers["content-type"] == "application/x-protobuf"
+
+        # Large forward_backward (> 64 KiB) returns complete_metadata first, then exact bytes.
+        big_req = client.post(
+            "/api/v1/forward_backward",
+            headers=headers,
+            content=forward_backward(model, 2, data=large_batch),
+        ).json()["request_id"]
+        meta_resp = poll_raw(client, big_req, allow_metadata_only=True)
+        assert meta_resp.status_code == 200
+        meta = meta_resp.json()
+        assert meta["status"] == "complete_metadata"
+        assert meta["response_payload_size"] > 64 * 1024
+
+        full_resp = poll_raw(client, big_req, allow_metadata_only=False)
+        assert full_resp.status_code == 200
+        assert full_resp.headers["content-type"] == "application/x-protobuf"
+        assert len(full_resp.content) == meta["response_payload_size"]
+        decoded = deserialize_forward_backward_output(full_resp.content)
+        assert len(decoded.loss_fn_outputs) == 10
+        assert len(decoded.loss_fn_outputs[0]["logprobs"].tolist()) == 2000
+
+        # Failed task never returns complete_metadata.
+        bad_datum = tinker.Datum(
+            model_input=tinker.ModelInput.from_ints([2, 7]),
+            loss_fn_inputs={
+                "target_tokens": tinker.TensorData(data=[300, 301], dtype="int64"),
+                "weights": tinker.TensorData(data=[1.0, 1.0], dtype="float32"),
+            },
+        )
+        fail_req = client.post(
+            "/api/v1/forward_backward",
+            headers=headers,
+            content=forward_backward(model, 3, data=[bad_datum]),
+        ).json()["request_id"]
+        fail_resp = poll_raw(client, fail_req, allow_metadata_only=True)
+        assert fail_resp.status_code == 200
+        fail_body = fail_resp.json()
+        assert "error" in fail_body and fail_body.get("status") != "complete_metadata"
+
+    # Real Tinker SDK drives the two-phase complete_metadata -> semaphore -> payload fetch.
+    async def sdk_run() -> None:
+        sdk = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        training = await sdk.create_lora_training_client(base_model="mock", rank=8, seed=5)
+        out = await training.forward_backward(large_batch, "cross_entropy")
+        assert len(out.loss_fn_outputs) == 10
+        assert len(out.loss_fn_outputs[0]["logprobs"].tolist()) == 2000
+
+    asyncio.run(sdk_run())

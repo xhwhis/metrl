@@ -2,19 +2,30 @@
 //! in memory and extend their sessions in batches, so only a heartbeat for a
 //! session a server does not hold in memory costs a write of its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use error_stack::{Report, ResultExt};
-use metrl_meta::{SessionState, Store};
+use metrl_meta::{
+    NewSession, SessionInfo, SessionSearchPage, SessionSearchQuery, SessionState, Store,
+};
 use metrl_telemetry::metric;
-use metrl_types::{OrgId, SessionId};
+use metrl_types::{FinishReason, OrgId, SessionId};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::ServerError;
 use crate::error::DATABASE;
+
+/// Metadata persisted when creating a session.
+#[derive(Clone, Debug, Default)]
+pub struct NewSessionMeta {
+    pub tags: Vec<String>,
+    pub display_name: Option<String>,
+    pub user_metadata: BTreeMap<String, String>,
+    pub sdk_version: String,
+}
 
 /// How long a session lives after its last heartbeat.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
@@ -59,11 +70,22 @@ impl Sessions {
         }
     }
 
-    pub async fn create(&self, org: &OrgId) -> Result<SessionId, Report<ServerError>> {
+    pub async fn create(
+        &self, org: &OrgId, meta: &NewSessionMeta,
+    ) -> Result<SessionId, Report<ServerError>> {
         let id = SessionId(Uuid::now_v7());
         let created = self
             .store
-            .create_session(id, org, SESSION_TTL, MAX_SESSIONS_PER_ORG)
+            .create_session(&NewSession {
+                id,
+                org,
+                ttl: SESSION_TTL,
+                max: MAX_SESSIONS_PER_ORG,
+                tags: &meta.tags,
+                display_name: meta.display_name.as_deref(),
+                user_metadata: &meta.user_metadata,
+                sdk_version: &meta.sdk_version,
+            })
             .await
             .change_context(DATABASE)?;
         created.then_some(id).ok_or_else(|| {
@@ -119,10 +141,12 @@ impl Sessions {
     /// that ended already stays so. Another server holding the session in
     /// memory answers for it as live until it forgets it, within
     /// [`FORGET_AFTER`], since sessions are not published.
-    pub async fn finish(&self, org: &OrgId, id: SessionId) -> Result<(), Report<ServerError>> {
+    pub async fn finish(
+        &self, org: &OrgId, id: SessionId, reason: Option<FinishReason>, detail: Option<&str>,
+    ) -> Result<(), Report<ServerError>> {
         let found = self
             .store
-            .finish_session(org, id)
+            .finish_session(org, id, reason, detail)
             .await
             .change_context(DATABASE)
             .attach(format!("session {}", id.0))?;
@@ -131,6 +155,37 @@ impl Sessions {
         }
         self.beats.lock().remove(&id);
         Ok(())
+    }
+
+    pub async fn list(
+        &self, org: &OrgId, limit: u32, offset: u64,
+    ) -> Result<Vec<SessionId>, Report<ServerError>> {
+        self.store
+            .list_sessions(org, limit, offset)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))
+    }
+
+    pub async fn get(
+        &self, org: &OrgId, id: SessionId,
+    ) -> Result<SessionInfo, Report<ServerError>> {
+        self.store
+            .session_info(org, id)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("session {}", id.0))?
+            .ok_or_else(|| Report::new(ServerError::not_found()))
+    }
+
+    pub async fn search(
+        &self, org: &OrgId, query: &SessionSearchQuery,
+    ) -> Result<SessionSearchPage, Report<ServerError>> {
+        self.store
+            .search_sessions(org, query)
+            .await
+            .change_context(DATABASE)
+            .attach(format!("org {}", org.0))
     }
 
     /// Extends the sessions heartbeated here since this server last extended

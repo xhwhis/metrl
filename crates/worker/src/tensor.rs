@@ -83,11 +83,19 @@ pub struct Datum {
     pub loss_fn_inputs: BTreeMap<String, Tensor>,
 }
 
+/// A value in Tinker `ForwardBackwardInput.loss_fn_config`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LossConfigValue {
+    Number(f64),
+    Text(String),
+}
+
 /// Tinker `ForwardBackwardInput`.
 #[derive(Clone, Debug)]
 pub struct ForwardBackward {
     pub data: Vec<Datum>,
     pub loss_fn: String,
+    pub loss_fn_config: BTreeMap<String, LossConfigValue>,
     /// Computes the outputs without accumulating gradients.
     pub forward_only: bool,
 }

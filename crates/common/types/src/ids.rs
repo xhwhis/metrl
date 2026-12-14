@@ -89,6 +89,14 @@ pub struct SamplerId(pub Uuid);
 #[serde(transparent)]
 pub struct RequestId(pub Uuid);
 
+impl FromStr for RequestId {
+    type Err = uuid::Error;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(id).map(Self)
+    }
+}
+
 impl RequestId {
     /// A sample's id on the server tagged `tag`, issued at `issued`; the low
     /// 42 bits of `sequence` tell apart the server's samples. The tag takes

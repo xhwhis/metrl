@@ -1,13 +1,39 @@
 //! Models as created through the API. Lease and fencing state is in
 //! [`super::lease`].
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
 
 use error_stack::{Report, ResultExt};
-use metrl_types::{Generation, Model, ModelId, OrgId, RequestId, Restore, Source, WorkerId};
+use metrl_types::{
+    CheckpointKind, Generation, Model, ModelId, OrgId, RequestId, Restore, Source, WorkerId,
+};
+use tokio_postgres::types::Json;
 
+use crate::store::CheckpointRecord;
 use crate::view::{self, Columns};
-use crate::{MetaError, Store};
+use crate::{MetaError, Store, store};
+
+/// A training run returned by `GET /training_runs` and
+/// `GET /training_runs/{model_id}`.
+#[derive(Clone, Debug)]
+pub struct TrainingRunRecord {
+    pub id: ModelId,
+    pub org: OrgId,
+    pub base: String,
+    pub lora_rank: u32,
+    pub last_request_at: SystemTime,
+    pub last_checkpoint: Option<CheckpointRecord>,
+    pub last_sampler_checkpoint: Option<CheckpointRecord>,
+    pub user_metadata: BTreeMap<String, String>,
+}
+
+/// One offset-paginated page of an org's training runs.
+#[derive(Clone, Debug)]
+pub struct TrainingRunPage {
+    pub runs: Vec<TrainingRunRecord>,
+    pub total_count: u64,
+}
 
 /// A model whose trainer state a worker holds, with the generation and binding
 /// epoch that bound it.
@@ -80,6 +106,10 @@ impl Store {
                     &source.map(|source| &source.prefix),
                     &source.map(|source| source.restore == Restore::Adapter),
                     &source.map(|source| source.restore == Restore::State { optimizer: true }),
+                    &Json(&model.user_metadata),
+                    &model.lora_layers.mlp,
+                    &model.lora_layers.attn,
+                    &model.lora_layers.unembed,
                 ],
             )
             .await
@@ -142,6 +172,53 @@ impl Store {
             .transpose()
     }
 
+    /// Returns one training run of `org` with its latest request time and
+    /// latest live named training and sampler checkpoints.
+    pub async fn training_run(
+        &self, org: &OrgId, id: ModelId,
+    ) -> Result<Option<TrainingRunRecord>, Report<MetaError>> {
+        self.client()
+            .await?
+            .query_opt(
+                include_str!("../../sql/select_training_run.sql"),
+                &[&id.to_string(), &org.0],
+            )
+            .await
+            .change_context(MetaError::QUERY)?
+            .as_ref()
+            .map(training_run_record)
+            .transpose()
+    }
+
+    /// Lists one page of `org`'s training runs, newest first, along with the
+    /// snapshot total count.
+    pub async fn list_training_runs(
+        &self, org: &OrgId, limit: u32, offset: u64,
+    ) -> Result<TrainingRunPage, Report<MetaError>> {
+        let mut client = self.client().await?;
+        let transaction = store::read_snapshot(&mut client).await?;
+        let count_row = transaction
+            .query_one(include_str!("../../sql/count_training_runs.sql"), &[&org.0])
+            .await
+            .change_context(MetaError::QUERY)?;
+        let total_count = Columns::get::<i64>(&count_row, "total")? as u64;
+        let runs = transaction
+            .query(
+                include_str!("../../sql/select_training_runs.sql"),
+                &[&org.0, &i64::from(limit), &(offset as i64)],
+            )
+            .await
+            .change_context(MetaError::QUERY)?
+            .iter()
+            .map(training_run_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction
+            .commit()
+            .await
+            .change_context(MetaError::QUERY)?;
+        Ok(TrainingRunPage { runs, total_count })
+    }
+
     /// Subset of `held` on `worker` whose trainer state is orphaned: the model
     /// was deleted, already ended, or moved to a newer generation or binding
     /// epoch whose recorded trainer is not `worker`.
@@ -191,6 +268,7 @@ fn model(row: &impl Columns) -> Result<Model, Report<MetaError>> {
         }
         _ => None,
     };
+    let Json(user_metadata): Json<BTreeMap<String, String>> = row.get("user_metadata")?;
     Ok(Model {
         id: view::model_id(row, "id")?,
         org: OrgId(row.get("org_id")?),
@@ -200,7 +278,97 @@ fn model(row: &impl Columns) -> Result<Model, Report<MetaError>> {
         arch: row.get("arch")?,
         tokenizer_id: row.get("tokenizer_id")?,
         lora_rank: row.get::<i32>("lora_rank")? as u32,
+        lora_layers: view::lora_layers(row)?,
         seed: row.get::<i64>("seed")? as u64,
         source,
+        user_metadata,
+    })
+}
+
+struct LateralColumns {
+    id: &'static str,
+    name: &'static str,
+    base: &'static str,
+    size_bytes: &'static str,
+    user_metadata: &'static str,
+    created_at: &'static str,
+    expires_at: &'static str,
+}
+
+const TRAINING_CKPT: LateralColumns = LateralColumns {
+    id: "tc_id",
+    name: "tc_name",
+    base: "tc_base",
+    size_bytes: "tc_size_bytes",
+    user_metadata: "tc_user_metadata",
+    created_at: "tc_created_at",
+    expires_at: "tc_expires_at",
+};
+
+const SAMPLER_CKPT: LateralColumns = LateralColumns {
+    id: "sc_id",
+    name: "sc_name",
+    base: "sc_base",
+    size_bytes: "sc_size_bytes",
+    user_metadata: "sc_user_metadata",
+    created_at: "sc_created_at",
+    expires_at: "sc_expires_at",
+};
+
+fn lateral_checkpoint(
+    row: &impl Columns, model: ModelId, kind: CheckpointKind, cols: &LateralColumns,
+) -> Result<Option<CheckpointRecord>, Report<MetaError>> {
+    let Some(id) = row.get(cols.id)? else {
+        return Ok(None);
+    };
+    let Some(name): Option<String> = row.get(cols.name)? else {
+        return Err(Report::new(MetaError::QUERY).attach("lateral checkpoint missing name"));
+    };
+    let Some(base): Option<String> = row.get(cols.base)? else {
+        return Err(Report::new(MetaError::QUERY).attach("lateral checkpoint missing base"));
+    };
+    let Some(size_bytes): Option<i64> = row.get(cols.size_bytes)? else {
+        return Err(Report::new(MetaError::QUERY).attach("lateral checkpoint missing size_bytes"));
+    };
+    let Some(Json(user_metadata)): Option<Json<BTreeMap<String, String>>> =
+        row.get(cols.user_metadata)?
+    else {
+        return Err(
+            Report::new(MetaError::QUERY).attach("lateral checkpoint missing user_metadata")
+        );
+    };
+    let Some(created_at): Option<SystemTime> = row.get(cols.created_at)? else {
+        return Err(Report::new(MetaError::QUERY).attach("lateral checkpoint missing created_at"));
+    };
+    Ok(Some(CheckpointRecord {
+        id: RequestId(id),
+        model,
+        kind,
+        name,
+        base,
+        size_bytes: size_bytes as u64,
+        user_metadata,
+        created_at,
+        expires_at: row.get(cols.expires_at)?,
+    }))
+}
+
+fn training_run_record(row: &impl Columns) -> Result<TrainingRunRecord, Report<MetaError>> {
+    let id = view::model_id(row, "id")?;
+    let Json(user_metadata): Json<BTreeMap<String, String>> = row.get("user_metadata")?;
+    Ok(TrainingRunRecord {
+        id,
+        org: OrgId(row.get("org_id")?),
+        base: row.get("base")?,
+        lora_rank: row.get::<i32>("lora_rank")? as u32,
+        last_request_at: row.get("last_request_at")?,
+        last_checkpoint: lateral_checkpoint(row, id, CheckpointKind::Training, &TRAINING_CKPT)?,
+        last_sampler_checkpoint: lateral_checkpoint(
+            row,
+            id,
+            CheckpointKind::Sampler,
+            &SAMPLER_CKPT,
+        )?,
+        user_metadata,
     })
 }
