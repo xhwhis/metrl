@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use super::futures::{FuturesBatch, HydrateInput, PollStep, Queues, SampleEvent};
 use super::held::{
-    Admitted, CancelOutcome, ExpiredBackup, FuturesTarget, Held, PendingGuard, SampleResult,
-    TargetSample, TargetSampleState,
+    Admitted, CancelOutcome, ExpiredBackup, FuturesTarget, Held, HeldOutcome, PendingGuard,
+    SampleResult, TargetSample, TargetSampleState,
 };
 use super::peer::{ListedTarget, MAX_WAIT, Peers};
 use crate::error::DATABASE;
@@ -546,18 +546,29 @@ impl Sampling {
                 acked
             },
             async {
-                tokio::select! {
+                let outcome = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => SampleResult::Failed {
+                    () = cancel.cancelled() => HeldOutcome::Failed {
                         category: ErrorCategory::User,
                         message: "sample cancelled".to_owned(),
                     },
                     result = run(worker, request) => result,
+                };
+                // A worker `CancelSample` returning `Code::Cancelled` can race
+                // the local token; keep user cancellation terminal instead of
+                // returning retryable 410 Gone.
+                if cancel.is_cancelled() {
+                    HeldOutcome::Failed {
+                        category: ErrorCategory::User,
+                        message: "sample cancelled".to_owned(),
+                    }
+                } else {
+                    outcome
                 }
             },
         );
         let (status, event) = match &result {
-            SampleResult::Complete(_) => {
+            HeldOutcome::Complete(_) => {
                 (
                     "complete",
                     SampleEvent::Finished {
@@ -565,9 +576,9 @@ impl Sampling {
                     },
                 )
             }
-            SampleResult::Failed { .. }
-            | SampleResult::Pending
-            | SampleResult::CompleteMetadata { .. } => ("failed", SampleEvent::Failed),
+            HeldOutcome::Failed { .. } | HeldOutcome::Gone | HeldOutcome::Pending => {
+                ("failed", SampleEvent::Failed)
+            }
         };
         metrics::histogram!(metric::SAMPLE_DURATION_SECONDS, "status" => status)
             .record(running.started.elapsed());
@@ -1211,11 +1222,11 @@ impl Sampling {
     }
 }
 
-/// Runs the sample on `worker`. Only the engine's own rejections reach the
-/// user; other failures are logged here.
-async fn run(
-    worker: Result<Live, Report<ServerError>>, mut request: SampleRequest,
-) -> SampleResult {
+/// Runs the sample on `worker`. Engine input rejections reach the user,
+/// transient worker or transport failures end as 410 Gone so the Tinker SDK
+/// retries onto a live worker, and internal engine failures return a redacted
+/// server error.
+async fn run(worker: Result<Live, Report<ServerError>>, mut request: SampleRequest) -> HeldOutcome {
     let sampled = match worker {
         Ok(mut worker) => {
             // A different process may listen at the address by now; it
@@ -1226,19 +1237,34 @@ async fn run(
         Err(report) => Err(tonic::Status::unavailable(format!("{report:?}"))),
     };
     match sampled {
-        Ok(response) => SampleResult::Complete(Box::new(response.into_inner())),
+        Ok(response) => HeldOutcome::Complete(Box::new(response.into_inner())),
         Err(status) if status.code() == tonic::Code::InvalidArgument => {
-            SampleResult::Failed {
+            HeldOutcome::Failed {
                 category: ErrorCategory::User,
                 message: status.message().to_owned(),
             }
         }
+        Err(status) if retryable_worker_error(&status) => {
+            tracing::warn!(%status, "sampling worker unavailable; marking sample gone for retry");
+            HeldOutcome::Gone
+        }
         Err(status) => {
             tracing::error!(%status, "sample failed");
-            SampleResult::Failed {
+            HeldOutcome::Failed {
                 category: ErrorCategory::Server,
                 message: "worker sampling failed".to_owned(),
             }
         }
     }
+}
+
+fn retryable_worker_error(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::Aborted
+            | tonic::Code::ResourceExhausted
+    )
 }

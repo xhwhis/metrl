@@ -377,6 +377,9 @@ impl Queue {
         let now = Instant::now();
         self.touched = now;
         self.sweep(now);
+        // Mark hydration state before `reepoch`/`push` so any event-cap
+        // eviction inside `append_event` leaves `hydrated = false`.
+        self.hydrated = input.complete;
         let mut woke = if self.needs_reepoch(input.prev_cursor) {
             self.reepoch(input.prev_cursor, &input.dropped)
         } else {
@@ -430,7 +433,6 @@ impl Queue {
                 state: CompletionState::Failed,
             });
         }
-        self.hydrated = input.complete;
         self.live_members = input.live_members;
         if woke {
             self.wake();
@@ -1080,6 +1082,10 @@ mod tests {
                 live_members: vec![member],
                 complete: true,
             },
+        );
+        assert!(
+            queues.needs_hydration(&target, 0, &[member]),
+            "evicting an unread event during hydrate must keep the queue unhydrated"
         );
         let PollStep::Ready(batch) = queues.poll(&target, 0) else {
             panic!("expected completions after re-hydration");

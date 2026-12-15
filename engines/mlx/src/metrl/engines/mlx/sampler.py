@@ -1,4 +1,5 @@
 import secrets
+from dataclasses import dataclass
 from typing import cast
 
 from metrl.engines.mlx import lora
@@ -22,10 +23,23 @@ import mlx.core as mx
 # Tinker's sentinel logprob for unscored or padded top-k entries.
 _MASK_LOGPROB = -99999.0
 
+# Prompt chunk size for KV-cache prefill so long prompts never materialize a
+# full `(prompt_len, vocab)` float32 logits tensor or quadratic attention block.
+_PREFILL_STEP_SIZE = 512
+
 # Working memory cap for chunked `mx.random.categorical` draws in
 # `prompt_alt_tokens_k` so large `(prompt_len - 1, k, vocab)` Gumbel buffers
 # never OOM.
 _ALT_BUDGET_BYTES = 64 << 20
+
+
+@dataclass(frozen=True, slots=True)
+class _Prefill:
+    last_logits: mx.array
+    prompt_logprobs: list[float | None] | None
+    topk_prompt_logprobs: TopkLogprobs | None
+    target_prompt_logprobs: list[float] | None
+    prompt_alt_tokens: PromptAltTokens | None
 
 
 class Sampler:
@@ -103,6 +117,119 @@ class Sampler:
         return await self._adapters.get(adapter, load)
 
 
+def _prefill(
+    ctx: Context,
+    base: Loaded,
+    prompt: list[int],
+    params: SamplingParams,
+    seed: int,
+    options: SampleOptions,
+    cache: list[KVCache],
+) -> _Prefill | None:
+    prompt_len = len(prompt)
+    before_len = prompt_len - 1
+    prompt_start = (
+        prompt_len - options.prompt_logprobs_last_n
+        if options.prompt_logprobs_last_n is not None
+        else 1
+    )
+    row_start = prompt_start - 1
+    topk_k = options.topk_prompt_logprobs
+    alt_k = options.prompt_alt_tokens_k
+
+    prompt_logprobs: list[float | None] | None = (
+        [None] * prompt_start if options.prompt_logprobs else None
+    )
+    topk_ids = [0] * (prompt_start * topk_k) if topk_k > 0 else []
+    topk_lps = [_MASK_LOGPROB] * (prompt_start * topk_k) if topk_k > 0 else []
+    target_values: list[float] | None = (
+        [0.0] * len(options.target_rows) if options.target_rows else None
+    )
+    targets_by_chunk: dict[int, list[tuple[int, int, int]]] = {}
+    for index, (row, tok) in enumerate(
+        zip(options.target_rows, options.target_tokens, strict=True)
+    ):
+        targets_by_chunk.setdefault(row // _PREFILL_STEP_SIZE, []).append((index, row, tok))
+    alt_tokens: list[int] = []
+    alt_logprobs: list[float] = []
+    alt_key = mx.random.key((seed ^ 0x9E3779B97F4A7C15) & ((1 << 64) - 1))
+
+    for start in range(0, before_len, _PREFILL_STEP_SIZE):
+        if ctx.is_cancelled():
+            return None
+        end = min(start + _PREFILL_STEP_SIZE, before_len)
+        chunk_targets = targets_by_chunk.get(start // _PREFILL_STEP_SIZE)
+        needs_score = (options.prompt_logprobs or topk_k > 0) and end > row_start
+        needs_logits = needs_score or chunk_targets is not None or alt_k > 0
+        chunk_input = mx.array([prompt[start:end]])
+        if not needs_logits:
+            # Discarding the logits lets MLX skip evaluating `lm_head` on this chunk.
+            base.model(chunk_input, cache=cache)
+            mx.eval([layer.state for layer in cache])
+            if end < before_len:
+                mx.clear_cache()
+            continue
+
+        raw_logits = base.model(chunk_input, cache=cache)[0]
+        if needs_score:
+            score_from = max(start, row_start)
+            scored_before = raw_logits[score_from - start :].astype(mx.float32)
+            scored_lse = mx.logsumexp(scored_before, axis=-1, keepdims=True)
+            if prompt_logprobs is not None:
+                picked = mx.take_along_axis(
+                    scored_before,
+                    mx.array(prompt[score_from + 1 : end + 1], dtype=mx.int32)[:, None],
+                    axis=-1,
+                )[:, 0]
+                prompt_logprobs.extend(cast(list[float], (picked - scored_lse[:, 0]).tolist()))
+            if topk_k > 0:
+                row_ids, row_lps = _topk_rows(scored_before, scored_lse, topk_k)
+                for r_ids, r_lps in zip(row_ids, row_lps, strict=True):
+                    topk_ids.extend(r_ids)
+                    topk_lps.extend(r_lps)
+
+        if chunk_targets is not None and target_values is not None:
+            min_row = min(row for _, row, _ in chunk_targets)
+            max_row = max(row for _, row, _ in chunk_targets)
+            slice_before = raw_logits[min_row - start : max_row - start + 1].astype(mx.float32)
+            slice_lse = mx.logsumexp(slice_before, axis=-1)
+            rel_rows = mx.array([row - min_row for _, row, _ in chunk_targets], dtype=mx.int32)
+            toks = mx.array([tok for _, _, tok in chunk_targets], dtype=mx.int32)
+            vals = cast(list[float], (slice_before[rel_rows, toks] - slice_lse[rel_rows]).tolist())
+            for (index, _, _), value in zip(chunk_targets, vals, strict=True):
+                target_values[index] = value
+
+        if alt_k > 0:
+            chunk_alt_toks, chunk_alt_lps, alt_key = _sample_prompt_alt_chunk(
+                raw_logits, alt_k, params.temperature, alt_key
+            )
+            alt_tokens.extend(chunk_alt_toks)
+            alt_logprobs.extend(chunk_alt_lps)
+
+        mx.eval([layer.state for layer in cache])
+        if end < before_len:
+            mx.clear_cache()
+
+    if ctx.is_cancelled():
+        return None
+    last_logits = base.model(mx.array([[prompt[-1]]]), cache=cache)[0].astype(mx.float32)
+    return _Prefill(
+        last_logits=last_logits,
+        prompt_logprobs=prompt_logprobs,
+        topk_prompt_logprobs=(
+            TopkLogprobs(token_ids=topk_ids, logprobs=topk_lps, k=topk_k, length=prompt_len)
+            if topk_k > 0
+            else None
+        ),
+        target_prompt_logprobs=target_values,
+        prompt_alt_tokens=(
+            PromptAltTokens(tokens=alt_tokens, logprobs=alt_logprobs, rows=before_len, k=alt_k)
+            if alt_k > 0
+            else None
+        ),
+    )
+
+
 def _sample(
     ctx: Context,
     base: Loaded,
@@ -117,60 +244,10 @@ def _sample(
     if ctx.is_cancelled():
         return SampleResponse([], None)
     cache = [KVCache() for _ in base.model.layers]
-    logits = base.model(mx.array([prompt]), cache=cache)[0].astype(mx.float32)
-    prompt_len = len(prompt)
-    before = logits[:-1]
+    prefill = _prefill(ctx, base, prompt, params, seed, options, cache)
+    if prefill is None:
+        return SampleResponse([], None)
     key = mx.random.key(seed)
-
-    prompt_logprobs: list[float | None] | None = None
-    topk_prompt: TopkLogprobs | None = None
-    prompt_start = (
-        prompt_len - options.prompt_logprobs_last_n
-        if options.prompt_logprobs_last_n is not None
-        else 1
-    )
-    row_start = prompt_start - 1
-    if options.prompt_logprobs or options.topk_prompt_logprobs > 0:
-        has_scored = prompt_len > prompt_start
-        scored_before = before[row_start:]
-        scored_lse = mx.logsumexp(scored_before, axis=-1, keepdims=True) if has_scored else None
-        if options.prompt_logprobs:
-            if has_scored and scored_lse is not None:
-                picked = mx.take_along_axis(
-                    scored_before, mx.array(prompt[prompt_start:], dtype=mx.int32)[:, None], axis=-1
-                )[:, 0]
-                scored = cast(list[float], (picked - scored_lse[:, 0]).tolist())
-                prompt_logprobs = [None] * prompt_start + scored
-            else:
-                prompt_logprobs = [None] * prompt_len
-        if options.topk_prompt_logprobs > 0:
-            k = options.topk_prompt_logprobs
-            ids = [0] * (prompt_start * k)
-            lps = [_MASK_LOGPROB] * (prompt_start * k)
-            if has_scored and scored_lse is not None:
-                row_ids, row_lps = _topk_rows(scored_before, scored_lse, k)
-                for r_ids, r_lps in zip(row_ids, row_lps, strict=True):
-                    ids.extend(r_ids)
-                    lps.extend(r_lps)
-            topk_prompt = TopkLogprobs(token_ids=ids, logprobs=lps, k=k, length=prompt_len)
-
-    target_values: list[float] | None = None
-    if options.target_rows:
-        min_row = min(options.target_rows)
-        max_row = max(options.target_rows)
-        slice_before = before[min_row : max_row + 1]
-        slice_lse = mx.logsumexp(slice_before, axis=-1)
-        rel_rows = mx.array([row - min_row for row in options.target_rows], dtype=mx.int32)
-        toks = mx.array(options.target_tokens, dtype=mx.int32)
-        target_values = cast(
-            list[float], (slice_before[rel_rows, toks] - slice_lse[rel_rows]).tolist()
-        )
-
-    prompt_alt: PromptAltTokens | None = None
-    if options.prompt_alt_tokens_k > 0:
-        prompt_alt = _sample_prompt_alt(
-            before, options.prompt_alt_tokens_k, params.temperature, seed
-        )
 
     # Every sample continues from the prompt's keys and values.
     for layer in cache:
@@ -180,7 +257,7 @@ def _sample(
             mx.repeat(values[..., :offset, :], num_samples, axis=0),
             offset,
         )
-    next_logits = mx.repeat(logits[-1:], num_samples, axis=0)
+    next_logits = mx.repeat(prefill.last_logits, num_samples, axis=0)
     tokens: list[list[int]] = [[] for _ in range(num_samples)]
     logprobs: list[list[float]] = [[] for _ in range(num_samples)]
     topk_sample_k = options.topk_sample_logprobs
@@ -244,41 +321,40 @@ def _sample(
     ]
     return SampleResponse(
         sequences,
-        prompt_logprobs,
-        topk_prompt_logprobs=topk_prompt,
-        target_prompt_logprobs=target_values,
-        prompt_alt_tokens=prompt_alt,
+        prefill.prompt_logprobs,
+        topk_prompt_logprobs=prefill.topk_prompt_logprobs,
+        target_prompt_logprobs=prefill.target_prompt_logprobs,
+        prompt_alt_tokens=prefill.prompt_alt_tokens,
     )
 
 
-def _sample_prompt_alt(
-    before: mx.array, alt_k: int, temperature: float, seed: int
-) -> PromptAltTokens:
-    """Draws `alt_k` alternative tokens per prompt position (`before`: `[P-1, V]`)
-    under temperature-scaled logits and returns their unscaled log-probabilities,
-    chunking rows and draws to stay within `_ALT_BUDGET_BYTES`."""
+def _sample_prompt_alt_chunk(
+    before: mx.array, alt_k: int, temperature: float, alt_key: mx.array
+) -> tuple[list[int], list[float], mx.array]:
+    """Draws `alt_k` alternative tokens per prompt position (`before`: `[N, V]`)
+    under temperature-scaled logits and returns their unscaled log-probabilities
+    plus the advanced PRNG key, chunking rows and draws within `_ALT_BUDGET_BYTES`."""
     rows, vocab = before.shape
     if rows == 0:
-        return PromptAltTokens(tokens=[], logprobs=[], rows=0, k=alt_k)
+        return [], [], alt_key
     if temperature == 0:
-        row_lse = mx.logsumexp(before, axis=-1, keepdims=True)
-        top_tok = mx.argmax(before, axis=-1, keepdims=True)
-        top_lp = mx.take_along_axis(before, top_tok, axis=-1) - row_lse
+        f32 = before.astype(mx.float32)
+        row_lse = mx.logsumexp(f32, axis=-1, keepdims=True)
+        top_tok = mx.argmax(f32, axis=-1, keepdims=True)
+        top_lp = mx.take_along_axis(f32, top_tok, axis=-1) - row_lse
         draws = mx.repeat(top_tok, alt_k, axis=-1)
         draw_lps = mx.repeat(top_lp, alt_k, axis=-1)
-        return PromptAltTokens(
-            tokens=cast(list[int], draws.reshape(-1).tolist()),
-            logprobs=cast(list[float], draw_lps.reshape(-1).tolist()),
-            rows=rows,
-            k=alt_k,
+        return (
+            cast(list[int], draws.reshape(-1).tolist()),
+            cast(list[float], draw_lps.reshape(-1).tolist()),
+            alt_key,
         )
-    alt_key = mx.random.key((seed ^ 0x9E3779B97F4A7C15) & ((1 << 64) - 1))
     k_chunk = max(1, min(alt_k, _ALT_BUDGET_BYTES // max(1, vocab * 4)))
     row_chunk = max(1, min(rows, _ALT_BUDGET_BYTES // max(1, k_chunk * vocab * 4)))
     alt_tokens: list[int] = []
     alt_logprobs: list[float] = []
     for row_start in range(0, rows, row_chunk):
-        chunk = before[row_start : row_start + row_chunk]
+        chunk = before[row_start : row_start + row_chunk].astype(mx.float32)
         row_lse = mx.logsumexp(chunk, axis=-1, keepdims=True)
         scaled = (chunk - mx.max(chunk, axis=-1, keepdims=True)) / temperature
         if k_chunk == alt_k:
@@ -298,7 +374,7 @@ def _sample_prompt_alt(
         mx.eval(draws, draw_lps)
         alt_tokens.extend(cast(list[int], draws.reshape(-1).tolist()))
         alt_logprobs.extend(cast(list[float], draw_lps.reshape(-1).tolist()))
-    return PromptAltTokens(tokens=alt_tokens, logprobs=alt_logprobs, rows=rows, k=alt_k)
+    return alt_tokens, alt_logprobs, alt_key
 
 
 def _topk_rows(

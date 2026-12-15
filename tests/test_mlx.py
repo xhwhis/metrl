@@ -41,28 +41,33 @@ SLOW = tinker.AdamParams(learning_rate=1e-3)
 
 
 @pytest.fixture
-def worker_config(tmp_path: Path) -> Path:
+def max_context_length() -> int | None:
+    """Optional `max_context_length` override for the MLX base."""
+    return None
+
+
+@pytest.fixture
+def worker_config(tmp_path: Path, max_context_length: int | None) -> Path:
+    lines = [
+        'grpc_addr = "127.0.0.1:7590"',
+        'system_addr = "127.0.0.1:7591"',
+        "servers = []",
+        "max_engine_calls = 4",
+        "[engine]",
+        'name = "mlx"',
+        "[object]",
+        'url = "s3://metrl"',
+        'endpoint = "http://127.0.0.1:9000"',
+        'access_key_id = "metrl"',
+        "[[bases]]",
+        f'name = "{BASE}"',
+        f'path = "{TINY}"',
+        'roles = ["trainer", "sampler"]',
+    ]
+    if max_context_length is not None:
+        lines.append(f"max_context_length = {max_context_length}")
     path = tmp_path / "worker.toml"
-    path.write_text(
-        "\n".join(
-            [
-                'grpc_addr = "127.0.0.1:7590"',
-                'system_addr = "127.0.0.1:7591"',
-                "servers = []",
-                "max_engine_calls = 4",
-                "[engine]",
-                'name = "mlx"',
-                "[object]",
-                'url = "s3://metrl"',
-                'endpoint = "http://127.0.0.1:9000"',
-                'access_key_id = "metrl"',
-                "[[bases]]",
-                f'name = "{BASE}"',
-                f'path = "{TINY}"',
-                'roles = ["trainer", "sampler"]',
-            ]
-        )
-    )
+    path.write_text("\n".join(lines))
     return path
 
 
@@ -937,6 +942,9 @@ def test_mlx_lora_layer_selection(cluster: Cluster, tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+# 1024 spans two 512-token MLX prefill chunks without hitting tiny-Qwen3's
+# 40960 `max_position_embeddings` O(L^2) CPU prefill cost on macOS CI runners.
+@pytest.mark.parametrize("max_context_length", [1024])
 def test_mlx_forward_backward_custom_and_max_tokens_none(cluster: Cluster) -> None:
     """Two-phase `forward_backward_custom` protocol descends a nonlinear
     objective with mixed-sign `dC/dlogprobs` on real MLX LoRA weights, and
@@ -1000,7 +1008,7 @@ def test_mlx_forward_backward_custom_and_max_tokens_none(cluster: Cluster) -> No
         caps = await rest.get_server_capabilities()
         base_cap = next(m for m in caps.supported_models if m.model_name == BASE)
         max_ctx = base_cap.max_context_length
-        assert max_ctx is not None and max_ctx > 16
+        assert max_ctx == 1024
 
         sampler = await client.create_sampling_client(base_model=BASE)
         prompt = tinker.ModelInput.from_ints(PROMPT)
@@ -1014,13 +1022,51 @@ def test_mlx_forward_backward_custom_and_max_tokens_none(cluster: Cluster) -> No
         assert stopped.sequences[0].tokens == greedy.sequences[0].tokens[:3]
         assert stopped.sequences[0].stop_reason == "stop"
 
-        near_full = tinker.ModelInput.from_ints(
-            [PROMPT[i % len(PROMPT)] for i in range(max_ctx - 3)]
-        )
+        near_full_tokens = [PROMPT[i % len(PROMPT)] for i in range(max_ctx - 3)]
+        near_full = tinker.ModelInput.from_ints(near_full_tokens)
         capped = await sampler.sample(
             near_full, 1, tinker.SamplingParams(max_tokens=None, temperature=0, stop=[])
         )
         assert len(capped.sequences[0].tokens) == 3
         assert capped.sequences[0].stop_reason == "length"
+
+        # Multi-chunk prefill scoring across both 512-token chunks:
+        # `prompt_logprobs_last_n=600` starts inside chunk 0 and crosses into
+        # chunk 1, while sparse `target_prompt_logprobs` hits row 1 (chunk 0)
+        # and row 600 (chunk 1) and must match `prompt_logprobs` and decode.
+        scored_rows = [1, 600]
+        rows = len(near_full_tokens) - 1
+        crow = [0] * (rows + 1)
+        for count, row in enumerate(scored_rows, start=1):
+            for pos in range(row + 1, len(crow)):
+                crow[pos] = count
+        sparse_target = tinker.TensorData(
+            data=[near_full_tokens[row + 1] for row in scored_rows],
+            dtype="int64",
+            shape=[rows, 1],
+            sparse_crow_indices=crow,
+            sparse_col_indices=[0, 0],
+        )
+        chunked = await sampler.sample(
+            near_full,
+            1,
+            tinker.SamplingParams(max_tokens=1, temperature=0, stop=[]),
+            include_prompt_logprobs=True,
+            prompt_logprobs_last_n=600,
+            topk_prompt_logprobs=2,
+            target_prompt_logprobs=sparse_target,
+        )
+        prefix_none = len(near_full_tokens) - 600
+        assert chunked.prompt_logprobs is not None
+        assert len(chunked.prompt_logprobs) == len(near_full_tokens)
+        assert all(v is None for v in chunked.prompt_logprobs[:prefix_none])
+        assert all(v is not None for v in chunked.prompt_logprobs[prefix_none:])
+        assert chunked.topk_prompt_logprobs is not None
+        assert len(chunked.topk_prompt_logprobs) == len(near_full_tokens)
+        assert chunked.target_prompt_logprobs is not None
+        assert chunked.target_prompt_logprobs.data[1] == pytest.approx(
+            chunked.prompt_logprobs[601], abs=1e-4
+        )
+        assert chunked.sequences[0].tokens == capped.sequences[0].tokens[:1]
 
     asyncio.run(run())

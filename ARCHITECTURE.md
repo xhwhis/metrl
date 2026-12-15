@@ -79,7 +79,10 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   the row every 10s for 30s, and deletes it on shutdown. A holder is gone when it has
   no live row, or when its address refuses connections or is answered by a process
   that did not issue the id, as after a crash and restart; its samples then answer 410
-  and the SDK samples again. `POST /api/v1/cancel_future` (`sample_cancel_enabled: true`)
+  and the SDK samples again. Transient sampling worker failures (worker crash, broken
+  stream, worker restart, or no live worker for the base) likewise end as 410 so the SDK
+  resubmits onto a live worker, while internal engine failures return a redacted server
+  error. `POST /api/v1/cancel_future` (`sample_cancel_enabled: true`)
   routes by sample tag through peer `CancelSample`, cancels the holder's wait (freeing
   queued worker gate places immediately), and sends cooperative `WorkerService::CancelSample`
   so an active engine exits between decode steps; it is idempotent once finished or gone,

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import os
 import subprocess
-import time
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import httpx
@@ -1046,12 +1045,8 @@ def test_copy_weights_shared_prefix_survives_source_delete_until_copy_deleted(
                 ).status_code
                 == 204
             )
+        cluster.age_objects()
         cluster.psql("backdate_retired_prefixes", age="700")
-        hour_ago = time.time() - 3600
-        for path in objects.rglob("*"):
-            with contextlib.suppress(FileNotFoundError):
-                if path.is_file():
-                    os.utime(path, (hour_ago, hour_ago))
 
         # Canary disappearing proves a full object sweep ran; shared prefix stays.
         wait_for(
@@ -1087,9 +1082,12 @@ def test_copy_weights_shared_prefix_survives_source_delete_until_copy_deleted(
             timeout=15,
         )
 
-        # Make a second copy sharing the same prefix, then expire BOTH copies
-        # simultaneously to verify `delete_expired_checkpoints` deduplicates
-        # shared prefixes without aborting on Postgres error 21000.
+        # Make two more copies sharing the same prefix: expire `copy_model` and
+        # `copy_model_2` simultaneously (verifying `delete_expired_checkpoints`
+        # deduplicates shared prefixes without Postgres error 21000), then age
+        # `retired_prefixes` to 400s (< 600s grace) and delete `copy_model_3`
+        # to verify `ON CONFLICT (prefix) DO UPDATE SET retired_at = GREATEST(...)`
+        # refreshes the grace window for the last surviving copy.
         copied_path_2 = (
             api.post(
                 "/api/v1/copy_weights",
@@ -1100,6 +1098,16 @@ def test_copy_weights_shared_prefix_survives_source_delete_until_copy_deleted(
             .json()["tinker_path"]
         )
         copy_model_2 = copied_path_2.removeprefix("tinker://").split("/", 1)[0]
+        copied_path_3 = (
+            api.post(
+                "/api/v1/copy_weights",
+                headers=alpha,
+                json={"source_path": copied_path, "destination_project_id": "proj-keep-3"},
+            )
+            .raise_for_status()
+            .json()["tinker_path"]
+        )
+        copy_model_3 = copied_path_3.removeprefix("tinker://").split("/", 1)[0]
         assert (model, "weights", keep_req) in _stored_checkpoints(objects)
 
         for target_model in (copy_model, copy_model_2):
@@ -1115,9 +1123,223 @@ def test_copy_weights_shared_prefix_survives_source_delete_until_copy_deleted(
             "sweep did not delete both simultaneously expired shared-prefix copies",
             timeout=30,
         )
-        cluster.psql("backdate_retired_prefixes", age="700")
+
+        # Age `retired_prefixes` by 400s (< 600s grace), then delete the last copy
+        # (`copy_model_3`). Without `GREATEST(..., now())`, aging another 300s would
+        # reach 700s (> 600s grace) and sweep `keep_req` alongside the orphan sentinel.
+        cluster.psql("backdate_retired_prefixes", age="400")
+        assert (
+            api.delete(
+                f"/api/v1/training_runs/{copy_model_3}/checkpoints/weights/shared", headers=alpha
+            ).status_code
+            == 204
+        )
+        orphan = objects.joinpath(
+            "orgs", "alpha", "uploads", str(uuid.uuid4()), "adapter_model.safetensors"
+        )
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"")
+        cluster.age_objects()
+        cluster.psql("backdate_retired_prefixes", age="300")
         wait_for(
-            lambda: (model, "weights", keep_req) not in _stored_checkpoints(objects),
-            "sweep kept shared checkpoint objects after all copies expired",
+            lambda: not orphan.exists(),
+            "sweep never deleted the unreferenced orphan sentinel",
             timeout=30,
         )
+        assert (model, "weights", keep_req) in _stored_checkpoints(objects), (
+            "deleting the last copy did not refresh retired_at for its shared prefix"
+        )
+
+        # Aging another 400s pushes refreshed `retired_at` to 700s (> 600s grace),
+        # so the next sweep reclaims the shared objects.
+        cluster.psql("backdate_retired_prefixes", age="400")
+        wait_for(
+            lambda: (model, "weights", keep_req) not in _stored_checkpoints(objects),
+            "sweep kept shared checkpoint objects after refreshed grace elapsed",
+            timeout=30,
+        )
+
+
+@pytest.mark.parametrize("servers", [3])
+@pytest.mark.parametrize(
+    ("local_objects", "server_env"),
+    [
+        (
+            True,
+            {
+                "METRL_SWEEP__INTERVAL": "1",
+                "METRL_SWEEP__RESULT_TTL": "15",
+                "METRL_SWEEP__GRACE": "600",
+            },
+        )
+    ],
+)
+def test_copy_weights_concurrent_idempotency_and_delete_race(cluster: Cluster) -> None:
+    """Concurrent `copy_weights` requests with the same `X-Idempotency-Key`
+    across 3 servers produce one checkpoint and identical paths; concurrent
+    `copy_weights` racing `DELETE` on the source checkpoint return only 200 or
+    404, and every winning copy remains loadable after `retired_prefixes` are
+    aged and swept."""
+    alpha_key = cluster.key("alpha")
+    alpha = {"x-api-key": alpha_key}
+    objects = cluster.object_dir
+    assert objects is not None, "the cluster keeps objects in a local directory"
+
+    with httpx.Client(base_url=cluster.url, timeout=30) as api:
+        session = api.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        model = create(api, alpha, session, 0)
+        run(api, alpha, model, range(1, 3))
+
+        idem_req = api.post(
+            "/api/v1/save_weights",
+            headers=alpha,
+            json={"model_id": model, "seq_id": 3, "path": "idem-src"},
+        ).json()["request_id"]
+        idem_out = outcome(api, alpha, idem_req)
+        assert isinstance(idem_out, dict)
+        idem_path = str(idem_out["path"])
+
+        race_sources: list[tuple[str, str, str]] = []
+        for idx in range(3):
+            name = f"race-{idx}"
+            req = api.post(
+                "/api/v1/save_weights",
+                headers=alpha,
+                json={"model_id": model, "seq_id": 4 + idx, "path": name},
+            ).json()["request_id"]
+            out = outcome(api, alpha, req)
+            assert isinstance(out, dict)
+            race_sources.append((name, req, str(out["path"])))
+
+        canary_req = api.post(
+            "/api/v1/save_weights",
+            headers=alpha,
+            json={"model_id": model, "seq_id": 7, "path": "canary"},
+        ).json()["request_id"]
+        outcome(api, alpha, canary_req)
+
+        # (a) 8 concurrent calls with one `X-Idempotency-Key` spread across all 3 servers.
+        before_copy = _stored_checkpoints(objects)
+        idem_key = f"idem-{uuid.uuid4()}"
+        idem_barrier = threading.Barrier(8)
+
+        def call_idempotent(slot: int) -> tuple[int, str]:
+            server_url = cluster.server_urls[slot % len(cluster.server_urls)]
+            with httpx.Client(base_url=server_url, timeout=30) as client:
+                idem_barrier.wait()
+                resp = client.post(
+                    "/api/v1/copy_weights",
+                    headers=alpha | {"x-idempotency-key": idem_key},
+                    json={"source_path": idem_path, "destination_project_id": "proj-idem"},
+                )
+                body = str(resp.json()["tinker_path"]) if resp.status_code == 200 else resp.text
+                return resp.status_code, body
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            idem_results = list(pool.map(call_idempotent, range(8)))
+
+        assert all(code == 200 for code, _ in idem_results), idem_results
+        idem_paths = {body for _, body in idem_results}
+        assert len(idem_paths) == 1, f"idempotent copies diverged: {idem_paths}"
+        copied_idem_path = next(iter(idem_paths))
+        copied_idem_model = copied_idem_path.removeprefix("tinker://").split("/", 1)[0]
+        assert _stored_checkpoints(objects) == before_copy
+        listed = (
+            api.get(f"/api/v1/training_runs/{copied_idem_model}/checkpoints", headers=alpha)
+            .raise_for_status()
+            .json()["checkpoints"]
+        )
+        assert len(listed) == 1
+
+        # (b) Concurrent `copy_weights` racing `DELETE` on 3 source checkpoints.
+        winners_by_req: dict[str, list[str]] = {}
+        for idx, (name, req, src_path) in enumerate(race_sources):
+            race_barrier = threading.Barrier(5)
+
+            def copy_worker(
+                slot: int,
+                src: str = src_path,
+                run_idx: int = idx,
+                barrier: threading.Barrier = race_barrier,
+            ) -> tuple[int, str]:
+                server_url = cluster.server_urls[(slot + run_idx) % len(cluster.server_urls)]
+                with httpx.Client(base_url=server_url, timeout=30) as client:
+                    barrier.wait()
+                    resp = client.post(
+                        "/api/v1/copy_weights",
+                        headers=alpha,
+                        json={
+                            "source_path": src,
+                            "destination_project_id": f"proj-race-{run_idx}-{slot}",
+                        },
+                    )
+                    body = str(resp.json()["tinker_path"]) if resp.status_code == 200 else resp.text
+                    return resp.status_code, body
+
+            def delete_worker(
+                ckpt_name: str = name,
+                run_idx: int = idx,
+                barrier: threading.Barrier = race_barrier,
+            ) -> tuple[int, str]:
+                server_url = cluster.server_urls[run_idx % len(cluster.server_urls)]
+                with httpx.Client(base_url=server_url, timeout=30) as client:
+                    barrier.wait()
+                    resp = client.delete(
+                        f"/api/v1/training_runs/{model}/checkpoints/weights/{ckpt_name}",
+                        headers=alpha,
+                    )
+                    return resp.status_code, resp.text
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                copy_futs = [pool.submit(copy_worker, slot) for slot in range(4)]
+                del_fut = pool.submit(delete_worker)
+                del_code, del_body = del_fut.result()
+                copy_outcomes = [fut.result() for fut in copy_futs]
+
+            assert del_code == 204, f"delete {name} failed: {del_code} {del_body}"
+            assert all(code in (200, 404) for code, _ in copy_outcomes), copy_outcomes
+            winners_by_req[req] = [body for code, body in copy_outcomes if code == 200]
+
+        # Delete the canary, age retired_prefixes + object mtimes past grace, and wait
+        # for a full object sweep to delete the unreferenced canary.
+        assert (
+            api.delete(
+                f"/api/v1/training_runs/{model}/checkpoints/weights/canary", headers=alpha
+            ).status_code
+            == 204
+        )
+        cluster.age_objects()
+        cluster.psql("backdate_retired_prefixes", age="700")
+
+        wait_for(
+            lambda: (model, "weights", canary_req) not in _stored_checkpoints(objects),
+            "sweep never deleted the unreferenced canary checkpoint",
+            timeout=30,
+        )
+
+        # Every checkpoint that produced >= 1 winning copy keeps its shared objects
+        # intact and every winning copy loads; any checkpoint with 0 winners is swept.
+        held_after_sweep = _stored_checkpoints(objects)
+        winning_paths: list[str] = []
+        for _, req, _ in race_sources:
+            winners = winners_by_req[req]
+            if winners:
+                assert (model, "weights", req) in held_after_sweep, (
+                    f"sweep deleted shared prefix for {req} despite {len(winners)} live copies"
+                )
+                winning_paths.extend(winners)
+            else:
+                wait_for(
+                    lambda r=req: (model, "weights", r) not in _stored_checkpoints(objects),
+                    f"sweep leaked unreferenced prefix for {req}",
+                    timeout=30,
+                )
+
+        async def verify_loads() -> None:
+            client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+            for path in [copied_idem_path, *winning_paths]:
+                loaded = await client.create_training_client_from_state(path)
+                out = await loaded.forward([datum([2, 7, 11, 13])], "cross_entropy")
+                assert out.loss_fn_outputs
+
+        asyncio.run(verify_loads())

@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import json
 import os
 import random
@@ -7,6 +6,7 @@ import re
 import string
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -139,11 +139,7 @@ def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_pa
         cluster.psql("backdate_session", session=stale)
 
         # From here every object is older than the grace period, so only rows keep them.
-        hour_ago = time.time() - 3600
-        for path in objects.rglob("*"):
-            with contextlib.suppress(FileNotFoundError):
-                if path.is_file():
-                    os.utime(path, (hour_ago, hour_ago))
+        cluster.age_objects()
         # Like the input of an insert that lost to a retry, but young.
         orphan = objects.joinpath(
             "orgs", "alpha", "tasks", swept, f"{1:020}", str(uuid.uuid4()), "input.pb"
@@ -273,11 +269,7 @@ def test_deleted_and_overwritten_checkpoints_keep_files_for_grace_period(
         overwritten = save(5, path="overwritten")
 
         # Age every object past the grace period so only Postgres rows keep them.
-        hour_ago = time.time() - 3600
-        for path in objects.rglob("*"):
-            with contextlib.suppress(FileNotFoundError):
-                if path.is_file():
-                    os.utime(path, (hour_ago, hour_ago))
+        hour_ago = cluster.age_objects()
 
         load_body = {
             "session_id": session,
@@ -1350,11 +1342,7 @@ def test_sweeps_reclaim_ended_models(cluster: Cluster) -> None:
         for sid in (s_auto, s_short, s_saved):
             cluster.psql("backdate_session", session=sid)
 
-        hour_ago = time.time() - 3600
-        for path in objects.rglob("*"):
-            with contextlib.suppress(FileNotFoundError):
-                if path.is_file():
-                    os.utime(path, (hour_ago, hour_ago))
+        cluster.age_objects()
 
         kept = {(saved, "weights", saved_req)}
         wait_for(
@@ -1630,3 +1618,121 @@ def test_lora_layer_selection_roundtrip(cluster: Cluster, tmp_path: Path) -> Non
         assert await scored(loaded_upload) == attn_lp
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("servers", [2])
+@pytest.mark.parametrize("server_env", [{"FAILPOINTS": "upload_stage_delay_ms=return(800)"}])
+def test_concurrent_finish_upload_across_servers_keeps_winner_intact(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """Two concurrent `finish_upload` calls across 2 servers stage separate
+    private prefixes while delayed; the loser discards only its unused prefix
+    without touching the winner's committed files, both return the same
+    `tinker_path`, and the resulting checkpoint loads identically."""
+    alpha_key = cluster.key("alpha")
+    headers = {"x-api-key": alpha_key}
+
+    async def flow() -> None:
+        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        rest = tinker.RestClient(base_url=cluster.url, api_key=alpha_key)
+        ours = await trained(client)
+        expected = await scored(ours)
+        exported = await ours.save_weights_external("src-race")
+        urls = (await rest.get_external_weights_urls(exported.path)).urls
+        async with httpx.AsyncClient() as storage:
+            resp = await storage.get(urls["adapter_model.safetensors"])
+            adapter = resp.raise_for_status().content
+
+        def run_race() -> str:
+            with httpx.Client(base_url=cluster.url, timeout=30) as api:
+                started = start_upload(api, headers, rank=8)
+                put_upload(started, adapter, tmp_path)
+
+            barrier = threading.Barrier(2)
+
+            def finish_on(server_url: str) -> tuple[int, str, float]:
+                with httpx.Client(base_url=server_url, timeout=30) as api:
+                    barrier.wait()
+                    t0 = time.monotonic()
+                    resp = finish_upload(api, headers, started.upload_id)
+                    elapsed = time.monotonic() - t0
+                    body = str(resp.json()["tinker_path"]) if resp.status_code == 200 else resp.text
+                    return resp.status_code, body, elapsed
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(finish_on, cluster.server_urls))
+
+            assert all(code == 200 for code, _, _ in results), results
+            # Proves `upload_stage_delay_ms=800` fired on both servers so both
+            # staged concurrently instead of the second hitting `upload_finished`.
+            assert all(elapsed >= 0.7 for _, _, elapsed in results), (
+                f"upload_stage_delay_ms failpoint did not fire on both servers: {results}"
+            )
+            paths = {path for _, path, _ in results}
+            assert len(paths) == 1, f"concurrent finish_upload returned different paths: {paths}"
+            return next(iter(paths))
+
+        uploaded_path = await asyncio.to_thread(run_race)
+        loaded = await client.create_training_client_from_state(uploaded_path)
+        assert await scored(loaded) == expected
+
+    asyncio.run(flow())
+
+
+@pytest.mark.parametrize(
+    "server_env",
+    [
+        {
+            "FAILPOINTS": (
+                "upload_fresh_ms=1*return(1000)->off;upload_stage_delay_ms=1*return(1300)->off"
+            )
+        }
+    ],
+)
+def test_finish_upload_aborts_when_staging_outlasts_freshness_window(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """When staging outlasts `UPLOAD_FRESH`, `finish_upload` discards the aged
+    staged prefix and fails with 503 instead of committing a checkpoint near
+    `sweep.grace`; a subsequent clean retry succeeds and loads faithfully."""
+    alpha_key = cluster.key("alpha")
+    headers = {"x-api-key": alpha_key}
+
+    async def flow() -> None:
+        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        rest = tinker.RestClient(base_url=cluster.url, api_key=alpha_key)
+        ours = await trained(client)
+        expected = await scored(ours)
+        exported = await ours.save_weights_external("src-fresh")
+        urls = (await rest.get_external_weights_urls(exported.path)).urls
+        async with httpx.AsyncClient() as storage:
+            resp = await storage.get(urls["adapter_model.safetensors"])
+            adapter = resp.raise_for_status().content
+
+        def run_cutoff() -> str:
+            with httpx.Client(base_url=cluster.url, timeout=30) as api:
+                started = start_upload(api, headers, rank=8)
+                put_upload(started, adapter, tmp_path)
+
+                t0 = time.monotonic()
+                stale = finish_upload(api, headers, started.upload_id)
+                stale_elapsed = time.monotonic() - t0
+                assert stale.status_code == 503, (
+                    f"expected 503 freshness cutoff, got {stale.status_code}: {stale.text}"
+                )
+                assert "freshness" in stale.text.lower(), stale.text
+                assert stale_elapsed >= 1.2, (
+                    f"upload_stage_delay_ms failpoint did not delay staging: {stale_elapsed:.2f}s"
+                )
+
+                # Second attempt has delay turned off; upload row and source file remain
+                # intact so the clean retry commits cleanly.
+                retry = finish_upload(api, headers, started.upload_id)
+                assert retry.status_code == 200, retry.text
+                return str(retry.json()["tinker_path"])
+
+        uploaded_path = await asyncio.to_thread(run_cutoff)
+        loaded = await client.create_training_client_from_state(uploaded_path)
+        assert await scored(loaded) == expected
+
+    asyncio.run(flow())

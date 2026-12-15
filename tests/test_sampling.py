@@ -1,9 +1,7 @@
 import asyncio
-import hashlib
 import signal
 import subprocess
 import time
-import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -177,7 +175,17 @@ def test_sampling_sdk_and_isolation(cluster: Cluster) -> None:
             == 400
         )
         failed = client.post("/api/v1/asample", headers=alpha, json=sample | {"seq_id": 4}).json()
-        assert outcome(failed) == {"error": "worker sampling failed", "category": "server"}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            resp = client.post(
+                "/api/v1/retrieve_future", headers=alpha, json={"request_id": failed["request_id"]}
+            )
+            if resp.status_code != 408:
+                assert resp.status_code == 410, (resp.status_code, resp.text)
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("unavailable worker left the sample pending")
 
 
 @pytest.mark.parametrize("servers", [3])
@@ -827,162 +835,6 @@ def test_sampling_logprob_extensions_and_long_generations(cluster: Cluster) -> N
         assert bad_cursor.status_code == 400, bad_cursor.text
 
 
-@pytest.mark.parametrize("servers", [3])
-def test_join_sampling_session_and_retrieve_futures_across_servers(cluster: Cluster) -> None:
-    """Cloned SamplingClients join through Postgres across three servers without
-    seq_id collisions (both base samplers and unnamed checkpoint samplers), and
-    retrieve_futures routes to the target's home server, trims on prev_cursor,
-    drops acknowledged payloads, and enforces org isolation."""
-    alpha_key, beta_key = cluster.key("alpha"), cluster.key("beta")
-    prompt = tinker.ModelInput.from_ints([2, 7, 11])
-    params = tinker.SamplingParams(max_tokens=6, seed=11)
-
-    async def run() -> tuple[str, str]:
-        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
-        base_sampler = await client.create_sampling_client(base_model="mock")
-        training = await client.create_lora_training_client(base_model="mock", rank=8)
-        ckpt_sampler = await training.save_weights_and_get_sampling_client()
-
-        base_handle = base_sampler.get_sampler_handle()
-        ckpt_handle = ckpt_sampler.get_sampler_handle()
-        base_clone_a = tinker.SamplingClient.from_sampler_handle(base_handle, api_key=alpha_key)
-        base_clone_b = tinker.SamplingClient.from_sampler_handle(base_handle, api_key=alpha_key)
-        ckpt_clone_a = tinker.SamplingClient.from_sampler_handle(ckpt_handle, api_key=alpha_key)
-        ckpt_clone_b = tinker.SamplingClient.from_sampler_handle(ckpt_handle, api_key=alpha_key)
-
-        base_results = await asyncio.gather(
-            base_sampler.sample(prompt, 1, params),
-            base_clone_a.sample(prompt, 1, params),
-            base_clone_b.sample(prompt, 1, params),
-        )
-        expected_base = base_results[0].sequences[0].tokens
-        assert all(r.sequences[0].tokens == expected_base for r in base_results)
-
-        ckpt_results = await asyncio.gather(
-            ckpt_sampler.sample(prompt, 1, params),
-            ckpt_clone_a.sample(prompt, 1, params),
-            ckpt_clone_b.sample(prompt, 1, params),
-        )
-        expected_ckpt = ckpt_results[0].sequences[0].tokens
-        assert all(r.sequences[0].tokens == expected_ckpt for r in ckpt_results)
-        return base_sampler._sampling_session_id, ckpt_sampler._sampling_session_id
-
-    base_sampler_id, ckpt_sampler_id = asyncio.run(run())
-
-    alpha, beta = {"x-api-key": alpha_key}, {"x-api-key": beta_key}
-    s0, s1, s2 = (httpx.Client(base_url=url, timeout=15) for url in cluster.server_urls)
-    with s0, s1, s2:
-        # Clones 1 and 2 were allocated by the SDK; next joins increment cleanly
-        # across different replicas for both base and checkpoint samplers.
-        j1 = s0.post(
-            "/api/v1/join_sampling_session",
-            headers=alpha,
-            json={"sampling_session_id": base_sampler_id},
-        )
-        j2 = s1.post(
-            "/api/v1/join_sampling_session",
-            headers=alpha,
-            json={"sampling_session_id": base_sampler_id},
-        )
-        assert j1.status_code == 200 and j2.status_code == 200
-        assert (j1.json()["client_counter"], j2.json()["client_counter"]) == (3, 4)
-        jc = s2.post(
-            "/api/v1/join_sampling_session",
-            headers=alpha,
-            json={"sampling_session_id": ckpt_sampler_id},
-        )
-        assert jc.status_code == 200 and jc.json()["client_counter"] == 3
-        assert (
-            s0.post(
-                "/api/v1/join_sampling_session",
-                headers=beta,
-                json={"sampling_session_id": base_sampler_id},
-            ).status_code
-            == 404
-        )
-
-        # Direct retrieve_futures across three servers: submit on s0 (clone 9),
-        # poll on s1, ack + drop on s2, verify payload dropped on s0.
-        req_id = s0.post(
-            "/api/v1/asample",
-            headers=alpha,
-            json={
-                "sampling_session_id": base_sampler_id,
-                "seq_id": 9_000_000_000,
-                "num_samples": 1,
-                "prompt": {"chunks": [{"type": "encoded_text", "tokens": [2, 7, 11]}]},
-                "sampling_params": {"max_tokens": 4, "seed": 7},
-            },
-        ).json()["request_id"]
-        target = {
-            "type": "sampling_session",
-            "sampling_session_id": base_sampler_id,
-            "cloned_sampler_id": 9,
-        }
-        assert (
-            s1.post(
-                "/api/v1/retrieve_futures",
-                headers=beta,
-                json={"target": target, "prev_cursor": 0, "timeout": 0},
-            ).status_code
-            == 404
-        )
-        polled = s1.post(
-            "/api/v1/retrieve_futures",
-            headers=alpha,
-            json={"target": target, "prev_cursor": 0, "timeout": 10},
-        )
-        assert polled.status_code == 200, polled.text
-        body = polled.json()
-        assert body["cursor"] >= 1
-        assert len(body["completions"]) == 1
-        assert body["completions"][0]["request_id"] == req_id
-        assert body["completions"][0]["state"] == "finished"
-        assert body["completions"][0]["response_payload_uncompressed_size"] > 0
-
-        # Ack cursor and report req_id retrieved: trims event and frees payload.
-        # Empty `timeout=0` polls preserve `prev_cursor` without fabricating a
-        # new epoch, and > 4096 `retrieved_request_ids` are truncated rather
-        # than rejected with 400.
-        empty_fresh = s2.post(
-            "/api/v1/retrieve_futures",
-            headers=alpha,
-            json={
-                "target": target | {"cloned_sampler_id": 99},
-                "prev_cursor": 0,
-                "timeout": 0,
-            },
-        )
-        assert empty_fresh.status_code == 200
-        assert empty_fresh.json() == {"completions": [], "cursor": 0}
-        acked = s2.post(
-            "/api/v1/retrieve_futures",
-            headers=alpha,
-            json={
-                "target": target,
-                "prev_cursor": body["cursor"],
-                "timeout": 0,
-                "retrieved_request_ids": [req_id],
-            },
-        )
-        assert acked.status_code == 200 and acked.json()["completions"] == []
-        assert acked.json()["cursor"] == body["cursor"]
-        second_empty = s1.post(
-            "/api/v1/retrieve_futures",
-            headers=alpha,
-            json={
-                "target": target,
-                "prev_cursor": body["cursor"],
-                "timeout": 0,
-                "retrieved_request_ids": [str(uuid.uuid4()) for _ in range(4100)],
-            },
-        )
-        assert second_empty.status_code == 200, second_empty.text
-        assert second_empty.json() == {"completions": [], "cursor": body["cursor"]}
-        dropped = s0.post("/api/v1/retrieve_future", headers=alpha, json={"request_id": req_id})
-        assert dropped.status_code == 404
-
-
 @pytest.mark.parametrize("servers", [2])
 @pytest.mark.parametrize("worker_extra_env", [{"METRL_MAX_ENGINE_CALLS": "1"}])
 @pytest.mark.parametrize("mock_fault", ["delay:sample:1:4,delay:sample:2:1,delay:sample:3:15"])
@@ -1249,259 +1101,6 @@ def test_cancel_future_stops_active_generation_cooperatively(cluster: Cluster) -
     asyncio.run(sdk_cancel())
 
 
-def _rank_server_indices(cluster: Cluster, org: str, sampler_id: str) -> list[int]:
-    """Matches `Peers::rank` in `crates/server/src/sampling/peer.rs`."""
-    rows = cluster.psql("servers").splitlines()
-    addr_to_idx = {env["METRL_GRPC_ADDR"]: idx for idx, env in enumerate(cluster.server_envs)}
-    sampler_bytes = uuid.UUID(sampler_id).bytes
-    ranked: list[tuple[bytes, int]] = []
-    for row in rows:
-        server_id, peer_addr = row.split("|")
-        digest = hashlib.sha256(
-            org.encode() + sampler_bytes + (0).to_bytes(8, "big") + uuid.UUID(server_id).bytes
-        ).digest()
-        ranked.append((digest, addr_to_idx[peer_addr]))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    return [idx for _, idx in ranked]
-
-
-@pytest.mark.parametrize("servers", [3])
-@pytest.mark.parametrize(
-    "mock_fault",
-    ["delay:sample:1:3,delay:sample:2:3,delay:sample:3:3,delay:sample:5:3,delay:sample:6:3"],
-)
-def test_retrieve_futures_recovers_when_holder_or_home_is_killed(cluster: Cluster) -> None:
-    """Killing a non-home holder lets the home's probe fail its sample so the
-    SDK retries, and killing the rendezvous home itself lets the backup server
-    hydrate, advance the cursor epoch, fail the dead home's sample, and
-    complete all seeded retries."""
-    alpha_key = cluster.key("alpha")
-    prompt = tinker.ModelInput.from_ints([2, 7, 11])
-    params = tinker.SamplingParams(max_tokens=8, seed=19)
-
-    async def wait_inflight(target: int, *, exact: bool = False) -> None:
-        deadline = time.monotonic() + 15.0
-        while True:
-            inflight = int(
-                cluster.metrics(cluster.worker_metrics_url).get(
-                    'metrl_engine_calls_inflight{kind="sample"}', 0
-                )
-            )
-            if (inflight == target) if exact else (inflight >= target):
-                return
-            assert time.monotonic() < deadline, (
-                f"worker sample inflight {inflight} did not reach {target}"
-            )
-            await asyncio.sleep(0.05)
-
-    async def run() -> tuple[list[list[int]], list[list[int]]]:
-        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
-        sampler = await client.create_sampling_client(base_model="mock")
-        order = _rank_server_indices(cluster, "alpha", sampler._sampling_session_id)
-        home_idx, holder_idx = order[0], order[2]
-
-        # Phase 1: kill a non-home holder (s_holder) while all 3 samples are in
-        # flight across all 3 servers. Home H1 stays alive and probes s_holder.
-        phase1_tasks = [
-            asyncio.create_task(sampler.sample(prompt, 1, params).result_async()) for _ in range(3)
-        ]
-        await wait_inflight(3)
-        cluster.servers[holder_idx].kill()
-        cluster.servers[holder_idx].wait()
-        phase1_results = await asyncio.gather(*phase1_tasks)
-        await wait_inflight(0, exact=True)
-
-        # Phase 2: kill the rendezvous home H1 itself while both samples are in
-        # flight across the 2 surviving servers. Backup H2 hydrates and fails H1's sample.
-        phase2_tasks = [
-            asyncio.create_task(sampler.sample(prompt, 1, params).result_async()) for _ in range(2)
-        ]
-        await wait_inflight(2)
-        cluster.servers[home_idx].kill()
-        cluster.servers[home_idx].wait()
-        phase2_results = await asyncio.gather(*phase2_tasks)
-        await wait_inflight(0, exact=True)
-        return (
-            [res.sequences[0].tokens for res in phase1_results],
-            [res.sequences[0].tokens for res in phase2_results],
-        )
-
-    phase1, phase2 = asyncio.run(run())
-    assert len(phase1) == 3 and len(phase2) == 2
-    assert all(len(seq) == 8 and seq == phase1[0] for seq in phase1 + phase2)
-    worker_metrics = cluster.metrics(cluster.worker_metrics_url)
-    completed = sum(
-        worker_metrics.get(
-            f'metrl_engine_call_duration_seconds_count{{kind="sample",status="{status}"}}', 0
-        )
-        for status in ("ok", "error")
-    )
-    assert completed >= 7, (
-        f"expected >= 7 worker sample calls (5 initial + 2 killed retries), got {completed}"
-    )
-
-
-@pytest.mark.parametrize("servers", [2])
-@pytest.mark.parametrize("server_env", [{"FAILPOINTS": "notify_sample_drop=return"}])
-def test_retrieve_futures_rehydrates_after_dropped_notify_sample(cluster: Cluster) -> None:
-    """When peer `NotifySample` RPCs fail transiently and leave home hydrated
-    with `remote_holders` empty, an empty non-zero `retrieve_futures` timeout
-    marks the queue unhydrated so the next poll re-hydrates from live peers and
-    delivers the finished sample."""
-    headers = {"x-api-key": cluster.key("alpha")}
-    urls = [f"http://{env['METRL_HTTP_ADDR']}" for env in cluster.server_envs]
-
-    with httpx.Client(timeout=30) as http:
-        session = http.post(f"{urls[0]}/api/v1/create_session", headers=headers).json()[
-            "session_id"
-        ]
-        sampler_id = http.post(
-            f"{urls[0]}/api/v1/create_sampling_session",
-            headers=headers,
-            json={"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"},
-        ).json()["sampling_session_id"]
-        order = _rank_server_indices(cluster, "alpha", sampler_id)
-        home_url, holder_url = urls[order[0]], urls[order[1]]
-        target = {
-            "type": "sampling_session",
-            "sampling_session_id": sampler_id,
-            "cloned_sampler_id": 0,
-        }
-        sample_body = {
-            "sampling_session_id": sampler_id,
-            "num_samples": 1,
-            "prompt": {"chunks": [{"type": "encoded_text", "tokens": [2, 7, 11]}]},
-            "sampling_params": {"max_tokens": 4, "seed": 3},
-        }
-
-        # Hydrate home with one local sample so `hydrated = true` and `remote_holders` is empty.
-        first_id = http.post(
-            f"{home_url}/api/v1/asample", headers=headers, json=sample_body | {"seq_id": 0}
-        ).json()["request_id"]
-        initial = http.post(
-            f"{home_url}/api/v1/retrieve_futures",
-            headers=headers,
-            json={"target": target, "prev_cursor": 0, "timeout": 10},
-        )
-        assert initial.status_code == 200, initial.text
-        initial_body = initial.json()
-        assert [c["request_id"] for c in initial_body["completions"]] == [first_id]
-        cursor = initial_body["cursor"]
-
-        # Submit a second sample on the non-home holder; `notify_sample_drop` drops
-        # both `Started` and `Finished` RPCs to home.
-        second_id = http.post(
-            f"{holder_url}/api/v1/asample", headers=headers, json=sample_body | {"seq_id": 1}
-        ).json()["request_id"]
-        deadline = time.monotonic() + 15.0
-        while (
-            cluster.metrics(cluster.worker_metrics_url).get(
-                'metrl_engine_call_duration_seconds_count{kind="sample",status="ok"}', 0
-            )
-            < 2
-        ):
-            assert time.monotonic() < deadline, "second sample never completed on worker"
-            time.sleep(0.05)
-
-        # First non-zero poll sees empty `remote_holders`, times out empty (proving the
-        # failpoint dropped `NotifySample`), and marks the queue unhydrated.
-        timed_out = http.post(
-            f"{home_url}/api/v1/retrieve_futures",
-            headers=headers,
-            json={"target": target, "prev_cursor": cursor, "timeout": 1},
-        )
-        assert timed_out.status_code == 200, timed_out.text
-        timed_out_body = timed_out.json()
-        assert timed_out_body["completions"] == [], (
-            "expected NotifySample failpoint to drop push notifications before timeout"
-        )
-
-        # Follow-up poll re-hydrates from the holder and delivers the completion.
-        recovered = http.post(
-            f"{home_url}/api/v1/retrieve_futures",
-            headers=headers,
-            json={"target": target, "prev_cursor": timed_out_body["cursor"], "timeout": 5},
-        )
-        assert recovered.status_code == 200, recovered.text
-        recovered_body = recovered.json()
-        assert len(recovered_body["completions"]) == 1
-        assert recovered_body["completions"][0]["request_id"] == second_id
-        assert recovered_body["completions"][0]["state"] == "finished"
-        assert recovered_body["cursor"] > timed_out_body["cursor"]
-
-
-@pytest.mark.parametrize("servers", [3])
-@pytest.mark.parametrize(
-    "mock_fault",
-    ["delay:sample:1:3,delay:sample:2:3,delay:sample:3:3"],
-)
-def test_retrieve_futures_tolerates_two_simultaneous_server_kills(cluster: Cluster) -> None:
-    """Killing both the rendezvous home and a non-home holder simultaneously
-    leaves the sole surviving RF=3 backup server able to hydrate its replicated
-    `Started` entries, fail both dead servers' samples, and let the SDK retry
-    and complete all three seeded samples."""
-    alpha_key = cluster.key("alpha")
-    prompt = tinker.ModelInput.from_ints([2, 7, 11])
-    params = tinker.SamplingParams(max_tokens=8, seed=23)
-
-    async def wait_submitted_and_inflight() -> None:
-        deadline = time.monotonic() + 15.0
-        while True:
-            inflight = int(
-                cluster.metrics(cluster.worker_metrics_url).get(
-                    'metrl_engine_calls_inflight{kind="sample"}', 0
-                )
-            )
-            admitted = sum(
-                int(
-                    cluster.metrics(url).get(
-                        'metrl_http_requests_total{kind="/api/v1/asample",status="200"}', 0
-                    )
-                )
-                for url in cluster.server_metrics_urls
-            )
-            if inflight >= 3 and admitted >= 3:
-                return
-            assert time.monotonic() < deadline, (
-                f"expected 3 admitted and inflight samples, "
-                f"got admitted={admitted} inflight={inflight}"
-            )
-            await asyncio.sleep(0.05)
-
-    async def run() -> list[list[int]]:
-        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
-        sampler = await client.create_sampling_client(base_model="mock")
-        order = _rank_server_indices(cluster, "alpha", sampler._sampling_session_id)
-        home_idx, holder_idx = order[0], order[2]
-
-        tasks = [
-            asyncio.create_task(sampler.sample(prompt, 1, params).result_async()) for _ in range(3)
-        ]
-        await wait_submitted_and_inflight()
-        # Kill home and holder together so only the third RF=3 replica survives.
-        cluster.servers[home_idx].kill()
-        cluster.servers[holder_idx].kill()
-        cluster.servers[home_idx].wait()
-        cluster.servers[holder_idx].wait()
-
-        results = await asyncio.gather(*tasks)
-        return [res.sequences[0].tokens for res in results]
-
-    sequences = asyncio.run(run())
-    assert len(sequences) == 3
-    assert all(len(seq) == 8 and seq == sequences[0] for seq in sequences)
-    worker_metrics = cluster.metrics(cluster.worker_metrics_url)
-    completed = sum(
-        worker_metrics.get(
-            f'metrl_engine_call_duration_seconds_count{{kind="sample",status="{status}"}}', 0
-        )
-        for status in ("ok", "error")
-    )
-    assert completed >= 5, (
-        f"expected >= 5 worker sample calls (3 initial + 2 kill retries), got {completed}"
-    )
-
-
 @pytest.mark.parametrize("servers", [2])
 def test_sample_retrieve_future_allow_metadata_only(cluster: Cluster) -> None:
     """Across two servers behind a balancer, `retrieve_future` with
@@ -1685,3 +1284,42 @@ def test_sampling_max_tokens_none(cluster: Cluster) -> None:
             json=base_body | {"sampling_params": {"max_tokens": 6, "seed": 5}},
         )
         assert changed.status_code == 400
+
+
+@pytest.mark.parametrize("server_env", [{"FAILPOINTS": "worker_rpc_timeout_ms=return(1500)"}])
+@pytest.mark.parametrize("mock_fault", ["delay:sample:1:4"])
+def test_slow_sample_timeout_fails_terminally_without_retrying(cluster: Cluster) -> None:
+    """A sample exceeding the worker gRPC call timeout fails terminally as a
+    server error instead of answering 410 Gone and trapping the Tinker SDK in
+    a retry loop, and subsequent fast samples continue succeeding."""
+    alpha_key = cluster.key("alpha")
+    prompt = tinker.ModelInput.from_ints([2, 7, 11])
+    params = tinker.SamplingParams(max_tokens=4, seed=31)
+
+    async def run() -> float:
+        client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        sampler = await client.create_sampling_client(base_model="mock")
+        started = time.monotonic()
+        with pytest.raises(tinker.RequestFailedError) as exc_info:
+            await sampler.sample(prompt, 1, params)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.category == tinker.types.RequestErrorCategory.Server
+        assert "worker sampling failed" in str(exc_info.value)
+
+        # No retries should have been submitted for the timed-out sample.
+        admitted = int(
+            cluster.metrics(cluster.server_metrics_urls[0]).get(
+                'metrl_http_requests_total{kind="/api/v1/asample",status="200"}', 0
+            )
+        )
+        assert admitted == 1, f"expected 1 asample (no SDK retry on timeout), got {admitted}"
+
+        # A subsequent fast sample completes normally.
+        recovered = await sampler.sample(prompt, 1, params)
+        assert len(recovered.sequences) == 1 and len(recovered.sequences[0].tokens) == 4
+        return elapsed
+
+    elapsed = asyncio.run(run())
+    assert 1.4 <= elapsed < 3.5, (
+        f"expected worker_rpc_timeout_ms=1500 to fail terminally near 1.5s, got {elapsed:.2f}s"
+    )

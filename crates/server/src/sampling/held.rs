@@ -69,7 +69,22 @@ pub enum SampleResult {
     },
 }
 
-impl SampleResult {
+/// Result held in memory for one admitted sample. Unlike [`SampleResult`], this
+/// never holds [`SampleResult::CompleteMetadata`] and distinguishes retryable
+/// worker loss ([`Self::Gone`], answered as HTTP 410 so the SDK resubmits) from
+/// terminal engine failures ([`Self::Failed`]).
+#[derive(Clone)]
+pub(super) enum HeldOutcome {
+    Pending,
+    Complete(Box<SampleResponse>),
+    Failed {
+        category: ErrorCategory,
+        message: String,
+    },
+    Gone,
+}
+
+impl HeldOutcome {
     fn pending(&self) -> bool {
         matches!(self, Self::Pending)
     }
@@ -78,7 +93,7 @@ impl SampleResult {
     /// matrices, target prompt logprobs, and prompt alternative draws.
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::Pending | Self::CompleteMetadata { .. } => 0,
+            Self::Pending | Self::Gone => 0,
             Self::Complete(response) => {
                 let sequences: usize = response
                     .sequences
@@ -116,17 +131,12 @@ impl SampleResult {
     fn target_state(&self) -> TargetSampleState {
         match self {
             Self::Pending => TargetSampleState::Pending,
-            Self::CompleteMetadata { payload_size } => {
-                TargetSampleState::Finished {
-                    payload_size: *payload_size,
-                }
-            }
             Self::Complete(_) => {
                 TargetSampleState::Finished {
                     payload_size: self.bytes() as u64,
                 }
             }
-            Self::Failed { .. } => TargetSampleState::Failed,
+            Self::Failed { .. } | Self::Gone => TargetSampleState::Failed,
         }
     }
 }
@@ -141,7 +151,7 @@ pub(super) struct ExpiredBackup {
 
 enum Lookup {
     Ready(SampleResult),
-    Pending(watch::Receiver<SampleResult>),
+    Pending(watch::Receiver<HeldOutcome>),
 }
 
 struct Sample {
@@ -153,7 +163,7 @@ struct Sample {
     /// retaining prompts in memory for `SAMPLE_TTL`.
     request_hash: [u8; 32],
     /// Changes once, when the sample finishes, which wakes its waiters.
-    result: watch::Receiver<SampleResult>,
+    result: watch::Receiver<HeldOutcome>,
     /// Cancelled by `cancel_future` to stop the spawned task and worker work.
     cancel: CancellationToken,
     /// Worker picked for this sample, used to deliver `CancelSample`.
@@ -217,11 +227,11 @@ impl State {
 /// Sends a server failure if dropped before [`Self::complete`] runs, so a
 /// panicked or aborted sample task never leaves a sample permanently pending.
 pub(super) struct PendingGuard {
-    finish: Option<watch::Sender<SampleResult>>,
+    finish: Option<watch::Sender<HeldOutcome>>,
 }
 
 impl PendingGuard {
-    pub(super) fn complete(mut self, result: SampleResult) {
+    pub(super) fn complete(mut self, result: HeldOutcome) {
         if let Some(finish) = self.finish.take() {
             finish.send_replace(result);
         }
@@ -231,7 +241,7 @@ impl PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Some(finish) = self.finish.take() {
-            finish.send_replace(SampleResult::Failed {
+            finish.send_replace(HeldOutcome::Failed {
                 category: ErrorCategory::Server,
                 message: "the sample ended without a result".to_owned(),
             });
@@ -359,7 +369,7 @@ impl Held {
             ))
             .attach(format!("{running} on this server, its share")));
         }
-        let (finish, result) = watch::channel(SampleResult::Pending);
+        let (finish, result) = watch::channel(HeldOutcome::Pending);
         let cancel = CancellationToken::new();
         state.samples.insert(
             id,
@@ -528,19 +538,32 @@ impl Held {
             Some(sample) if sample.expires <= now => Err(Report::new(ServerError::gone())),
             Some(sample) => {
                 let current = sample.result.borrow();
-                if current.pending() {
-                    Ok(Lookup::Pending(sample.result.clone()))
-                } else {
-                    let payload_size = current.bytes() as u64;
-                    if allow_metadata_only
-                        && matches!(&*current, SampleResult::Complete(_))
-                        && payload_size > metrl_config::INLINE_PAYLOAD_LIMIT
-                    {
-                        Ok(Lookup::Ready(SampleResult::CompleteMetadata {
-                            payload_size,
-                        }))
-                    } else {
-                        let ready = current.clone();
+                match &*current {
+                    HeldOutcome::Pending => Ok(Lookup::Pending(sample.result.clone())),
+                    HeldOutcome::Gone => {
+                        drop(current);
+                        sample.expires = sample.expires.min(now + READ_SAMPLE_TTL);
+                        Err(Report::new(ServerError::gone()))
+                    }
+                    HeldOutcome::Complete(response) => {
+                        let payload_size = current.bytes() as u64;
+                        if allow_metadata_only && payload_size > metrl_config::INLINE_PAYLOAD_LIMIT
+                        {
+                            Ok(Lookup::Ready(SampleResult::CompleteMetadata {
+                                payload_size,
+                            }))
+                        } else {
+                            let ready = SampleResult::Complete(response.clone());
+                            drop(current);
+                            sample.expires = sample.expires.min(now + READ_SAMPLE_TTL);
+                            Ok(Lookup::Ready(ready))
+                        }
+                    }
+                    HeldOutcome::Failed { category, message } => {
+                        let ready = SampleResult::Failed {
+                            category: *category,
+                            message: message.clone(),
+                        };
                         drop(current);
                         sample.expires = sample.expires.min(now + READ_SAMPLE_TTL);
                         Ok(Lookup::Ready(ready))
@@ -594,7 +617,7 @@ mod tests {
                 clone_id: 0,
                 seq: 0,
                 request_hash: [0; 32],
-                result: watch::channel(SampleResult::Pending).1,
+                result: watch::channel(HeldOutcome::Pending).1,
                 cancel: CancellationToken::new(),
                 worker: None,
                 expires,
@@ -670,7 +693,7 @@ mod tests {
             ..Default::default()
         };
         let expected_bytes = 80_000_u64;
-        finish.complete(SampleResult::Complete(Box::new(response)));
+        finish.complete(HeldOutcome::Complete(Box::new(response)));
         let initial_expires = held.state.lock().samples[&id].expires;
 
         let peek = held

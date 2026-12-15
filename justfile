@@ -116,3 +116,9 @@ specs:
     everystate -workers auto docs/specs/CheckpointRetention.tla
     everystate -workers auto -config docs/specs/CheckpointRetentionUpload.cfg docs/specs/CheckpointRetention.tla
     everystate -config docs/specs/CheckpointRetentionLiveness.cfg docs/specs/CheckpointRetention.tla
+    everystate -workers auto docs/specs/SamplingFutures.tla
+    everystate -workers auto -config docs/specs/SamplingFuturesProbe.cfg docs/specs/SamplingFutures.tla
+    everystate -config docs/specs/SamplingFuturesLiveness.cfg docs/specs/SamplingFutures.tla
+    everystate -config docs/specs/SamplingFuturesFlapLiveness.cfg docs/specs/SamplingFutures.tla
+    everystate -config docs/specs/SamplingFuturesDropLiveness.cfg docs/specs/SamplingFutures.tla
+    everystate -config docs/specs/SamplingFuturesEvict.cfg docs/specs/SamplingFutures.tla

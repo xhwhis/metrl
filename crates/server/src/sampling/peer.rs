@@ -111,8 +111,8 @@ impl Peers {
 
     /// Ranks live servers by rendezvous hash for `target`, descending. Every
     /// server with the same view agrees on the order without coordinating.
-    /// Keep the hash input order in sync with `rank_server_indices` in
-    /// `tests/test_sampling.py`.
+    /// Keep the hash input order in sync with `_rank_server_indices` in
+    /// `tests/test_sampling_futures.py`.
     pub(super) fn rank(&self, target: &FuturesTarget) -> Vec<Server> {
         use sha2::Digest;
         let mut servers = self.active().live;

@@ -59,6 +59,26 @@ pub struct Started {
     pub urls: SignedUrls,
 }
 
+fn upload_fresh() -> Duration {
+    // Chaos tests shorten the freshness window so staging crosses it in seconds
+    // instead of waiting minutes.
+    fail::fail_point!("upload_fresh_ms", |arg| {
+        arg.and_then(|value| value.parse().ok())
+            .map_or(metrl_config::UPLOAD_FRESH, Duration::from_millis)
+    });
+    metrl_config::UPLOAD_FRESH
+}
+
+fn upload_stage_delay() -> Option<Duration> {
+    // Chaos tests hold staged files open before `finish_upload.sql` so two
+    // callers race or one caller ages past `upload_fresh()`.
+    fail::fail_point!("upload_stage_delay_ms", |arg| {
+        arg.and_then(|value| value.parse().ok())
+            .map(Duration::from_millis)
+    });
+    None
+}
+
 /// An upload copied to its checkpoint prefix, checked, and paired with its
 /// config and manifest, ready to record.
 struct Staged {
@@ -302,9 +322,12 @@ impl Training {
             + self
                 .write_config(&prefix, &base.name, &modules, upload.lora_rank)
                 .await?;
+        if let Some(delay) = upload_stage_delay() {
+            tokio::time::sleep(delay).await;
+        }
         // Never commit a checkpoint whose staged files may have aged past
         // `sweep.grace` during slow copies or retries.
-        if started.elapsed() >= metrl_config::UPLOAD_FRESH {
+        if started.elapsed() >= upload_fresh() {
             self.discard(&prefix, &[ADAPTER_MODEL, ADAPTER_CONFIG, MANIFEST])
                 .await;
             return Err(Report::new(ServerError::unavailable(

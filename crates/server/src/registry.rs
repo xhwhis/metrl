@@ -32,6 +32,16 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// receiving traffic and blocking other bases once this lapses.
 const WORKER_TTL: Duration = Duration::from_secs(30);
 
+/// Per-RPC timeout on worker channels; overridden in chaos tests so timeout
+/// handling can be verified without sleeping 30 seconds.
+fn worker_rpc_timeout() -> Duration {
+    fail::fail_point!("worker_rpc_timeout_ms", |arg| {
+        arg.and_then(|value| value.parse().ok())
+            .map_or(Duration::from_secs(30), Duration::from_millis)
+    });
+    Duration::from_secs(30)
+}
+
 /// Registered workers, as replicated through Postgres, with a lazily opened
 /// channel to each address.
 #[derive(Clone)]
@@ -82,7 +92,7 @@ impl Workers {
                         })
                         .ok()?
                         .connect_timeout(Duration::from_secs(3))
-                        .timeout(Duration::from_secs(30))
+                        .timeout(worker_rpc_timeout())
                         .connect_lazy();
                     channels.insert(worker.addr, channel.clone());
                     channel

@@ -19,6 +19,10 @@ EXTENDS Naturals, FiniteSets, TLC
 \*     two-phase trainer Bind from `source_prefix` (`latest_auto_checkpoint` ->
 \*     object read) racing delayed first `record_auto_checkpoint` -> Bind from
 \*     `auto_checkpoints` -> end
+\*   - Zero-copy `copy_weights` (`copy_checkpoint.sql` with `FOR KEY SHARE OF c`)
+\*     cloning a live named checkpoint into a second `checkpoints` row sharing
+\*     the same prefix with independent delete/expiry and `retired_prefixes`
+\*     `ON CONFLICT` timestamp refresh
 \*   - Two-phase `create_checkpoint_sampler` (`checkpoint::by_path` -> `insert_sampler`) +
 \*     concurrent `sample` reader + session end & delayed deletion
 \*   - Checkpoint overwrite (`complete_save`), delete (`delete_named_checkpoint`), and TTL expiry
@@ -40,7 +44,8 @@ EXTENDS Naturals, FiniteSets, TLC
 \*   crates/meta/sql/delete_expired_checkpoints.sql    -> SweepPostDeletes
 \*   crates/meta/sql/delete_expired_sessions.sql       -> SweepPostDeletes
 \*   crates/meta/sql/delete_expired_uploads.sql        -> SweepPostDeletes
-\*   crates/meta/sql/delete_named_checkpoint.sql       -> DeleteCheckpoint
+\*   crates/meta/sql/delete_named_checkpoint.sql       -> DeleteCheckpoint, DeleteCopy
+\*   crates/meta/sql/copy_checkpoint.sql               -> CopyWeights
 \*   crates/meta/sql/complete_save.sql                 -> CommitOverwrite
 \*   crates/meta/sql/record_auto_checkpoint.sql        -> ModelRecordAutoCkpt
 \*   crates/meta/sql/finish_upload.sql +
@@ -54,10 +59,12 @@ CONSTANTS
     P1, P2, PA, PU, PF1, PF2,    \* model values for object prefixes
     None,                        \* model value
     EnableNamedAndSampler,       \* TRUE: model P1/P2 overwrite, delete/expire, load_weights, sampler/session
+    EnableCopy,                  \* TRUE: model zero-copy `copy_weights` sharing a named checkpoint prefix
     EnableUpload,                \* TRUE: model upload PU + 2-caller finish_upload -> external ckpt -> load_weights
     RetireOnDeleteAndOverwrite,  \* TRUE: delete/overwrite/finish_upload insert into retired_prefixes
     RetireOnExpiry,              \* TRUE: delete_expired_checkpoints & delete_expired_uploads insert into retired_prefixes
     RetireSourceOnFirstAutoCkpt, \* TRUE: record_auto_checkpoint retires models.source_prefix (refreshing retired_at)
+    RefreshRetiredOnConflict,    \* TRUE: ON CONFLICT (prefix) DO UPDATE SET retired_at = GREATEST(..., now())
     CheckStageFresh,             \* TRUE: stage_upload abandons staged prefix past UPLOAD_FRESH before finish_upload
     RetainSourceWithoutAutoCkpt, \* TRUE: select_retained_prefixes includes models.source_prefix
     RespectGrace                 \* TRUE: object sweep respects cutoff/grace before SweepSnapshot
@@ -75,6 +82,9 @@ VARIABLES
     objAged,           \* [Prefixes -> BOOLEAN] (TRUE => older than sweep.grace; FALSE when absent)
     \* Postgres tables
     ckpt,              \* [CkptPrefixes -> {"none", "live", "expired"}]
+    copyState,         \* {"none", "live", "expired"} (zero-copy `copy_weights` row)
+    copyPrefix,        \* NamedPrefixes \cup {None} (shared prefix of zero-copy clone)
+    copyDone,          \* BOOLEAN (at most one clone created per run)
     retired,           \* [Prefixes -> {"none", "fresh", "aged"}]
     \* Overwrite of named checkpoint P1 -> P2
     overwriteStaged,   \* BOOLEAN (P2 written to object store, awaiting complete_save)
@@ -110,7 +120,7 @@ VARIABLES
 
 vars == <<
     objPresent, objAged,
-    ckpt, retired,
+    ckpt, copyState, copyPrefix, copyDone, retired,
     overwriteStaged, overwriteDone,
     lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
     csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
@@ -120,14 +130,29 @@ vars == <<
 >>
 
 \* Exact SQL union of `crates/meta/sql/select_retained_prefixes.sql`.
+\* Both original checkpoints (`ckpt`) and zero-copy clones (`copyState`) live
+\* in the `checkpoints` table; the ended clone model has `worker_id IS NULL` so
+\* only its `checkpoints` row retains the shared prefix.
 RetainedPrefixes ==
     {p \in CkptPrefixes : ckpt[p] /= "none"}
+    \cup (IF copyState /= "none" /\ copyPrefix /= None THEN {copyPrefix} ELSE {})
     \cup {p \in Prefixes : retired[p] /= "none"}
     \cup (IF mAutoCkpt THEN {PA} ELSE {})
     \cup (IF RetainSourceWithoutAutoCkpt /\ mExists /\ mSource /= None /\ (~mEnded \/ mWorkerHeld) /\ ~mAutoCkpt
           THEN {mSource} ELSE {})
     \cup (IF smpExists /\ smpPrefix /= None THEN {smpPrefix} ELSE {})
     \cup (IF uState \in {"live", "expired"} THEN {PU} ELSE {})
+
+\* Whether a live checkpoint row (original or zero-copy clone) currently names `p`.
+LiveCheckpointPrefix(p) ==
+    ckpt[p] = "live" \/ (copyState = "live" /\ copyPrefix = p)
+
+\* Models `INSERT INTO retired_prefixes ... ON CONFLICT (prefix) DO UPDATE SET
+\* retired_at = GREATEST(retired_prefixes.retired_at, now())` vs buggy DO NOTHING.
+RetirePrefix(r, p) ==
+    IF r[p] = "none" \/ RefreshRetiredOnConflict
+    THEN [r EXCEPT ![p] = "fresh"]
+    ELSE r
 
 \* Whether a single-request two-phase operation is currently holding `p` between
 \* Phase 1 (`checkpoint::by_path` / `latest_auto_checkpoint` / `select_upload`)
@@ -149,6 +174,9 @@ TypeOK ==
     /\ objPresent \subseteq Prefixes
     /\ objAged \in [Prefixes -> BOOLEAN]
     /\ ckpt \in [CkptPrefixes -> {"none", "live", "expired"}]
+    /\ copyState \in {"none", "live", "expired"}
+    /\ copyPrefix \in NamedPrefixes \cup {None}
+    /\ copyDone \in BOOLEAN
     /\ retired \in [Prefixes -> {"none", "fresh", "aged"}]
     /\ overwriteStaged \in BOOLEAN
     /\ overwriteDone \in BOOLEAN
@@ -182,6 +210,9 @@ Init ==
     /\ objPresent = initObjs
     /\ objAged = [p \in Prefixes |-> p \in initObjs]
     /\ ckpt = [p \in CkptPrefixes |-> IF EnableNamedAndSampler /\ p = P1 THEN "live" ELSE "none"]
+    /\ copyState = "none"
+    /\ copyPrefix = None
+    /\ copyDone = ~EnableCopy
     /\ retired = [p \in Prefixes |-> "none"]
     /\ overwriteStaged = FALSE
     /\ overwriteDone = ~EnableNamedAndSampler
@@ -220,7 +251,7 @@ WriteOverwritePrefix ==
     /\ objPresent' = objPresent \cup {P2}
     /\ objAged' = [objAged EXCEPT ![P2] = FALSE]
     /\ UNCHANGED <<
-           ckpt, retired, overwriteDone,
+           ckpt, copyState, copyPrefix, copyDone, retired, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -237,13 +268,13 @@ CommitOverwrite ==
     /\ IF ckpt[P1] /= "none" THEN
           /\ ckpt' = [ckpt EXCEPT ![P1] = "none", ![P2] = "live"]
           /\ retired' = IF RetireOnDeleteAndOverwrite
-                        THEN [retired EXCEPT ![P1] = "fresh"]
+                        THEN RetirePrefix(retired, P1)
                         ELSE retired
        ELSE
           /\ ckpt' = [ckpt EXCEPT ![P2] = "live"]
           /\ UNCHANGED retired
     /\ UNCHANGED <<
-           objPresent, objAged,
+           objPresent, objAged, copyState, copyPrefix, copyDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -256,10 +287,10 @@ DeleteCheckpoint(p) ==
     /\ ckpt[p] = "live"
     /\ ckpt' = [ckpt EXCEPT ![p] = "none"]
     /\ retired' = IF RetireOnDeleteAndOverwrite
-                  THEN [retired EXCEPT ![p] = "fresh"]
+                  THEN RetirePrefix(retired, p)
                   ELSE retired
     /\ UNCHANGED <<
-           objPresent, objAged, overwriteStaged, overwriteDone,
+           objPresent, objAged, copyState, copyPrefix, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -272,7 +303,55 @@ ExpireCheckpoint(p) ==
     /\ ckpt[p] = "live"
     /\ ckpt' = [ckpt EXCEPT ![p] = "expired"]
     /\ UNCHANGED <<
-           objPresent, objAged, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
+           lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
+           csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
+           uState, fcMode, fcStagedAged,
+           sweepPhase, sweepEligible, sweepRetained,
+           missingReadError, discardWipedLive
+       >>
+
+\* ---- Zero-copy `copy_weights` (`copy_checkpoint.sql` with `FOR KEY SHARE OF c`) ----
+
+CopyWeights(p) ==
+    /\ EnableCopy
+    /\ ~copyDone
+    /\ copyState = "none"
+    /\ p \in NamedPrefixes
+    /\ ckpt[p] = "live"
+    /\ copyState' = "live"
+    /\ copyPrefix' = p
+    /\ copyDone' = TRUE
+    /\ UNCHANGED <<
+           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
+           csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
+           uState, fcMode, fcStagedAged,
+           sweepPhase, sweepEligible, sweepRetained,
+           missingReadError, discardWipedLive
+       >>
+
+DeleteCopy ==
+    /\ copyState = "live"
+    /\ copyState' = "none"
+    /\ copyPrefix' = None
+    /\ retired' = IF RetireOnDeleteAndOverwrite
+                  THEN RetirePrefix(retired, copyPrefix)
+                  ELSE retired
+    /\ UNCHANGED <<
+           objPresent, objAged, ckpt, copyDone, overwriteStaged, overwriteDone,
+           lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
+           csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
+           uState, fcMode, fcStagedAged,
+           sweepPhase, sweepEligible, sweepRetained,
+           missingReadError, discardWipedLive
+       >>
+
+ExpireCopy ==
+    /\ copyState = "live"
+    /\ copyState' = "expired"
+    /\ UNCHANGED <<
+           objPresent, objAged, ckpt, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -285,11 +364,11 @@ ExpireCheckpoint(p) ==
 LoadWeightsResolve(p) ==
     /\ lwPhase = "idle"
     /\ p \in CkptPrefixes
-    /\ ckpt[p] = "live"
+    /\ LiveCheckpointPrefix(p)
     /\ lwPhase' = "resolved"
     /\ lwPrefix' = p
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -308,7 +387,7 @@ LoadWeightsCreateModel ==
     /\ mEnded' = FALSE
     /\ mWorkerHeld' = FALSE
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
            sweepPhase, sweepEligible, sweepRetained,
@@ -325,7 +404,7 @@ ModelBindResolveSource ==
     /\ mBindPhase = "idle"
     /\ mBindPhase' = "reading_source"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -341,7 +420,7 @@ ModelBindReadSource ==
     /\ mBindPhase' = "idle"
     /\ mWorkerHeld' = TRUE
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mAutoCkpt, mEnded,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -361,10 +440,10 @@ ModelRecordAutoCkpt ==
     /\ objAged' = [objAged EXCEPT ![PA] = FALSE]
     /\ mAutoCkpt' = TRUE
     /\ retired' = IF RetireSourceOnFirstAutoCkpt /\ mSource /= None
-                  THEN [retired EXCEPT ![mSource] = "fresh"]
+                  THEN RetirePrefix(retired, mSource)
                   ELSE retired
     /\ UNCHANGED <<
-           ckpt, overwriteStaged, overwriteDone,
+           ckpt, copyState, copyPrefix, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -378,7 +457,7 @@ ModelBindFromAutoCkpt ==
     /\ mAutoCkpt
     /\ missingReadError' = (missingReadError \/ (PA \notin objPresent))
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -392,7 +471,7 @@ ModelEnd ==
     /\ mBindPhase = "idle"
     /\ mEnded' = TRUE
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -406,7 +485,7 @@ ModelReleaseWorker ==
     /\ mWorkerHeld
     /\ mWorkerHeld' = FALSE
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -421,11 +500,11 @@ CreateSamplerResolve(p) ==
     /\ csPhase = "idle"
     /\ sessState = "live"
     /\ p \in NamedPrefixes
-    /\ ckpt[p] = "live"
+    /\ LiveCheckpointPrefix(p)
     /\ csPhase' = "resolved"
     /\ csPrefix' = p
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -444,7 +523,7 @@ CreateSamplerInsert ==
        ELSE
           UNCHANGED <<smpExists, smpPrefix>>
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            sessState, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -460,7 +539,7 @@ SampleResolve ==
     /\ sampleReader' = "reading"
     /\ samplePrefix' = smpPrefix
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix,
            uState, fcMode, fcStagedAged,
@@ -475,7 +554,7 @@ SampleReadObject ==
     /\ sampleReader' = "idle"
     /\ samplePrefix' = None
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix,
            uState, fcMode, fcStagedAged,
@@ -488,7 +567,7 @@ EndSession ==
     /\ sessState = "live"
     /\ sessState' = "ended_fresh"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -503,7 +582,7 @@ AgeEndedSession ==
     /\ sampleReader = "idle"
     /\ sessState' = "ended_aged"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -518,7 +597,7 @@ UploadExpire ==
     /\ uState = "live"
     /\ uState' = "expired"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            fcMode, fcStagedAged,
@@ -533,7 +612,7 @@ FinishReadUpload(c) ==
     /\ uState = "live"
     /\ fcMode' = [fcMode EXCEPT ![c] = "read"]
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcStagedAged,
@@ -563,7 +642,7 @@ FinishStageCopy(c) ==
           /\ fcMode' = [fcMode EXCEPT ![c] = "done_404"]
           /\ UNCHANGED <<objPresent, objAged, fcStagedAged>>
     /\ UNCHANGED <<
-           ckpt, retired, overwriteStaged, overwriteDone,
+           ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState,
@@ -583,7 +662,7 @@ AgeStagedUpload(c) ==
     /\ fcStagedAged' = [fcStagedAged EXCEPT ![c] = TRUE]
     /\ objAged' = [objAged EXCEPT ![dst] = (dst \in objPresent)]
     /\ UNCHANGED <<
-           objPresent, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode,
@@ -606,14 +685,14 @@ FinishCommit(c) ==
           /\ uState' = "finished"
           /\ ckpt' = [ckpt EXCEPT ![dst] = "live"]
           /\ retired' = IF RetireOnDeleteAndOverwrite
-                        THEN [retired EXCEPT ![PU] = "fresh"]
+                        THEN RetirePrefix(retired, PU)
                         ELSE retired
           /\ fcMode' = [fcMode EXCEPT ![c] = "done_ok"]
        ELSE
           /\ fcMode' = [fcMode EXCEPT ![c] = "discard"]
           /\ UNCHANGED <<uState, ckpt, retired>>
     /\ UNCHANGED <<
-           objPresent, objAged, overwriteStaged, overwriteDone,
+           objPresent, objAged, copyState, copyPrefix, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            sweepPhase, sweepEligible, sweepRetained,
@@ -630,7 +709,7 @@ FinishDiscard(c) ==
     /\ objAged' = [objAged EXCEPT ![dst] = FALSE]
     /\ fcMode' = [fcMode EXCEPT ![c] = IF uState = "finished" THEN "done_ok" ELSE "done_404"]
     /\ UNCHANGED <<
-           ckpt, retired, overwriteStaged, overwriteDone,
+           ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcStagedAged,
@@ -647,7 +726,7 @@ AgeObject(p) ==
     /\ ~(\E c \in Callers : fcMode[c] = "staged" /\ CallerDst(c) = p)
     /\ objAged' = [objAged EXCEPT ![p] = TRUE]
     /\ UNCHANGED <<
-           objPresent, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -661,7 +740,7 @@ AgeRetiredPrefix(p) ==
     /\ ~InFlightResolve(p)
     /\ retired' = [retired EXCEPT ![p] = "aged"]
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -681,7 +760,7 @@ SweepPreDeletes ==
     /\ sweepRetained' = {}
     /\ sweepPhase' = "pre_deleted"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -694,7 +773,7 @@ SweepSnapshot ==
     /\ sweepRetained' = RetainedPrefixes
     /\ sweepPhase' = "snapshotted"
     /\ UNCHANGED <<
-           objPresent, objAged, ckpt, retired, overwriteStaged, overwriteDone,
+           objPresent, objAged, ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -711,7 +790,7 @@ SweepDeleteObject(p) ==
     /\ objPresent' = objPresent \ {p}
     /\ objAged' = [objAged EXCEPT ![p] = FALSE]
     /\ UNCHANGED <<
-           ckpt, retired, overwriteStaged, overwriteDone,
+           ckpt, copyState, copyPrefix, copyDone, retired, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sessState, smpExists, smpPrefix, sampleReader, samplePrefix,
            uState, fcMode, fcStagedAged,
@@ -731,19 +810,23 @@ SweepPostDeletes ==
        ELSE
           UNCHANGED <<sessState, smpExists, smpPrefix>>
     /\ LET expiredCkpts == {p \in CkptPrefixes : ckpt[p] = "expired"}
-           retireUpload == uState = "expired"
+           expiredCopy == IF copyState = "expired" THEN {copyPrefix} ELSE {}
+           retireUpload == IF uState = "expired" THEN {PU} ELSE {}
+           toRetire == expiredCkpts \cup expiredCopy \cup retireUpload
        IN
        /\ ckpt' = [p \in CkptPrefixes |-> IF p \in expiredCkpts THEN "none" ELSE ckpt[p]]
+       /\ copyState' = IF copyState = "expired" THEN "none" ELSE copyState
+       /\ copyPrefix' = IF copyState = "expired" THEN None ELSE copyPrefix
        /\ retired' = [p \in Prefixes |->
-              IF RetireOnExpiry /\ ((p \in expiredCkpts) \/ (retireUpload /\ p = PU))
-              THEN "fresh"
+              IF RetireOnExpiry /\ p \in toRetire
+              THEN IF retired[p] = "none" \/ RefreshRetiredOnConflict THEN "fresh" ELSE retired[p]
               ELSE retired[p]]
     /\ uState' = IF uState = "expired" THEN "deleted" ELSE uState
     /\ sweepPhase' = "idle"
     /\ sweepEligible' = {}
     /\ sweepRetained' = {}
     /\ UNCHANGED <<
-           objPresent, objAged, overwriteStaged, overwriteDone,
+           objPresent, objAged, copyDone, overwriteStaged, overwriteDone,
            lwPhase, lwPrefix, mExists, mSource, mBindPhase, mAutoCkpt, mEnded, mWorkerHeld,
            csPhase, csPrefix, sampleReader, samplePrefix,
            fcMode, fcStagedAged,
@@ -755,6 +838,9 @@ Next ==
     \/ CommitOverwrite
     \/ \E p \in CkptPrefixes : DeleteCheckpoint(p)
     \/ \E p \in CkptPrefixes : ExpireCheckpoint(p)
+    \/ \E p \in NamedPrefixes : CopyWeights(p)
+    \/ DeleteCopy
+    \/ ExpireCopy
     \/ \E p \in CkptPrefixes : LoadWeightsResolve(p)
     \/ LoadWeightsCreateModel
     \/ ModelBindResolveSource
@@ -791,6 +877,7 @@ Spec == Init /\ [][Next]_vars
 \* backing object present in the object store.
 LiveRowsBackedByObjects ==
     /\ \A p \in CkptPrefixes : ckpt[p] = "live" => p \in objPresent
+    /\ (copyState = "live") => copyPrefix \in objPresent
     /\ (mExists /\ (~mEnded \/ mWorkerHeld) /\ ~mAutoCkpt) => mSource \in objPresent
     /\ mAutoCkpt => PA \in objPresent
     /\ smpExists => smpPrefix \in objPresent
@@ -818,6 +905,9 @@ InitReclaim ==
     /\ objPresent = {P1, P2, PA, PU, PF1, PF2}
     /\ objAged = [p \in Prefixes |-> p \in {P1, PU, PF1}]
     /\ ckpt = [p \in CkptPrefixes |-> IF p \in {P1, PF1} THEN "expired" ELSE "none"]
+    /\ copyState = "expired"
+    /\ copyPrefix = P1
+    /\ copyDone = TRUE
     /\ uState \in {"expired", "finished"}
     /\ retired = [p \in Prefixes |->
            IF p = P2 \/ (uState = "finished" /\ p = PU) THEN "fresh" ELSE "none"]
@@ -871,6 +961,7 @@ SpecReclaim == InitReclaim /\ [][NextReclaim]_vars /\ FairnessReclaim
 AllReclaimed ==
     /\ objPresent = {}
     /\ \A p \in CkptPrefixes : ckpt[p] = "none"
+    /\ copyState = "none"
     /\ \A p \in Prefixes : retired[p] = "none"
     /\ ~mAutoCkpt
     /\ ~smpExists

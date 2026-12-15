@@ -27,7 +27,8 @@ a minute on a multi-core machine.
 | `FencingAndEnd.tla` (`FencingAndEndLiveness.cfg`, `FencingAndEndSameGenSwitch.cfg`) | 0004 | Same | 2 servers, 2 workers, `MaxGen = 2`, `MaxSeq = 1` | Liveness: once the session ends, `ended_at` is set, `worker_id` clears, no pending tasks remain, and every worker drops the model; when one generation switches from `w1` to `w2`, `w2` is not wiped while unrecorded and `w1` drops its orphaned state without bumping generation or ending the model |
 | `RecoveryAndSweep.tla` (`RecoveryAndSweep.cfg`, `RecoveryAndSweepUpload.cfg`, `RecoveryAndSweepTaskUpload.cfg`, `RecoveryAndSweepTrim.cfg`, `RecoveryAndSweepNoop.cfg`) | 0005 | `crates/server/src/model/dispatch.rs`, `crates/worker/src/training.rs`, `crates/meta/sql/{record_worker,record_auto_checkpoint,delete_expired_tasks,select_retained_prefixes}.sql`, `crates/server/src/sweep.rs` | 2 servers, 2 workers, `MaxGen = 2`, `MaxEpoch = 2`; 2 steps with worker partition, 2 steps with split 2-file auto-ckpt upload + aging, 2 tasks (`StepSave`) with split 2-file task upload + commit & cross-gen `Sent::Kept` aging, or 3 steps (`AllSteps` / `StepNoopStep`) exercising 3rd-checkpoint trim and skipped replay | Engine history equals canonical committed log on every commit and auto checkpoint, kept response never missing, replay never stuck on a swept task, no outcome overwrite, auto checkpoints and committed save task outputs backed by both files even across object-store/DB outages past `sweep.grace` |
 | `GapAndFailMissing.tla` (`GapAndFailMissing.cfg`, `GapAndFailMissingLive.cfg`) | 0005 | `crates/meta/sql/{insert_task,fail_missing_task,complete_task,delete_expired_tasks}.sql`, `crates/scheduler/src/model/schedule.rs`, `crates/server/src/model/dispatch.rs`, `crates/meta/src/view.rs` | 2 servers, `MaxGen = 2`, `MaxSeq = 3` (safety); 1 server, `MaxSeq = 2` (liveness) | Applied seqs are settled, missing placeholders never overwrite real tasks, current owner never dispatches an absent task; liveness: `applied` advances past a gap whether or not the missing seq arrives late |
-| `CheckpointRetention.tla` (`CheckpointRetention.cfg`, `CheckpointRetentionUpload.cfg`, `CheckpointRetentionLiveness.cfg`) | 0008, 0014 | `crates/server/src/{sweep,training,external}.rs`, `crates/server/src/model/dispatch.rs`, `crates/server/src/sampling/service.rs`, `crates/meta/sql/{select_retained_prefixes,delete_retired_prefixes,delete_ended_auto_checkpoints,delete_expired_checkpoints,delete_expired_sessions,delete_expired_uploads,delete_named_checkpoint,complete_save,record_auto_checkpoint,finish_upload}.sql` | 6 prefixes covering all 6 `select_retained_prefixes.sql` arms, two-phase `load_weights`, two-phase `Bind` from `source_prefix` racing first `record_auto_checkpoint`, two-phase `create_checkpoint_sampler`, `sample` reader, overwrite/delete/expire, 2-caller `finish_upload` with `UPLOAD_FRESH` staging aging, 4-phase `sweep::round` | Every live checkpoint, model `source_prefix`, auto checkpoint, sampler, and live upload stays backed by objects; no reader, Bind, or `finish_upload` hits a missing object; losing `finish_upload` `discard` never wipes a live prefix; at most one upload winner; liveness: all unreferenced objects and rows are eventually reclaimed |
+| `CheckpointRetention.tla` (`CheckpointRetention.cfg`, `CheckpointRetentionUpload.cfg`, `CheckpointRetentionLiveness.cfg`) | 0008, 0014 | `crates/server/src/{sweep,training,external}.rs`, `crates/server/src/model/dispatch.rs`, `crates/server/src/sampling/service.rs`, `crates/meta/sql/{select_retained_prefixes,delete_retired_prefixes,delete_ended_auto_checkpoints,delete_expired_checkpoints,delete_expired_sessions,delete_expired_uploads,delete_named_checkpoint,copy_checkpoint,complete_save,record_auto_checkpoint,finish_upload}.sql` | 6 prefixes covering all 6 `select_retained_prefixes.sql` arms, zero-copy `copy_weights` shared-prefix clone (`FOR KEY SHARE OF c`) with independent delete/expiry and `retired_prefixes` conflict refresh, two-phase `load_weights`, two-phase `Bind` from `source_prefix` racing first `record_auto_checkpoint`, two-phase `create_checkpoint_sampler`, `sample` reader, overwrite/delete/expire, 2-caller `finish_upload` with `UPLOAD_FRESH` staging aging, 4-phase `sweep::round` | Every live checkpoint (including zero-copy clones), model `source_prefix`, auto checkpoint, sampler, and live upload stays backed by objects; no reader, Bind, or `finish_upload` hits a missing object; losing `finish_upload` `discard` never wipes a live prefix; at most one upload winner; liveness: all unreferenced objects and rows are eventually reclaimed |
+| `SamplingFutures.tla` (`SamplingFutures.cfg`, `SamplingFuturesProbe.cfg`, `SamplingFuturesLiveness.cfg`, `SamplingFuturesFlapLiveness.cfg`, `SamplingFuturesDropLiveness.cfg`, `SamplingFuturesEvict.cfg`) | — | `crates/server/src/sampling/{futures,service,held,peer}.rs` | 3 servers (rank `1 > 2 > 3`, tags `3, 2, 1`), RF 3 (`StartedReplicas = 2`), up to 2 crashes (`f = 2`), bounded `A -> B -> A` flaps (`MaxFlaps = 1..2`), `MaxEpoch = 1..2`, `MaxSeq = 1..2`, transient `NotifySample` drops, async remote holder probe with 2 samples, `observe()` expiry backup drops, and unread queue eviction (`MaxEvents = 1`) | Monotonic owner-tagged cursors across flaps and `MAX_EPOCH` saturation (including smaller-tag failover), live holders never false-failed by async probes, no spurious `Failed` after acked `Finished`, no zombie `in_flight` after `DropSamples`; liveness: every sample whose `Started` replication completed eventually delivers `Finished` or `Failed` across up to 2 simultaneous server kills, routing flaps, transient `NotifySample` drops, and unread queue eviction |
 
 ## Assumptions and known boundaries
 
@@ -55,6 +56,18 @@ a minute on a multi-core machine.
   files only if engine serialization is non-deterministic across workers).
   `RecoveryAndSweepUpload.cfg` and `RecoveryAndSweepTaskUpload.cfg` set
   `AllowPartition = FALSE`.
+- **Sampling `retrieve_futures` bounds**: `SamplingFutures.tla` checks `f = 2`
+  simultaneous crash survival (`SamplingFuturesLiveness.cfg`, and with `MaxFlaps = 1`
+  in `SamplingFuturesFlapLiveness.cfg`), transient `NotifySample` drop recovery
+  (`SamplingFuturesDropLiveness.cfg`), and unread queue eviction
+  (`SamplingFuturesEvict.cfg`) separately, because dropping a `Started` replica below
+  RF 3 reduces fault tolerance below `f = 2`. Safety configs bound non-home flaps
+  (`MaxFlaps = 2`) so repeated unacked re-delivery across flaps cannot exhaust the small
+  modeled `MaxPrevCursor` ceiling (in code, `i64::MAX` leaves 2^48 increments after
+  `MAX_EPOCH`). Under a routing flap where a non-home peer hydrated a pending sample
+  whose `Started` RPC to it had dropped, `observe()` clears only the holder's
+  `acked_backups`; the non-home peer clears its hydrated entry via `DropSamples`,
+  `probe_holders`, or `SAMPLE_TTL`.
 
 ## Negative checks
 
@@ -74,7 +87,19 @@ removed:
 - `GapAndFailMissing.tla`: `CheckAppliedOnRetry = FALSE` violates
   `EventuallyAdvancesPastGap`.
 - `CheckpointRetention.tla`: `RetireOnDeleteAndOverwrite = FALSE`,
-  `RetireOnExpiry = FALSE`, `CheckStageFresh = FALSE`,
-  `RetainSourceWithoutAutoCkpt = FALSE`, or `RespectGrace = FALSE` violates
-  `LiveRowsBackedByObjects` or `ReadersNeverHitMissingObject`;
-  `RetireSourceOnFirstAutoCkpt = FALSE` violates `ReadersNeverHitMissingObject`.
+  `RetireOnExpiry = FALSE`, `RefreshRetiredOnConflict = FALSE`,
+  `CheckStageFresh = FALSE`, `RetainSourceWithoutAutoCkpt = FALSE`, or
+  `RespectGrace = FALSE` violates `LiveRowsBackedByObjects` or
+  `ReadersNeverHitMissingObject`; `RetireSourceOnFirstAutoCkpt = FALSE` violates
+  `ReadersNeverHitMissingObject`.
+- `SamplingFutures.tla`: `CheckMarkUnhydratedOnEmptyTimeout = FALSE` violates
+  `EventuallyTerminalDelivery` (`SamplingFuturesDropLiveness.cfg`);
+  `JoinStartedBeforeTerminal = FALSE` violates `NoZombieInFlightAfterCleanup`
+  (`SamplingFutures.cfg`); `KeepBackupsUntilAckOrExpire = FALSE` violates
+  `EventuallyTerminalDelivery` (`SamplingFuturesLiveness.cfg`,
+  `SamplingFuturesFlapLiveness.cfg`);
+  `CheckPreProbeSnapshot = FALSE` violates `NoFalseFailureForLiveHolder`
+  (`SamplingFuturesProbe.cfg`); `CheckCursorSaturation = FALSE` violates
+  `CursorStrictlyMonotonic` (`SamplingFuturesProbe.cfg`);
+  `CheckEvictUnmarksCompleted = FALSE` violates `EventuallyTerminalDelivery`
+  (`SamplingFuturesEvict.cfg`).

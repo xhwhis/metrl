@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -98,6 +98,19 @@ class Cluster:
 
     def psql(self, script: str, **variables: str) -> str:
         return psql(script, self.database, **variables)
+
+    def age_objects(self, *, age: float = 3600) -> float:
+        """Backdates every file in the local object store by `age` seconds after
+        waiting for any in-flight sweep to finish, so no sweep using an earlier
+        Postgres snapshot sees artificially aged files."""
+        assert self.object_dir is not None, "the cluster keeps objects in a local directory"
+        self.psql("wait_sweep_idle")
+        aged = time.time() - age
+        for path in self.object_dir.rglob("*"):
+            with suppress(FileNotFoundError):
+                if path.is_file():
+                    os.utime(path, (aged, aged))
+        return aged
 
     def psql_background(self, stack: ExitStack, script: str, **variables: str) -> None:
         """Starts `tests/sql/<script>.sql` without waiting for it; `stack` stops
