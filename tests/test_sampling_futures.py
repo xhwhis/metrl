@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 import tinker
-from conftest import WORKER, Cluster, free_ports, spawn, wait_for
+from conftest import WORKER, Cluster, create_key, free_ports, spawn, wait_for
 from tinker.proto.response_conv import deserialize_sample_response
 
 
@@ -759,3 +759,372 @@ def test_retrieve_futures_recovers_when_sampling_worker_is_killed(
     assert worker3_ok >= 1, (
         f"expected replacement worker on original address to complete >= 1 sample, got {worker3_ok}"
     )
+
+
+@pytest.mark.parametrize("servers", [3])
+@pytest.mark.parametrize("mock_fault", ["delay:sample:1:8"])
+def test_retrieve_futures_survives_holder_pause_and_resume(cluster: Cluster) -> None:
+    """Pausing a non-home holder with SIGSTOP while its `servers` row lapses
+    causes home to fail its in-flight sample and answer 410 on `retrieve_future`;
+    when the holder resumes and renews its row with the same tag, its stale held
+    sample becomes readable again, late `NotifyTerminal` does not regress home's
+    queue, and subsequent samples admitted on the resumed holder succeed."""
+    headers = {"x-api-key": cluster.key("alpha")}
+    urls = [f"http://{env['METRL_HTTP_ADDR']}" for env in cluster.server_envs]
+
+    with httpx.Client(timeout=30) as http:
+        session = (
+            http.post(f"{urls[0]}/api/v1/create_session", headers=headers)
+            .raise_for_status()
+            .json()["session_id"]
+        )
+        sampler_id = (
+            http.post(
+                f"{urls[0]}/api/v1/create_sampling_session",
+                headers=headers,
+                json={"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"},
+            )
+            .raise_for_status()
+            .json()["sampling_session_id"]
+        )
+        order = _rank_server_indices(cluster, "alpha", sampler_id)
+        home_idx, holder_idx = order[0], order[2]
+        home_url, holder_url = urls[home_idx], urls[holder_idx]
+        holder_proc = cluster.servers[holder_idx]
+        holder_peer_addr = cluster.server_envs[holder_idx]["METRL_GRPC_ADDR"]
+        holder_metrics_url = cluster.server_metrics_urls[holder_idx]
+        target = {
+            "type": "sampling_session",
+            "sampling_session_id": sampler_id,
+            "cloned_sampler_id": 0,
+        }
+        sample_body = {
+            "sampling_session_id": sampler_id,
+            "num_samples": 1,
+            "prompt": {"chunks": [{"type": "encoded_text", "tokens": [2, 7, 11]}]},
+            "sampling_params": {"max_tokens": 4, "seed": 31},
+        }
+
+        # Phase 1: admit seq=0 on non-home holder; `asample` returns after
+        # `Started` is replicated to home and backup while the worker sleeps 8s.
+        id0 = (
+            http.post(
+                f"{holder_url}/api/v1/asample", headers=headers, json=sample_body | {"seq_id": 0}
+            )
+            .raise_for_status()
+            .json()["request_id"]
+        )
+        wait_for(
+            lambda: (
+                int(
+                    cluster.metrics(cluster.worker_metrics_url).get(
+                        'metrl_engine_calls_inflight{kind="sample"}', 0
+                    )
+                )
+                >= 1
+            ),
+            "sample never reached worker before pausing holder",
+            timeout=15,
+        )
+
+        # SIGSTOP the non-home holder and expire its row so home fails `id0` and
+        # answers 410 Gone on `retrieve_future`.
+        paused = False
+        try:
+            os.kill(holder_proc.pid, signal.SIGSTOP)
+            paused = True
+            cluster.psql("backdate_server", peer_addr=holder_peer_addr, age="40")
+            wait_for(
+                lambda: holder_peer_addr not in cluster.psql("servers"),
+                "paused holder row did not expire in Postgres",
+                timeout=10,
+            )
+
+            failed = (
+                http.post(
+                    f"{home_url}/api/v1/retrieve_futures",
+                    headers=headers,
+                    json={"target": target, "prev_cursor": 0, "timeout": 10},
+                )
+                .raise_for_status()
+                .json()
+            )
+            assert len(failed["completions"]) == 1, failed
+            assert failed["completions"][0]["request_id"] == id0
+            assert failed["completions"][0]["state"] == "failed"
+            c1 = int(failed["cursor"])
+            assert c1 > 0
+
+            gone = http.post(
+                f"{home_url}/api/v1/retrieve_future",
+                headers=headers | {"accept": "application/x-protobuf"},
+                json={"request_id": id0},
+            )
+            assert gone.status_code == 410, (
+                f"expected 410 while holder paused, got {gone.status_code}"
+            )
+        finally:
+            if paused:
+                os.kill(holder_proc.pid, signal.SIGCONT)
+
+        # Phase 2: resumed holder finishes `id0`, pushes late `NotifyTerminal`,
+        # and renews its `servers` row with the same server_id and tag.
+        wait_for(
+            lambda: holder_peer_addr in cluster.psql("servers"),
+            "resumed holder never renewed its servers row",
+            timeout=25,
+        )
+        wait_for(
+            lambda: (
+                cluster.metrics(holder_metrics_url).get(
+                    'metrl_sample_duration_seconds_count{status="complete"}', 0
+                )
+                >= 1
+            ),
+            "resumed holder never completed its in-flight sample",
+            timeout=15,
+        )
+
+        # Wait briefly for home's CDC view to observe the renewed row, then
+        # verify the stale in-memory result is readable again through home.
+        deadline = time.monotonic() + 10.0
+        while True:
+            fetched = http.post(
+                f"{home_url}/api/v1/retrieve_future",
+                headers=headers | {"accept": "application/x-protobuf"},
+                json={"request_id": id0},
+            )
+            if fetched.status_code == 200:
+                assert len(deserialize_sample_response(fetched.content).sequences[0].tokens) == 4
+                break
+            assert fetched.status_code == 410, fetched.text
+            assert time.monotonic() < deadline, "home never routed back to resumed holder"
+            time.sleep(0.05)
+
+        # Long-poll briefly so any late `NotifyTerminal` for already-completed
+        # `id0` has time to land on home; it must not emit a duplicate
+        # completion or regress the cursor.
+        quiet = (
+            http.post(
+                f"{home_url}/api/v1/retrieve_futures",
+                headers=headers,
+                json={"target": target, "prev_cursor": c1, "timeout": 1},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert quiet == {"completions": [], "cursor": c1}
+
+        # A new sample admitted on the resumed holder must complete cleanly and
+        # not be false-failed by stale dead-tag state on home.
+        id1 = (
+            http.post(
+                f"{holder_url}/api/v1/asample", headers=headers, json=sample_body | {"seq_id": 1}
+            )
+            .raise_for_status()
+            .json()["request_id"]
+        )
+        second = (
+            http.post(
+                f"{home_url}/api/v1/retrieve_futures",
+                headers=headers,
+                json={
+                    "target": target,
+                    "prev_cursor": c1,
+                    "timeout": 10,
+                    "retrieved_request_ids": [id0],
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert len(second["completions"]) == 1, second
+        assert second["completions"][0]["request_id"] == id1
+        assert second["completions"][0]["state"] == "finished"
+        assert int(second["cursor"]) > c1
+        second_payload = http.post(
+            f"{home_url}/api/v1/retrieve_future",
+            headers=headers | {"accept": "application/x-protobuf"},
+            json={"request_id": id1},
+        )
+        assert second_payload.status_code == 200, second_payload.text
+        assert len(deserialize_sample_response(second_payload.content).sequences[0].tokens) == 4
+
+
+@pytest.mark.parametrize("servers", [3])
+@pytest.mark.parametrize("mock_fault", ["delay:sample:1:10"])
+def test_retrieve_futures_hydrates_unread_failed_event_when_higher_ranked_server_resumes(
+    cluster: Cluster,
+) -> None:
+    """Reproduces the `SamplingFuturesPauseLiveness` scenario: when the middle-
+    ranked server is paused, the top-ranked holder crashes, and the lowest-ranked
+    backup converts the dead holder's sample from `in_flight` into an unread
+    `Failed` event, resuming the higher-ranked server must still hydrate and
+    deliver that unread `Failed` event instead of hanging."""
+    headers = {"x-api-key": cluster.key("alpha")}
+    urls = [f"http://{env['METRL_HTTP_ADDR']}" for env in cluster.server_envs]
+
+    with httpx.Client(timeout=30) as http:
+        session = (
+            http.post(f"{urls[0]}/api/v1/create_session", headers=headers)
+            .raise_for_status()
+            .json()["session_id"]
+        )
+        sampler_id = (
+            http.post(
+                f"{urls[0]}/api/v1/create_sampling_session",
+                headers=headers,
+                json={"session_id": session, "sampling_session_seq_id": 0, "base_model": "mock"},
+            )
+            .raise_for_status()
+            .json()["sampling_session_id"]
+        )
+        order = _rank_server_indices(cluster, "alpha", sampler_id)
+        top_idx, mid_idx, low_idx = order[0], order[1], order[2]
+        top_url, mid_url, low_url = urls[top_idx], urls[mid_idx], urls[low_idx]
+        mid_proc = cluster.servers[mid_idx]
+        mid_peer_addr = cluster.server_envs[mid_idx]["METRL_GRPC_ADDR"]
+        target = {
+            "type": "sampling_session",
+            "sampling_session_id": sampler_id,
+            "cloned_sampler_id": 0,
+        }
+        sample_body = {
+            "sampling_session_id": sampler_id,
+            "num_samples": 1,
+            "prompt": {"chunks": [{"type": "encoded_text", "tokens": [2, 7, 11]}]},
+            "sampling_params": {"max_tokens": 4, "seed": 37},
+        }
+
+        paused = False
+        try:
+            # Pause mid-ranked server so `Started` replicates only to low.
+            os.kill(mid_proc.pid, signal.SIGSTOP)
+            paused = True
+            cluster.psql("backdate_server", peer_addr=mid_peer_addr, age="40")
+            wait_for(
+                lambda: mid_peer_addr not in cluster.psql("servers"),
+                "paused mid server row did not expire in Postgres",
+                timeout=10,
+            )
+            # WAL-ordered CDC barrier: ensure both `top` and `low` have applied
+            # `mid`'s deletion before `asample` (so `top` never sends `Started`
+            # into `mid`'s kernel socket buffer and `low` never forwards to
+            # paused `mid`).
+            barrier = create_key(cluster.env, "cdc-barrier")
+            wait_for(
+                lambda: (
+                    cluster.capabilities(barrier, top_url).status_code == 200
+                    and cluster.capabilities(barrier, low_url).status_code == 200
+                ),
+                "top and low CDC views never caught up past paused mid expiry",
+                timeout=10,
+            )
+
+            id0 = (
+                http.post(
+                    f"{top_url}/api/v1/asample", headers=headers, json=sample_body | {"seq_id": 0}
+                )
+                .raise_for_status()
+                .json()["request_id"]
+            )
+            wait_for(
+                lambda: (
+                    int(
+                        cluster.metrics(cluster.worker_metrics_url).get(
+                            'metrl_engine_calls_inflight{kind="sample"}', 0
+                        )
+                    )
+                    >= 1
+                ),
+                "sample never reached worker before killing top holder",
+                timeout=15,
+            )
+
+            # Kill top holder so low is the sole live server, then poll low once
+            # so low moves `id0` out of `in_flight` into unread `events` (`Failed`),
+            # without ever acknowledging low's cursor back to low.
+            cluster.servers[top_idx].kill()
+            cluster.servers[top_idx].wait()
+            low_batch = (
+                http.post(
+                    f"{low_url}/api/v1/retrieve_futures",
+                    headers=headers,
+                    json={"target": target, "prev_cursor": 0, "timeout": 10},
+                )
+                .raise_for_status()
+                .json()
+            )
+            assert [c["request_id"] for c in low_batch["completions"]] == [id0]
+            assert low_batch["completions"][0]["state"] == "failed"
+        finally:
+            if paused:
+                os.kill(mid_proc.pid, signal.SIGCONT)
+
+        # Resume mid-ranked server: it outranks low and becomes the new home,
+        # with an empty local queue while low holds `id0` only in unread `events`.
+        wait_for(
+            lambda: mid_peer_addr in cluster.psql("servers"),
+            "resumed mid server never renewed its servers row",
+            timeout=25,
+        )
+
+        # A client retrying with `prev_cursor=0` (as after losing low's reply)
+        # must still receive `Failed(id0)` from new home `mid` once `mid`'s CDC
+        # view observes its own renewed row.
+        low_owner = (int(low_batch["cursor"]) >> 16) & 0xFFFFFFFF
+        deadline = time.monotonic() + 10.0
+        while True:
+            mid_batch = (
+                http.post(
+                    f"{mid_url}/api/v1/retrieve_futures",
+                    headers=headers,
+                    json={"target": target, "prev_cursor": 0, "timeout": 5},
+                )
+                .raise_for_status()
+                .json()
+            )
+            mid_cursor = int(mid_batch["cursor"])
+            mid_owner = (mid_cursor >> 16) & 0xFFFFFFFF
+            if mid_owner != low_owner:
+                break
+            assert time.monotonic() < deadline, (
+                "resumed mid server kept forwarding to low instead of serving as home"
+            )
+            time.sleep(0.05)
+        assert len(mid_batch["completions"]) == 1, mid_batch
+        assert mid_batch["completions"][0]["request_id"] == id0
+        assert mid_batch["completions"][0]["state"] == "failed"
+
+        # Acknowledge `id0` so `DropSamples` clears low's unread event too.
+        acked = (
+            http.post(
+                f"{mid_url}/api/v1/retrieve_futures",
+                headers=headers,
+                json={
+                    "target": target,
+                    "prev_cursor": mid_cursor,
+                    "timeout": 0,
+                    "retrieved_request_ids": [id0],
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert acked == {"completions": [], "cursor": mid_cursor}
+
+        # Killing `mid` forces `low` to re-epoch above `mid_cursor`; because
+        # `DropSamples` cleared `id0` from `low`'s unread events, `low` must
+        # not re-deliver `Failed(id0)`.
+        mid_proc.kill()
+        mid_proc.wait()
+        after_drop = (
+            http.post(
+                f"{low_url}/api/v1/retrieve_futures",
+                headers=headers,
+                json={"target": target, "prev_cursor": mid_cursor, "timeout": 0},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert after_drop["completions"] == [], after_drop

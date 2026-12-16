@@ -3,7 +3,9 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* Multi-server `retrieve_futures` RF=3 rendezvous queue protocol:
 \*   - Rendezvous home routing (`Servers = {1, 2, 3}`, rank 1 > 2 > 3) with
-\*     transient routing flaps (`AllowFlap`) and up to `MaxCrash` server kills.
+\*     transient routing flaps (`MaxFlaps`), server pauses/resumes preserving
+\*     stale in-memory queues and held samples (`PauseServer`/`ResumeServer`),
+\*     and up to `MaxCrash` server kills.
 \*   - Concurrent `Started` replication (`tokio::join!` with sample execution)
 \*     to up to `StartedReplicas` (2) remote peers = RF 3 alongside holder,
 \*     recording exact `acked_backups` on the held sample.
@@ -13,19 +15,23 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*   - Owner-tagged monotonic cursors `(epoch, owner_tag, seq)` with monotonic
 \*     low-bit increment after `MAX_EPOCH` saturation (even across failover to
 \*     a server with a smaller `owner_tag`).
-\*   - Failover `ListTargetSamples` hydration, async remote holder probing with
+\*   - Failover `ListTargetSamples` hydration (including remote-holder unread
+\*     queue events when the holder is dead, while live holders stay
+\*     authoritative over stale peer backups), async remote holder probing with
 \*     pre-probe snapshot reconciliation (`reconcile_holder`), unread event
 \*     eviction unmarking `completed` + forcing re-hydration, and empty non-zero
 \*     timeout `mark_unhydrated` pull safety net.
 \*
 \* Source mapping:
 \*   crates/server/src/sampling/futures.rs -> AppendOne, PushCompletion, Reepoch,
-\*                                            HydrateQueue, ReconcileHolder, PollQueue
+\*                                            HydrateQueue, ReconcileHolder, PollQueue,
+\*                                            DropAckedSample
 \*   crates/server/src/sampling/service.rs -> SubmitSample, NotifyStarted, FinishSample,
 \*                                            NotifyTerminal, Poll, DropRetrieved,
 \*                                            ProbeStart, ProbeComplete, ObserveExpire
 \*   crates/server/src/sampling/held.rs    -> sHolder, sState, sAckedBackups, ObserveExpire
 \*   crates/server/src/sampling/peer.rs    -> AllowNotifyDrop (`notify_sample_drop`)
+\*   crates/server/src/peer.rs             -> PauseServer, ResumeServer (`peer::stay`)
 
 CONSTANTS
     Servers,                           \* {1, 2, 3}, rank 1 > 2 > 3
@@ -35,17 +41,20 @@ CONSTANTS
     MaxEvents,                         \* 2 (or 1 in SamplingFuturesEvict.cfg)
     StartedReplicas,                   \* 2 (up to 2 remote peers + holder = RF 3)
     MaxCrash,                          \* 0..2
+    MaxPause,                          \* 0..1 (SIGSTOP + expired row + SIGCONT with stale state)
     MaxFlaps,                          \* 0..2 (bounded non-home polls for A -> B -> A flaps)
     AllowNotifyDrop,                   \* TRUE: remote NotifySample RPCs may drop transiently
     EnableProbe,                       \* TRUE: model async remote holder probe gap
     EnableObserveExpire,               \* TRUE: model held sample expiry + observe() backup drop
     \* Negative-check guard flags (all TRUE in Metrl):
-    CheckMarkUnhydratedOnEmptyTimeout, \* service.rs#L815,#L839: empty non-zero timeout marks unhydrated
-    JoinStartedBeforeTerminal,         \* service.rs#L541: join notify_started with worker execution
-    KeepBackupsUntilAckOrExpire,       \* service.rs: do not clear backup in_flight on terminal push
-    CheckPreProbeSnapshot,             \* futures.rs#L508: reconcile_holder only fails pre-probe snapshot
-    CheckCursorSaturation,             \* futures.rs#L243,#L285,#L363: monotonic low-bit saturation
-    CheckEvictUnmarksCompleted         \* futures.rs#L263-264: eviction removes id from completed & clears hydrated
+    CheckMarkUnhydratedOnEmptyTimeout, \* local_retrieve_futures: empty non-zero timeout marks unhydrated
+    JoinStartedBeforeTerminal,         \* run_sample: join notify_started with worker execution
+    KeepBackupsUntilAckOrExpire,       \* notify_terminal: keep backup in_flight until ack or observe() expiry
+    CheckPreProbeSnapshot,             \* Queue::reconcile_holder: only fail pre-probe snapshot
+    CheckCursorSaturation,             \* Queue: monotonic low-bit saturation at MAX_EPOCH
+    CheckEvictUnmarksCompleted,        \* Queue::append_event: eviction removes id from completed & clears hydrated
+    CheckHydrateListsUnreadEvents,     \* Queue::list_backups: expose remote-holder unread queue events for hydrate
+    CheckDropClearsUnreadEvents        \* DropSamples(Acked): remove acked unread events and record completed
 
 \* Packed cursor encoding matching `encode_cursor(epoch, owner_tag, seq)`.
 \* Initial server tags are 1 |-> 3, 2 |-> 2, 3 |-> 1 so failover 1 -> 2 moves
@@ -101,8 +110,10 @@ EmptyQueue == [
 VARIABLES
     \* Cluster liveness & tags
     alive,              \* SUBSET Servers
+    paused,             \* SUBSET Servers (disjoint from alive; stale q and held kept)
     deadTags,           \* SUBSET (1..4)
     crashes,            \* 0..MaxCrash
+    pauses,             \* 0..MaxPause
     flaps,              \* 0..MaxFlaps (non-home polls modeling transient routing disagreement)
     \* Per-sample holder state
     sHolder,            \* [Samples -> Servers \cup {0}]
@@ -112,6 +123,7 @@ VARIABLES
     sAckedBackups,      \* [Samples -> SUBSET Servers]
     sTermSent,          \* [Samples -> BOOLEAN]
     sPendingStarted,    \* [Samples -> SUBSET Servers] (delayed Started RPCs when ~JoinStartedBeforeTerminal)
+    sMissedDrop,        \* [Samples -> SUBSET Servers] (servers paused when DropRetrieved ran)
     \* Per-server completion queues
     q,                  \* [Servers -> QueueRecord]
     \* Async remote holder probe state
@@ -124,14 +136,14 @@ VARIABLES
     \* Client polling state & safety monitors
     clientCursor,       \* 0..MaxPrevCursor
     clientDelivered,    \* [Samples -> {"none", "finished", "failed"}]
-    clientAcked,        \* SUBSET Samples
+    clientAcked,        \* [Samples -> {"none", "finished", "failed"}] (delivered state when acked)
     cursorViolated,     \* BOOLEAN
     falseFailViolated,  \* BOOLEAN
     spuriousFailViolated \* BOOLEAN
 
 vars == <<
-    alive, deadTags, crashes, flaps,
-    sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted,
+    alive, paused, deadTags, crashes, pauses, flaps,
+    sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop,
     q,
     probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
     clientCursor, clientDelivered, clientAcked,
@@ -196,6 +208,24 @@ InsertInFlight(Q, r, hTag) ==
 RemoveInFlight(Q, r) ==
     [Q EXCEPT !.inFlight = [Q.inFlight EXCEPT ![r] = 0]]
 
+RECURSIVE RemoveEvent(_, _)
+RemoveEvent(ev, r) ==
+    IF Len(ev) = 0 THEN <<>>
+    ELSE IF Head(ev).id = r THEN RemoveEvent(Tail(ev), r)
+    ELSE <<Head(ev)>> \o RemoveEvent(Tail(ev), r)
+
+HasQueueState(Q) ==
+    Q.epoch > 0 \/ Q.completed /= {} \/ Len(Q.events) > 0 \/ \E x \in Samples : Q.inFlight[x] /= 0
+
+DropAckedSample(Q, r, forceRecord) ==
+    [Q EXCEPT
+        !.inFlight = [Q.inFlight EXCEPT ![r] = 0],
+        !.events = IF CheckDropClearsUnreadEvents THEN RemoveEvent(Q.events, r) ELSE Q.events,
+        !.completed =
+            IF CheckDropClearsUnreadEvents /\ (forceRecord \/ HasQueueState(Q))
+            THEN Q.completed \cup {r}
+            ELSE Q.completed]
+
 ApplyEvent(Q, ownerTag, r, hTag, ev) ==
     IF ev = "started" THEN InsertInFlight(Q, r, hTag)
     ELSE PushCompletion(RemoveInFlight(Q, r), ownerTag, r, ev)
@@ -229,22 +259,39 @@ Reepoch(Q, ownerTag, prevC) ==
                        !.events = <<>>]
     IN AppendAll(baseQ, ownerTag, existing)
 
+HasUnreadRemoteEvent(p, r) ==
+    \E i \in 1..Len(q[p].events) : q[p].events[i].id = r
+
 \* What all live servers report for sample `r` during `ListTargetSamples` hydration.
-\* Live holder's authoritative state takes precedence over any backup's `Pending`.
+\* Live holder's authoritative state takes precedence over any backup; non-holder
+\* unread queue events normalize to `"failed"` and apply only when the holder tag
+\* is dead (`merge_hydrated_backups` in `service.rs`).
 HydrateOneSample(Q, ownerTag, r, liveSet, deadT) ==
     LET holderAlive == (sHolder[r] \in liveSet)
-        backupPeers == {p \in liveSet : q[p].inFlight[r] /= 0}
+        backupPeers == {p \in liveSet : q[p].inFlight[r] /= 0 /\ q[p].inFlight[r] /= InitTag[p]}
         hasBackup == backupPeers /= {}
         backupTag == IF hasBackup THEN q[MinSet(backupPeers)].inFlight[r] ELSE 0
+        deadUnreadPeers == {
+            p \in liveSet :
+                /\ CheckHydrateListsUnreadEvents
+                /\ sHolder[r] /= p
+                /\ sHolderTag[r] \in deadT
+                /\ HasUnreadRemoteEvent(p, r)
+        }
+        hasDeadUnread == deadUnreadPeers /= {}
         ownTag == Q.inFlight[r]
-    IN IF holderAlive /\ sState[r] \in {"finished", "failed"} THEN
-           PushCompletion(RemoveInFlight(Q, r), ownerTag, r, sState[r])
-       ELSE IF holderAlive /\ sState[r] = "pending" THEN
-           InsertInFlight(Q, r, sHolderTag[r])
+    IN IF holderAlive THEN
+           IF sState[r] \in {"finished", "failed"} THEN
+               PushCompletion(RemoveInFlight(Q, r), ownerTag, r, sState[r])
+           ELSE IF sState[r] = "pending" THEN
+               InsertInFlight(Q, r, sHolderTag[r])
+           ELSE Q
        ELSE IF hasBackup THEN
            IF backupTag \in deadT
            THEN PushCompletion(RemoveInFlight(Q, r), ownerTag, r, "failed")
            ELSE InsertInFlight(Q, r, backupTag)
+       ELSE IF hasDeadUnread THEN
+           PushCompletion(RemoveInFlight(Q, r), ownerTag, r, "failed")
        ELSE IF ownTag /= 0 /\ ownTag \in deadT THEN
            PushCompletion(RemoveInFlight(Q, r), ownerTag, r, "failed")
        ELSE Q
@@ -266,7 +313,7 @@ HydrateQueue(Q, ownerTag, prevC, liveSet, deadT) ==
                 ELSE [seeded EXCEPT !.events = TrimEvents(seeded.events, prevC)]
     IN HydrateSamples(base, ownerTag, SampleSeq, liveSet, deadT)
 
-\* Exact match of `Queue::reconcile_holder` (`futures.rs#L482-L566`).
+\* Exact match of `Queue::reconcile_holder` (`futures.rs`).
 ReconcileOne(Q, ownerTag, hTag, snap, isDead, obs, r) ==
     LET tracked == (Q.inFlight[r] = hTag)
         inSnap == (r \in snap)
@@ -323,6 +370,19 @@ HasFalseFail(Qbefore, Qafter) ==
            /\ sHolder[e.id] \in alive
            /\ sState[e.id] \in {"pending", "finished"}
 
+\* For async `ProbeComplete`: if the probe observed the holder dead while paused
+\* (`isDead = TRUE`) and the holder later resumed before `ProbeComplete`, failing
+\* samples from the pre-probe `snap` is valid; failing any sample admitted after
+\* resume (`e.id \notin snap`) or failing any sample when `~isDead` is a false fail.
+HasProbeFalseFail(Qbefore, Qafter, isDead, snap) ==
+    \E i \in 1..Len(Qafter.events) :
+        LET e == Qafter.events[i]
+        IN /\ e.state = "failed"
+           /\ e.id \notin Qbefore.completed
+           /\ sHolder[e.id] \in alive
+           /\ sState[e.id] \in {"pending", "finished"}
+           /\ ~(isDead /\ e.id \in snap)
+
 \* Check cursor monotonicity on `AppendOne`: if `Q` is below `MaxPrevCursor`,
 \* `nextCursor` must strictly exceed `Q.cursor` (else `TrimEvents` drops events!).
 HasCursorWrapOnApply(Q, ownerTag, r, ev) ==
@@ -340,14 +400,15 @@ HasHydrateCursorViolation(Qbefore, Qafter, ownerTag, prevC, liveSet) ==
            LET e == Qafter.events[i]
            IN e.id \notin Qbefore.completed /\ e.cursor <= prevC)
 \* Whether any newly added event emitted `"failed"` for a sample that was
-\* already delivered to the client as `"finished"` and acknowledged.
+\* already delivered to the client as `"finished"` and acknowledged on every
+\* live server (excluding samples whose `DropSamples` missed a paused server).
 HasSpuriousFailAfterFinished(Qbefore, Qafter) ==
     \E i \in 1..Len(Qafter.events) :
         LET e == Qafter.events[i]
         IN /\ e.state = "failed"
            /\ e.id \notin Qbefore.completed
-           /\ clientDelivered[e.id] = "finished"
-           /\ e.id \in clientAcked
+           /\ clientAcked[e.id] = "finished"
+           /\ sMissedDrop[e.id] = {}
 
 \* ==================== INIT & TYPE INVARIANT ====================
 
@@ -368,8 +429,11 @@ QueueRecordOK(Q) ==
 TypeOK ==
     /\ alive \subseteq Servers
     /\ alive /= {}
+    /\ paused \subseteq Servers
+    /\ alive \cap paused = {}
     /\ deadTags \subseteq (1..4)
     /\ crashes \in 0..MaxCrash
+    /\ pauses \in 0..MaxPause
     /\ flaps \in 0..MaxFlaps
     /\ sHolder \in [Samples -> Servers \cup {0}]
     /\ sHolderTag \in [Samples -> 0..4]
@@ -378,6 +442,7 @@ TypeOK ==
     /\ sAckedBackups \in [Samples -> SUBSET Servers]
     /\ sTermSent \in [Samples -> BOOLEAN]
     /\ sPendingStarted \in [Samples -> SUBSET Servers]
+    /\ sMissedDrop \in [Samples -> SUBSET Servers]
     /\ \A s \in Servers : QueueRecordOK(q[s])
     /\ probeActive \in BOOLEAN
     /\ probeHome \in Servers \cup {0}
@@ -387,15 +452,17 @@ TypeOK ==
     /\ probeObserved \in [Samples -> {"none", "pending", "finished", "failed"}]
     /\ clientCursor \in 0..MaxPrevCursor
     /\ clientDelivered \in [Samples -> {"none", "finished", "failed"}]
-    /\ clientAcked \subseteq Samples
+    /\ clientAcked \in [Samples -> {"none", "finished", "failed"}]
     /\ cursorViolated \in BOOLEAN
     /\ falseFailViolated \in BOOLEAN
     /\ spuriousFailViolated \in BOOLEAN
 
 Init ==
     /\ alive = Servers
+    /\ paused = {}
     /\ deadTags = {}
     /\ crashes = 0
+    /\ pauses = 0
     /\ flaps = 0
     /\ sHolder = [r \in Samples |-> 0]
     /\ sHolderTag = [r \in Samples |-> 0]
@@ -404,6 +471,7 @@ Init ==
     /\ sAckedBackups = [r \in Samples |-> {}]
     /\ sTermSent = [r \in Samples |-> FALSE]
     /\ sPendingStarted = [r \in Samples |-> {}]
+    /\ sMissedDrop = [r \in Samples |-> {}]
     /\ q = [s \in Servers |-> EmptyQueue]
     /\ probeActive = FALSE
     /\ probeHome = 0
@@ -413,7 +481,7 @@ Init ==
     /\ probeObserved = [r \in Samples |-> "none"]
     /\ clientCursor = 0
     /\ clientDelivered = [r \in Samples |-> "none"]
-    /\ clientAcked = {}
+    /\ clientAcked = [r \in Samples |-> "none"]
     /\ cursorViolated = FALSE
     /\ falseFailViolated = FALSE
     /\ spuriousFailViolated = FALSE
@@ -432,14 +500,15 @@ SubmitSample(r, h) ==
     /\ sAckedBackups' = [sAckedBackups EXCEPT ![r] = {}]
     /\ sTermSent' = [sTermSent EXCEPT ![r] = FALSE]
     /\ sPendingStarted' = [sPendingStarted EXCEPT ![r] = {}]
+    /\ sMissedDrop' = [sMissedDrop EXCEPT ![r] = {}]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps, q,
+           alive, paused, deadTags, crashes, pauses, flaps, q,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
        >>
 
-\* 2. `notify_started` (`service.rs#L897-L945`): replicates `Started` to up to
+\* 2. `notify_started` (`service.rs`): replicates `Started` to up to
 \* `StartedReplicas` remote ranked peers plus local when local is home or no
 \* remote peer acknowledged.
 NotifyStarted(r) ==
@@ -470,8 +539,8 @@ NotifyStarted(r) ==
                            THEN ApplyEvent(q[s], InitTag[s], r, hTag, "started")
                            ELSE q[s]]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sState, sTermSent,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sTermSent, sMissedDrop,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
@@ -488,8 +557,8 @@ DeliverDelayedStarted(r, p) ==
             THEN [q EXCEPT ![p] = ApplyEvent(q[p], InitTag[p], r, sHolderTag[r], "started")]
             ELSE q
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sMissedDrop,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
@@ -505,14 +574,14 @@ FinishSample(r, outcome) ==
     /\ (JoinStartedBeforeTerminal => sStartedDone[r])
     /\ sState' = [sState EXCEPT ![r] = outcome]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, q,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop, q,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
        >>
 
-\* 4. `notify_terminal` (`service.rs#L949-L975`): delivers `Finished`/`Failed`
+\* 4. `notify_terminal` (`service.rs`): delivers `Finished`/`Failed`
 \* to the first reachable ranked server (`Home(alive)`). When `dest /= holder`,
 \* holder clears its own local `in_flight` entry.
 NotifyTerminal(r, dropped) ==
@@ -537,14 +606,14 @@ NotifyTerminal(r, dropped) ==
                   RemoveInFlight(q[s], r)
               ELSE q[s]]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sPendingStarted,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sPendingStarted, sMissedDrop,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            falseFailViolated, spuriousFailViolated
        >>
 
-\* 5. `local_retrieve_futures` (`service.rs#L771-L865`): hydrates if needed,
+\* 5. `local_retrieve_futures` (`service.rs`): hydrates if needed,
 \* reconciles local holder, then polls `q[s]` with `clientCursor`.
 \* If completions exist, returns them and advances `clientCursor`; if empty
 \* (modeling a non-zero poll timeout), marks unhydrated per `CheckMarkUnhydratedOnEmptyTimeout`.
@@ -590,49 +659,48 @@ Poll(s) ==
                     THEN [qPolled EXCEPT !.hydrated = FALSE]
                     ELSE qPolled]
     /\ UNCHANGED <<
-           alive, deadTags, crashes,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted,
+           alive, paused, deadTags, crashes, pauses,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientAcked
        >>
 
 \* 6. Client acknowledges delivered sample `r` in `retrieved_request_ids`
-\* (`drop_retrieved`, `service.rs#L1017-L1066`): drops payload on holder and
-\* clears `in_flight` on `s` and top ranked backups.
+\* (`drop_retrieved`, `service.rs`): drops payload on holder, clears `in_flight`
+\* and unread events across all live peers, and records `r` as completed.
 DropRetrieved(s, r) ==
     /\ s \in alive
     /\ (s = Home(alive) \/ flaps < MaxFlaps)
     /\ r \in Samples
     /\ clientDelivered[r] /= "none"
-    /\ r \notin clientAcked
+    /\ clientAcked[r] = "none"
     /\ flaps' = IF s = Home(alive) THEN flaps ELSE flaps + 1
-    /\ clientAcked' = clientAcked \cup {r}
-    /\ LET backups == TopK(alive \ {s}, StartedReplicas)
-           dropPeers == {s} \cup backups \cup (IF sHolder[r] \in alive THEN {sHolder[r]} ELSE {})
-       IN
-       /\ q' = [p \in Servers |->
-              IF p \in dropPeers THEN RemoveInFlight(q[p], r) ELSE q[p]]
-       /\ sState' = IF sHolder[r] \in alive /\ sState[r] \in {"finished", "failed"}
-                    THEN [sState EXCEPT ![r] = "dropped"]
-                    ELSE sState
-       /\ sAckedBackups' = IF sHolder[r] \in alive /\ sState[r] \in {"finished", "failed"}
-                           THEN [sAckedBackups EXCEPT ![r] = {}]
-                           ELSE sAckedBackups
+    /\ clientAcked' = [clientAcked EXCEPT ![r] = clientDelivered[r]]
+    /\ q' = [p \in Servers |->
+           IF p \in alive THEN DropAckedSample(q[p], r, p = s) ELSE q[p]]
+    /\ sState' = IF sHolder[r] \in alive /\ sState[r] \in {"finished", "failed"}
+                 THEN [sState EXCEPT ![r] = "dropped"]
+                 ELSE sState
+    /\ sAckedBackups' = IF sHolder[r] \in alive /\ sState[r] \in {"finished", "failed"}
+                        THEN [sAckedBackups EXCEPT ![r] = {}]
+                        ELSE sAckedBackups
+    /\ sMissedDrop' = [sMissedDrop EXCEPT ![r] = sMissedDrop[r] \cup paused]
     /\ UNCHANGED <<
-           alive, deadTags, crashes,
+           alive, paused, deadTags, crashes, pauses,
            sHolder, sHolderTag, sStartedDone, sTermSent, sPendingStarted,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered,
            cursorViolated, falseFailViolated, spuriousFailViolated
        >>
 
-\* 7. Async remote holder probe (`probe_holders`, `service.rs#L1159-L1200`).
+\* 7. Async remote holder probe (`probe_holders`, `service.rs`).
 \* Phase 1 captures pre-probe `snapshot` and calls `ListTargetSamples` on holder.
 ProbeStart(s, hTag) ==
     /\ EnableProbe
     /\ ~probeActive
     /\ s \in alive
     /\ (s = Home(alive) \/ MaxFlaps > 0)
+    /\ q[s].epoch > 0
     /\ hTag \in {q[s].inFlight[r] : r \in Samples} \ {0, InitTag[s]}
     /\ probeActive' = TRUE
     /\ probeHome' = s
@@ -650,8 +718,8 @@ ProbeStart(s, hTag) ==
                        THEN sState[r]
                        ELSE "none"]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, q,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop, q,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
        >>
@@ -674,34 +742,35 @@ ProbeComplete ==
                           snap, probeDead, probeObserved, SampleSeq)
           IN
           /\ q' = [q EXCEPT ![probeHome] = qRec]
-          /\ falseFailViolated' = (falseFailViolated \/ HasFalseFail(q[probeHome], qRec))
+          /\ falseFailViolated' = (falseFailViolated \/ HasProbeFalseFail(q[probeHome], qRec, probeDead, probeSnapshot))
           /\ spuriousFailViolated' = (spuriousFailViolated \/ HasSpuriousFailAfterFinished(q[probeHome], qRec))
        ELSE
           UNCHANGED <<q, falseFailViolated, spuriousFailViolated>>
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop,
            clientCursor, clientDelivered, clientAcked, cursorViolated
        >>
 
 \* 8. Periodic `observe()` expires a finished/failed sample (read via
-\* `retrieve_future` or TTL) and batch-drops `in_flight` on `sAckedBackups`.
+\* `retrieve_future`, cancelled, or TTL) and batch-drops backup `in_flight`
+\* entries on `sAckedBackups` (`DropScope::InFlightOnly`), leaving unread
+\* completion events intact.
 ObserveExpire(r) ==
     /\ EnableObserveExpire
     /\ r \in Samples
     /\ sHolder[r] \in alive
     /\ sState[r] \in {"finished", "failed"}
     /\ sTermSent[r]
-    /\ clientDelivered[r] /= "none"
     /\ sState' = [sState EXCEPT ![r] = "expired"]
     /\ q' = [p \in Servers |->
-           IF p \in alive /\ (p \in sAckedBackups[r] \/ p = sHolder[r])
+           IF p \in alive /\ p \in sAckedBackups[r]
            THEN RemoveInFlight(q[p], r)
            ELSE q[p]]
     /\ sAckedBackups' = [sAckedBackups EXCEPT ![r] = {}]
     /\ UNCHANGED <<
-           alive, deadTags, crashes, flaps,
-           sHolder, sHolderTag, sStartedDone, sTermSent, sPendingStarted,
+           alive, paused, deadTags, crashes, pauses, flaps,
+           sHolder, sHolderTag, sStartedDone, sTermSent, sPendingStarted, sMissedDrop,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
@@ -718,8 +787,43 @@ CrashServer(s) ==
     /\ crashes' = crashes + 1
     /\ q' = [q EXCEPT ![s] = EmptyQueue]
     /\ UNCHANGED <<
-           flaps,
-           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted,
+           paused, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop,
+           probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
+           clientCursor, clientDelivered, clientAcked,
+           cursorViolated, falseFailViolated, spuriousFailViolated
+       >>
+
+\* 10. Server pause (SIGSTOP + expired `servers` row): removes `s` from `alive`
+\* and adds its tag to `deadTags` while preserving `q[s]` and its held samples
+\* so a later `ResumeServer(s)` re-introduces stale in-memory state.
+PauseServer(s) ==
+    /\ s \in alive
+    /\ pauses < MaxPause
+    /\ Cardinality(alive) > 1
+    /\ alive' = alive \ {s}
+    /\ paused' = paused \cup {s}
+    /\ deadTags' = deadTags \cup {InitTag[s]}
+    /\ pauses' = pauses + 1
+    /\ UNCHANGED <<
+           crashes, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop, q,
+           probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
+           clientCursor, clientDelivered, clientAcked,
+           cursorViolated, falseFailViolated, spuriousFailViolated
+       >>
+
+\* 11. Server resume (SIGCONT + `peer::stay` renewal with the same server_id and
+\* tag): restores `s` to `alive` and clears its tag from `deadTags`, keeping its
+\* stale pre-pause `q[s]` and held samples intact.
+ResumeServer(s) ==
+    /\ s \in paused
+    /\ alive' = alive \cup {s}
+    /\ paused' = paused \ {s}
+    /\ deadTags' = deadTags \ {InitTag[s]}
+    /\ UNCHANGED <<
+           crashes, pauses, flaps,
+           sHolder, sHolderTag, sState, sStartedDone, sAckedBackups, sTermSent, sPendingStarted, sMissedDrop, q,
            probeActive, probeHome, probeTag, probeSnapshot, probeDead, probeObserved,
            clientCursor, clientDelivered, clientAcked,
            cursorViolated, falseFailViolated, spuriousFailViolated
@@ -739,6 +843,8 @@ Next ==
     \/ ProbeComplete
     \/ \E r \in Samples : ObserveExpire(r)
     \/ \E s \in Servers : CrashServer(s)
+    \/ \E s \in Servers : PauseServer(s)
+    \/ \E s \in Servers : ResumeServer(s)
 
 Spec == Init /\ [][Next]_vars
 
@@ -761,7 +867,7 @@ NoSpuriousFailAfterFinished == ~spuriousFailViolated
 \* after `DropSamples` when `JoinStartedBeforeTerminal = FALSE`).
 NoZombieInFlightAfterCleanup ==
     \A r \in Samples :
-        (sState[r] = "dropped") => \A s \in alive : q[s].inFlight[r] = 0
+        (sState[r] = "dropped") => \A s \in alive \ sMissedDrop[r] : q[s].inFlight[r] = 0
 
 \* ==================== LIVENESS ====================
 

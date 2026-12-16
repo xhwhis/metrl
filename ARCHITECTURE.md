@@ -207,7 +207,11 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   request as one batch over the prompt's KV cache; without `stop` it ends at the
   tokenizer's end-of-sequence tokens, and stop strings end a sequence once its decoded
   completion contains one. Inputs shorter than 9 tokens are padded for training, since
-  MLX 0.32's short-query attention kernels have no backward pass.
+  MLX 0.32's short-query attention kernels have no backward pass. Backward passes enable
+  layer activation checkpointing (`mx.checkpoint`) across transformer blocks, and
+  sequences longer than 512 tokens score and backpropagate through the unembedding in
+  512-token chunks (skipping chunks whose loss cotangent is zero) so float32 logits stay
+  bounded in memory.
 - Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which the
   SDK also derives itself, so a retry with the same session and `model_seq_id` finds the
   model the first call created, even on another server. `create_model` checks the base

@@ -55,6 +55,7 @@ pub struct FutureCompletion {
 struct CursorEvent {
     cursor: u64,
     completion: FutureCompletion,
+    expires: Instant,
 }
 
 struct CompletedEntry {
@@ -76,6 +77,29 @@ pub(super) enum SampleEvent {
     Started,
     Finished { payload_size: u64 },
     Failed,
+}
+
+/// Which target samples `ListTargetSamples` should return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListScope {
+    /// Locally held samples only (used by remote holder liveness probes).
+    HeldOnly,
+    /// Locally held samples plus non-holder backup entries and remote unread
+    /// completion events (used by hydration).
+    HeldAndBackups,
+}
+
+/// Scope of a `DropSamples` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DropScope {
+    /// Holder `observe()` expiry cleanup: clear backup `in_flight` entries
+    /// only, keeping unread completion events intact for clients that have not
+    /// polled.
+    InFlightOnly,
+    /// Client-acknowledged `retrieved_request_ids`: clear `in_flight`, remove
+    /// matching unread completion events, record ids as completed, and drop
+    /// held payloads.
+    Acked,
 }
 
 /// Inputs collected from peers to hydrate or re-hydrate a target queue.
@@ -219,6 +243,7 @@ impl Queue {
             }
             keep
         });
+        self.events.retain(|event| event.expires > now);
     }
 
     fn record_completed(&mut self, id: RequestId) -> bool {
@@ -239,7 +264,7 @@ impl Queue {
         true
     }
 
-    fn append_event(&mut self, completion: FutureCompletion) {
+    fn append_event(&mut self, completion: FutureCompletion, expires: Instant) {
         if self.is_saturated() {
             // At `MAX_EPOCH` with `seq` exhausted, increment the low 48 bits
             // directly instead of resetting `seq` or switching owner bits so
@@ -254,7 +279,11 @@ impl Queue {
             self.cursor = encode_cursor(self.epoch, self.owner_tag, self.seq);
         }
         let cursor = self.cursor;
-        self.events.push_back(CursorEvent { cursor, completion });
+        self.events.push_back(CursorEvent {
+            cursor,
+            completion,
+            expires,
+        });
         while self.events.len() > MAX_EVENTS_PER_QUEUE {
             if let Some(evicted) = self.events.pop_front() {
                 // Dropping an unread completion must not leave it marked as
@@ -266,21 +295,16 @@ impl Queue {
         }
     }
 
-    fn push(&mut self, completion: FutureCompletion) -> bool {
+    fn push(&mut self, completion: FutureCompletion, now: Instant) -> bool {
         if !self.record_completed(completion.id) {
             return false;
         }
-        self.append_event(completion);
+        self.append_event(completion, now + SAMPLE_TTL);
         true
     }
 
-    fn reepoch(&mut self, prev_cursor: u64, dropped: &HashSet<RequestId>) -> bool {
-        let existing: Vec<FutureCompletion> = self
-            .events
-            .drain(..)
-            .map(|event| event.completion)
-            .filter(|completion| !dropped.contains(&completion.id))
-            .collect();
+    fn reepoch(&mut self, prev_cursor: u64) -> bool {
+        let existing: Vec<CursorEvent> = self.events.drain(..).collect();
         let max_epoch = self.epoch.max(cursor_epoch(prev_cursor));
         if max_epoch >= MAX_EPOCH {
             // Epoch space is exhausted: keep the caller's cursor floor and
@@ -299,8 +323,8 @@ impl Queue {
             self.cursor = encode_cursor(self.epoch, self.owner_tag, 0);
         }
         let had = !existing.is_empty();
-        for completion in existing {
-            self.append_event(completion);
+        for event in existing {
+            self.append_event(event.completion, event.expires);
         }
         had
     }
@@ -339,17 +363,23 @@ impl Queue {
             SampleEvent::Started => self.insert_in_flight(id, holder_tag, now),
             SampleEvent::Finished { payload_size } => {
                 self.remove_in_flight(&id);
-                self.push(FutureCompletion {
-                    id,
-                    state: CompletionState::Finished { payload_size },
-                })
+                self.push(
+                    FutureCompletion {
+                        id,
+                        state: CompletionState::Finished { payload_size },
+                    },
+                    now,
+                )
             }
             SampleEvent::Failed => {
                 self.remove_in_flight(&id);
-                self.push(FutureCompletion {
-                    id,
-                    state: CompletionState::Failed,
-                })
+                self.push(
+                    FutureCompletion {
+                        id,
+                        state: CompletionState::Failed,
+                    },
+                    now,
+                )
             }
         };
         if woke {
@@ -377,42 +407,64 @@ impl Queue {
         let now = Instant::now();
         self.touched = now;
         self.sweep(now);
+        // Record every acknowledged sample id before re-epoching or absorbing
+        // samples so a new home never re-delivers it if a backup missed
+        // `DropSamples`. Non-sample ids (`sample_tag().is_none()`) are ignored
+        // so malformed `retrieved_request_ids` cannot churn `completed`.
+        if !input.dropped.is_empty() {
+            for &id in &input.dropped {
+                if id.sample_tag().is_some() {
+                    self.remove_in_flight(&id);
+                    self.record_completed(id);
+                }
+            }
+            self.events
+                .retain(|event| !input.dropped.contains(&event.completion.id));
+        }
         // Mark hydration state before `reepoch`/`push` so any event-cap
         // eviction inside `append_event` leaves `hydrated = false`.
         self.hydrated = input.complete;
         let mut woke = if self.needs_reepoch(input.prev_cursor) {
-            self.reepoch(input.prev_cursor, &input.dropped)
+            self.reepoch(input.prev_cursor)
         } else {
             self.trim(input.prev_cursor);
             false
         };
         for sample in input.samples {
             if input.dropped.contains(&sample.id) {
-                self.remove_in_flight(&sample.id);
                 continue;
             }
             match sample.state {
                 TargetSampleState::Finished { payload_size } => {
                     self.remove_in_flight(&sample.id);
-                    woke |= self.push(FutureCompletion {
-                        id: sample.id,
-                        state: CompletionState::Finished { payload_size },
-                    });
+                    woke |= self.push(
+                        FutureCompletion {
+                            id: sample.id,
+                            state: CompletionState::Finished { payload_size },
+                        },
+                        now,
+                    );
                 }
                 TargetSampleState::Failed => {
                     self.remove_in_flight(&sample.id);
-                    woke |= self.push(FutureCompletion {
-                        id: sample.id,
-                        state: CompletionState::Failed,
-                    });
+                    woke |= self.push(
+                        FutureCompletion {
+                            id: sample.id,
+                            state: CompletionState::Failed,
+                        },
+                        now,
+                    );
                 }
                 TargetSampleState::Pending => {
                     if input.dead_tags.contains(&sample.holder_tag) {
                         self.remove_in_flight(&sample.id);
-                        woke |= self.push(FutureCompletion {
-                            id: sample.id,
-                            state: CompletionState::Failed,
-                        });
+                        woke |= self.push(
+                            FutureCompletion {
+                                id: sample.id,
+                                state: CompletionState::Failed,
+                            },
+                            now,
+                        );
                     } else {
                         woke |= self.insert_in_flight(sample.id, sample.holder_tag, now);
                     }
@@ -428,10 +480,13 @@ impl Queue {
             .collect();
         for id in dead_ids {
             self.remove_in_flight(&id);
-            woke |= self.push(FutureCompletion {
-                id,
-                state: CompletionState::Failed,
-            });
+            woke |= self.push(
+                FutureCompletion {
+                    id,
+                    state: CompletionState::Failed,
+                },
+                now,
+            );
         }
         self.live_members = input.live_members;
         if woke {
@@ -484,6 +539,7 @@ impl Queue {
     fn reconcile_holder(
         &mut self, holder_tag: u32, snapshot: &[RequestId], live_samples: Option<Vec<TargetSample>>,
     ) {
+        let now = Instant::now();
         let mut woke = false;
         match live_samples {
             None => {
@@ -494,10 +550,13 @@ impl Queue {
                         .is_some_and(|entry| entry.holder_tag == holder_tag);
                     if tracked {
                         self.remove_in_flight(&id);
-                        woke |= self.push(FutureCompletion {
-                            id,
-                            state: CompletionState::Failed,
-                        });
+                        woke |= self.push(
+                            FutureCompletion {
+                                id,
+                                state: CompletionState::Failed,
+                            },
+                            now,
+                        );
                     }
                 }
             }
@@ -519,19 +578,25 @@ impl Queue {
                         Some(TargetSampleState::Pending) => {}
                         Some(TargetSampleState::Finished { payload_size }) => {
                             self.remove_in_flight(&id);
-                            woke |= self.push(FutureCompletion {
-                                id,
-                                state: CompletionState::Finished {
-                                    payload_size: *payload_size,
+                            woke |= self.push(
+                                FutureCompletion {
+                                    id,
+                                    state: CompletionState::Finished {
+                                        payload_size: *payload_size,
+                                    },
                                 },
-                            });
+                                now,
+                            );
                         }
                         Some(TargetSampleState::Failed) | None => {
                             self.remove_in_flight(&id);
-                            woke |= self.push(FutureCompletion {
-                                id,
-                                state: CompletionState::Failed,
-                            });
+                            woke |= self.push(
+                                FutureCompletion {
+                                    id,
+                                    state: CompletionState::Failed,
+                                },
+                                now,
+                            );
                         }
                     }
                 }
@@ -546,17 +611,23 @@ impl Queue {
                         TargetSampleState::Pending => {}
                         TargetSampleState::Finished { payload_size } => {
                             self.remove_in_flight(&sample.id);
-                            woke |= self.push(FutureCompletion {
-                                id: sample.id,
-                                state: CompletionState::Finished { payload_size },
-                            });
+                            woke |= self.push(
+                                FutureCompletion {
+                                    id: sample.id,
+                                    state: CompletionState::Finished { payload_size },
+                                },
+                                now,
+                            );
                         }
                         TargetSampleState::Failed => {
                             self.remove_in_flight(&sample.id);
-                            woke |= self.push(FutureCompletion {
-                                id: sample.id,
-                                state: CompletionState::Failed,
-                            });
+                            woke |= self.push(
+                                FutureCompletion {
+                                    id: sample.id,
+                                    state: CompletionState::Failed,
+                                },
+                                now,
+                            );
                         }
                     }
                 }
@@ -573,10 +644,31 @@ impl Queue {
         }
     }
 
-    fn list_in_flight(&mut self) -> Vec<TargetSample> {
+    fn drop_samples(&mut self, ids: &[RequestId]) {
+        for &id in ids {
+            if id.sample_tag().is_some() {
+                self.remove_in_flight(&id);
+                self.record_completed(id);
+            }
+        }
+        if !self.events.is_empty() {
+            let dropped: HashSet<RequestId> = ids.iter().copied().collect();
+            self.events
+                .retain(|event| !dropped.contains(&event.completion.id));
+        }
+    }
+
+    /// Lists non-holder in-flight backup entries plus unread completion events
+    /// whose holder is another server (`holder_tag != owner_tag`), so a
+    /// higher-ranked server that joins or resumes after this queue converted a
+    /// dead holder's sample into an unread event can still hydrate that
+    /// completion while local-holder state stays authoritative in `Held`.
+    fn list_backups(&mut self) -> Vec<TargetSample> {
         self.sweep(Instant::now());
-        self.in_flight
+        let mut samples: Vec<TargetSample> = self
+            .in_flight
             .iter()
+            .filter(|(_, entry)| entry.holder_tag != self.owner_tag)
             .map(|(id, entry)| {
                 TargetSample {
                     id: *id,
@@ -584,7 +676,31 @@ impl Queue {
                     state: TargetSampleState::Pending,
                 }
             })
-            .collect()
+            .collect();
+        for event in &self.events {
+            let id = event.completion.id;
+            if self.in_flight.contains_key(&id) {
+                continue;
+            }
+            let Some(holder_tag) = id.sample_tag() else {
+                continue;
+            };
+            if holder_tag == self.owner_tag {
+                continue;
+            }
+            let state = match event.completion.state {
+                CompletionState::Finished { payload_size } => {
+                    TargetSampleState::Finished { payload_size }
+                }
+                CompletionState::Failed => TargetSampleState::Failed,
+            };
+            samples.push(TargetSample {
+                id,
+                holder_tag,
+                state,
+            });
+        }
+        samples
     }
 
     fn is_empty(&self) -> bool {
@@ -693,8 +809,7 @@ impl Queues {
         }
     }
 
-    /// Drops tracked/backup in-flight entries once their payloads have been
-    /// acknowledged by the client.
+    /// Clears tracked/backup in-flight entries without touching queued events.
     pub(super) fn clear_in_flight(&self, target: &FuturesTarget, ids: &[RequestId]) {
         if ids.is_empty() {
             return;
@@ -704,12 +819,25 @@ impl Queues {
         }
     }
 
-    /// Lists in-flight (and backup) entries held here for `target`.
-    pub(super) fn list_in_flight(&self, target: &FuturesTarget) -> Vec<TargetSample> {
+    /// Drops tracked/backup in-flight entries and unread queued events for
+    /// client-acknowledged ids, recording them as completed so a later
+    /// hydration cannot re-deliver an entry from a peer that missed cleanup.
+    pub(super) fn drop_samples(&self, target: &FuturesTarget, ids: &[RequestId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(queue) = self.queues.lock().get_mut(target) {
+            queue.drop_samples(ids);
+        }
+    }
+
+    /// Lists in-flight backup entries and remote-holder unread completion
+    /// events held here for `target`.
+    pub(super) fn list_backups(&self, target: &FuturesTarget) -> Vec<TargetSample> {
         self.queues
             .lock()
             .get_mut(target)
-            .map_or_else(Vec::new, Queue::list_in_flight)
+            .map_or_else(Vec::new, Queue::list_backups)
     }
 
     /// Removes `target` if it holds no events, in-flight entries, or completed
@@ -1179,6 +1307,122 @@ mod tests {
         assert!(
             !queues_b.needs_hydration(&target, batch_b.cursor, &members),
             "follow-up poll on the same saturated home must not re-hydrate unnecessarily"
+        );
+    }
+
+    // Catches losing unread remote-holder completions when a higher-ranked
+    // server joins or resumes and hydrates from this backup queue, leaking
+    // local-holder `in_flight` or `events` entries out of `list_backups`,
+    // re-delivering an acknowledged id after a missed backup `DropSamples`,
+    // and retaining expired unread events indefinitely.
+    #[test]
+    fn list_backups_exposes_remote_unread_events_until_dropped() {
+        let local_tag = 30_u32;
+        let remote_tag = 10_u32;
+        let queues = Queues::new(local_tag);
+        let target = target("alpha", 0);
+        let member = ServerId(Uuid::now_v7());
+        let remote_failed = RequestId::sample(SystemTime::now(), remote_tag, 0);
+        let remote_finished = RequestId::sample(SystemTime::now(), remote_tag, 1);
+        let local_started = RequestId::sample(SystemTime::now(), local_tag, 2);
+        let local_finished = RequestId::sample(SystemTime::now(), local_tag, 3);
+
+        queues.notify(&target, remote_failed, remote_tag, SampleEvent::Failed);
+        queues.notify(
+            &target,
+            remote_finished,
+            remote_tag,
+            SampleEvent::Finished { payload_size: 42 },
+        );
+        queues.notify(&target, local_started, local_tag, SampleEvent::Started);
+        queues.notify(
+            &target,
+            local_finished,
+            local_tag,
+            SampleEvent::Finished { payload_size: 7 },
+        );
+
+        let listed = queues.list_backups(&target);
+        assert_eq!(
+            listed,
+            vec![
+                TargetSample {
+                    id: remote_failed,
+                    holder_tag: remote_tag,
+                    state: TargetSampleState::Failed,
+                },
+                TargetSample {
+                    id: remote_finished,
+                    holder_tag: remote_tag,
+                    state: TargetSampleState::Finished { payload_size: 42 },
+                },
+            ],
+            "list_backups must expose unread remote events and omit local-tag in_flight and events"
+        );
+
+        queues.drop_samples(&target, &[remote_failed, remote_finished]);
+        assert!(
+            queues.list_backups(&target).is_empty(),
+            "drop_samples must remove acknowledged unread events from list_backups"
+        );
+
+        // Even on a fresh home that first learns of an acknowledged id via
+        // `HydrateInput::dropped`, a later re-hydration offering a stale backup
+        // event from a peer that missed `DropSamples` must not re-deliver it.
+        let fresh_home = Queues::new(40);
+        fresh_home.hydrate(
+            &target,
+            HydrateInput {
+                prev_cursor: 0,
+                samples: Vec::new(),
+                dead_tags: HashSet::from([remote_tag]),
+                dropped: HashSet::from([remote_failed]),
+                live_members: vec![member],
+                complete: true,
+            },
+        );
+        fresh_home.mark_unhydrated(&target);
+        fresh_home.hydrate(
+            &target,
+            HydrateInput {
+                prev_cursor: 0,
+                samples: vec![TargetSample {
+                    id: remote_failed,
+                    holder_tag: remote_tag,
+                    state: TargetSampleState::Failed,
+                }],
+                dead_tags: HashSet::from([remote_tag]),
+                dropped: HashSet::new(),
+                live_members: vec![member],
+                complete: true,
+            },
+        );
+        assert!(
+            matches!(fresh_home.poll(&target, 0), PollStep::Wait { .. }),
+            "acknowledged ids recorded on hydrate must suppress late re-delivery"
+        );
+
+        // Unread completion events expire past SAMPLE_TTL during sweep so
+        // unacknowledged 410 failures do not linger indefinitely on non-home
+        // queues while other traffic refreshes `touched`.
+        let mut queue = Queue::new(local_tag);
+        queue.apply(remote_failed, remote_tag, SampleEvent::Failed);
+        assert_eq!(
+            queue.list_backups().len(),
+            1,
+            "fresh unread remote event must be listed before SAMPLE_TTL"
+        );
+        queue.sweep(Instant::now() + SAMPLE_TTL + Duration::from_secs(1));
+        assert!(
+            queue.list_backups().is_empty(),
+            "unread completion events must expire once SAMPLE_TTL elapses"
+        );
+
+        let mut empty = Queue::new(local_tag);
+        empty.drop_samples(&[RequestId(Uuid::now_v7())]);
+        assert!(
+            empty.is_empty(),
+            "non-sample ids in retrieved_request_ids must not populate completed memory"
         );
     }
 }

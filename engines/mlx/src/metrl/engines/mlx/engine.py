@@ -55,12 +55,17 @@ def _load(config: BaseConfig) -> Loaded:
     for name, parameter in cast(list[tuple[str, mx.array]], tree_flatten(model.parameters())):
         digest.update(f"{name}:{parameter.dtype}:{parameter.shape}".encode())
         digest.update(memoryview(parameter))
-    layers = lora.wrap(model)
+    layers, checkpointed = lora.wrap(model)
+    vocab = model_config["vocab_size"]
+    backbone = _detect_backbone(model, layers[lora.UNEMBEDDING], vocab)
+    mx.clear_cache()
     return Loaded(
         model=cast(LanguageModel, model),
+        backbone=backbone,
+        checkpointed=checkpointed,
         tokenizer=tokenizer,
         layers=layers,
-        vocab=model_config["vocab_size"],
+        vocab=vocab,
         eos=frozenset(tokenizer.eos_token_ids),
         described=Base(
             name=config.name,
@@ -76,3 +81,23 @@ def _load(config: BaseConfig) -> Loaded:
             },
         ),
     )
+
+
+def _detect_backbone(model: nn.Module, unembed: lora.Lora, vocab: int) -> lora.Backbone | None:
+    """Returns `model.model` when projecting its hidden states through
+    `unembed` reproduces `model(...)` exactly, enabling chunked unembedding
+    without bypassing post-projection transforms like logit softcapping."""
+    inner = getattr(model, "model", None)
+    if not isinstance(inner, nn.Module):
+        return None
+    probe = mx.array([[0, min(1, vocab - 1)]], dtype=mx.int32)
+    try:
+        direct = cast(mx.array, model(probe))
+        hidden = cast(mx.array, inner(probe))
+        split = lora.project(unembed, hidden)
+        mx.eval(direct, split)
+    except Exception:
+        return None
+    if not bool(mx.array_equal(direct, split).item()):
+        return None
+    return cast(lora.Backbone, inner)

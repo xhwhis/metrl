@@ -32,6 +32,13 @@ class LanguageModel(Protocol):
     def __call__(self, inputs: mx.array, cache: list[KVCache] | None = None) -> mx.array: ...
 
 
+class Backbone(Protocol):
+    """The hidden-state trunk (`model.model`) of an `mlx_lm` model: token ids
+    of shape (batch, length) to hidden states of shape (batch, length, dim)."""
+
+    def __call__(self, inputs: mx.array) -> mx.array: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Delta:
     """`scale · x @ a @ b`, with `a` of shape (in, rank) and `b` of shape (rank, out)."""
@@ -75,16 +82,57 @@ class TiedUnembedding(Lora):
         return self.adapted(x, self.base.as_linear(x))
 
 
-def wrap(model: nn.Module) -> dict[str, Lora]:
-    """Wraps every target linear of `model` and its unembedding, and returns
-    the wrappers by path, such as `model.layers.0.self_attn.q_proj`, the path
-    PEFT names it by."""
+class CheckpointedLayer(nn.Module):
+    """Wraps a transformer layer so backward passes recompute its activations
+    instead of keeping them resident across every layer. Active LoRA deltas are
+    passed explicitly across `mx.checkpoint`; when `checkpoint` is false
+    (sampling and forward-only calls), the wrapped layer runs directly."""
+
+    def __init__(self, layer: nn.Module, loras: tuple[Lora, ...]) -> None:
+        super().__init__()
+        self.layer = layer
+        self.loras = loras
+        self.checkpoint = False
+
+    def __call__(self, x: mx.array, *args: object, **kwargs: object) -> mx.array:
+        if not self.checkpoint:
+            return cast(mx.array, self.layer(x, *args, **kwargs))
+        active = [(layer, layer.delta) for layer in self.loras if layer.delta is not None]
+        arrays = tuple((delta.a, delta.b) for _, delta in active)
+        scales = tuple(delta.scale for _, delta in active)
+
+        def forward(hidden: mx.array, deltas: tuple[tuple[mx.array, mx.array], ...]) -> mx.array:
+            for (layer, _), (a, b), scale in zip(active, deltas, scales, strict=True):
+                layer.delta = Delta(a, b, scale)
+            return cast(mx.array, self.layer(hidden, *args, **kwargs))
+
+        try:
+            return mx.checkpoint(forward)(x, arrays)
+        finally:
+            for layer, delta in active:
+                layer.delta = delta
+
+
+def project(unembed: Lora, hidden: mx.array) -> mx.array:
+    """Projects hidden states through the wrapped unembedding, handling both
+    a standalone `lm_head` and a tied `embed_tokens`."""
+    if isinstance(unembed, TiedUnembedding):
+        return unembed.as_linear(hidden)
+    return unembed(hidden)
+
+
+def wrap(model: nn.Module) -> tuple[dict[str, Lora], tuple[CheckpointedLayer, ...]]:
+    """Wraps every target linear of `model` and its unembedding, installs a
+    `CheckpointedLayer` around each transformer layer, and returns the wrapped
+    LoRAs by PEFT path together with the checkpointed layers."""
     wrapped: dict[str, Lora] = {}
+    checkpointed: list[CheckpointedLayer] = []
     layers = cast(list[nn.Module], model.layers)
     if not layers:
         raise ValueError("cannot apply LoRA to a model without layers")
     for index, layer in enumerate(layers):
         replaced = []
+        layer_loras: list[Lora] = []
         for name, module in layer.named_modules():
             leaf = name.rsplit(".", 1)[-1]
             if leaf in ATTN_MODULES:
@@ -97,10 +145,14 @@ def wrap(model: nn.Module) -> dict[str, Lora]:
                 raise ValueError(f"cannot apply LoRA to {name}, a {type(module).__name__}")
             lora = Lora(module, *_dims(module), group)
             replaced.append((name, lora))
+            layer_loras.append(lora)
             wrapped[f"model.layers.{index}.{name}"] = lora
         if not replaced:
             raise ValueError(f"cannot apply LoRA to layer {index}: no target modules found")
         layer.update_modules(tree_unflatten(replaced))
+        cp = CheckpointedLayer(layer, tuple(layer_loras))
+        layers[index] = cp
+        checkpointed.append(cp)
     # `mlx_lm` models without an `lm_head` project with their tied embedding.
     head = getattr(model, UNEMBEDDING, None)
     if isinstance(head, nn.Linear | nn.QuantizedLinear):
@@ -113,7 +165,7 @@ def wrap(model: nn.Module) -> dict[str, Lora]:
             raise ValueError("cannot apply LoRA to the unembedding of this model")
         wrapped[UNEMBEDDING] = TiedUnembedding(embedding, *_dims(embedding), "unembed")
         cast(nn.Module, inner).update_modules({"embed_tokens": wrapped[UNEMBEDDING]})
-    return wrapped
+    return wrapped, tuple(checkpointed)
 
 
 def selected_layers(layers: Mapping[str, Lora], lora_layers: LoraLayers) -> dict[str, Lora]:

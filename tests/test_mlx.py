@@ -1069,4 +1069,41 @@ def test_mlx_forward_backward_custom_and_max_tokens_none(cluster: Cluster) -> No
         )
         assert chunked.sequences[0].tokens == capped.sequences[0].tokens[:1]
 
+        # Multi-chunk (> 512 token) training exercises chunked unembedding VJP
+        # (including a zero-weight first chunk) and layer activation
+        # checkpointing, lowering loss for both full and unembed-only LoRA
+        # without leaving checkpointing enabled for later sampling.
+        long_len = 600
+        long_seq = [PROMPT[i % len(PROMPT)] for i in range(long_len + 1)]
+        long_datum = tinker.Datum(
+            model_input=tinker.ModelInput.from_ints(long_seq[:-1]),
+            loss_fn_inputs={
+                "target_tokens": tinker.TensorData(data=long_seq[1:], dtype="int64"),
+                "weights": tinker.TensorData(
+                    data=[0.0] * 512 + [1.0] * (long_len - 512), dtype="float32"
+                ),
+            },
+        )
+        unembed_only = await client.create_lora_training_client(
+            base_model=BASE,
+            rank=4,
+            seed=17,
+            train_attn=False,
+            train_mlp=False,
+            train_unembed=True,
+        )
+        for model_client in (training, unembed_only):
+            before_long = await model_client.forward([long_datum], "cross_entropy")
+            fb_long = await model_client.forward_backward([long_datum], "cross_entropy")
+            assert fb_long.metrics["loss:sum"] == pytest.approx(
+                before_long.metrics["loss:sum"], rel=1e-4, abs=1e-4
+            )
+            await model_client.optim_step(ADAM)
+            after_long = await model_client.forward([long_datum], "cross_entropy")
+            assert after_long.metrics["loss:sum"] < before_long.metrics["loss:sum"]
+        after_sample = await sampler.sample(
+            near_full, 1, tinker.SamplingParams(max_tokens=1, temperature=0, stop=[])
+        )
+        assert after_sample.sequences[0].tokens == capped.sequences[0].tokens[:1]
+
     asyncio.run(run())

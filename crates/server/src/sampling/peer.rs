@@ -21,7 +21,9 @@ use tonic::Status;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
-use super::futures::{CompletionState, FutureCompletion, FuturesBatch, SampleEvent};
+use super::futures::{
+    CompletionState, DropScope, FutureCompletion, FuturesBatch, ListScope, SampleEvent,
+};
 use super::held::{FuturesTarget, SampleResult, TargetSample, TargetSampleState};
 use crate::ServerError;
 
@@ -332,12 +334,13 @@ impl Peers {
     /// Queries `peer` for its live/backup samples of `target`, optionally
     /// verifying that `peer` still holds `expected_tag`.
     pub(super) async fn list_target_samples(
-        &self, peer: &Server, target: &FuturesTarget, expected_tag: Option<u32>,
+        &self, peer: &Server, target: &FuturesTarget, expected_tag: Option<u32>, scope: ListScope,
     ) -> Result<ListedTarget, Report<ServerError>> {
         let channel = self.channel(&peer.peer_addr)?;
         let mut call = tonic::Request::new(ListTargetSamplesRequest {
             target: Some(proto_target(target)),
             expected_tag,
+            include_backups: matches!(scope, ListScope::HeldAndBackups),
         });
         call.set_timeout(COORD_TIMEOUT);
         let response = match peer_client(channel).list_target_samples(call).await {
@@ -381,7 +384,7 @@ impl Peers {
     /// Returns `Gone` when `peer` refuses connections so backup callers can
     /// fall over to the next ranked peer.
     pub(super) async fn drop_samples(
-        &self, peer: &Server, target: &FuturesTarget, ids: &[RequestId],
+        &self, peer: &Server, target: &FuturesTarget, ids: &[RequestId], scope: DropScope,
     ) -> Result<(), Report<ServerError>> {
         if ids.is_empty() {
             return Ok(());
@@ -390,6 +393,7 @@ impl Peers {
         let mut call = tonic::Request::new(DropSamplesRequest {
             target: Some(proto_target(target)),
             request_ids: ids.iter().map(|id| id.0.to_string()).collect(),
+            clear_events: matches!(scope, DropScope::Acked),
         });
         call.set_timeout(COORD_TIMEOUT);
         match peer_client(channel).drop_samples(call).await {

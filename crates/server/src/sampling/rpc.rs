@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::futures::{CompletionState, SampleEvent};
+use super::futures::{CompletionState, DropScope, ListScope, SampleEvent};
 use super::held::{FuturesTarget, SampleResult, TargetSampleState};
 use super::peer::MAX_WAIT;
 use super::service::Sampling;
@@ -180,9 +180,14 @@ impl PeerService for Service {
     ) -> Result<Response<ListTargetSamplesResponse>, Status> {
         let request = request.into_inner();
         let target = parse_target(request.target)?;
+        let scope = if request.include_backups {
+            ListScope::HeldAndBackups
+        } else {
+            ListScope::HeldOnly
+        };
         let Some(samples) = self
             .sampling
-            .local_list_target(&target, request.expected_tag)
+            .local_list_target(&target, request.expected_tag, scope)
         else {
             return Ok(Response::new(ListTargetSamplesResponse {
                 wrong_tag: true,
@@ -224,7 +229,12 @@ impl PeerService for Service {
             .iter()
             .map(|id| parse_request_id(id))
             .collect::<Result<Vec<_>, _>>()?;
-        self.sampling.local_drop_samples(&target, &ids);
+        let scope = if request.clear_events {
+            DropScope::Acked
+        } else {
+            DropScope::InFlightOnly
+        };
+        self.sampling.local_drop_samples(&target, &ids, scope);
         Ok(Response::new(DropSamplesResponse {}))
     }
 }

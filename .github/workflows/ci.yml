@@ -67,7 +67,7 @@ jobs:
         run: cargo +nightly shear
 
       - name: spell check
-        uses: crate-ci/typos@v1
+        uses: crate-ci/typos@v1.53.0
 
       - name: taplo
         run: |

@@ -13,7 +13,9 @@ use metrl_types::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::futures::{FuturesBatch, HydrateInput, PollStep, Queues, SampleEvent};
+use super::futures::{
+    DropScope, FuturesBatch, HydrateInput, ListScope, PollStep, Queues, SampleEvent,
+};
 use super::held::{
     Admitted, CancelOutcome, ExpiredBackup, FuturesTarget, Held, HeldOutcome, PendingGuard,
     SampleResult, TargetSample, TargetSampleState,
@@ -755,27 +757,38 @@ impl Sampling {
         true
     }
 
-    /// Lists live held samples and backup in-flight entries for `target`, or
-    /// returns `None` when `expected_tag` does not match this process's tag.
+    /// Lists locally held samples (and, for `HeldAndBackups`, non-holder backup
+    /// `in_flight` entries plus remote-holder unread completion events) for
+    /// `target`, or returns `None` when `expected_tag` does not match this
+    /// process's tag.
     pub(super) fn local_list_target(
-        &self, target: &FuturesTarget, expected_tag: Option<u32>,
+        &self, target: &FuturesTarget, expected_tag: Option<u32>, scope: ListScope,
     ) -> Option<Vec<TargetSample>> {
         if expected_tag.is_some_and(|tag| tag != self.held.tag()) {
             return None;
         }
         let mut samples = self.held.list_target(target);
-        let held_ids: HashSet<RequestId> = samples.iter().map(|sample| sample.id).collect();
-        for backup in self.queues.list_in_flight(target) {
-            if !held_ids.contains(&backup.id) {
-                samples.push(backup);
+        if matches!(scope, ListScope::HeldAndBackups) {
+            let held_ids: HashSet<RequestId> = samples.iter().map(|sample| sample.id).collect();
+            for backup in self.queues.list_backups(target) {
+                if !held_ids.contains(&backup.id) {
+                    samples.push(backup);
+                }
             }
         }
         Some(samples)
     }
 
-    pub(super) fn local_drop_samples(&self, target: &FuturesTarget, ids: &[RequestId]) {
-        self.held.drop_samples(target, ids);
-        self.queues.clear_in_flight(target, ids);
+    pub(super) fn local_drop_samples(
+        &self, target: &FuturesTarget, ids: &[RequestId], scope: DropScope,
+    ) {
+        match scope {
+            DropScope::InFlightOnly => self.queues.clear_in_flight(target, ids),
+            DropScope::Acked => {
+                self.queues.drop_samples(target, ids);
+                self.held.drop_samples(target, ids);
+            }
+        }
     }
 
     /// Runs a `retrieve_futures` poll on this server as the target's home.
@@ -986,7 +999,8 @@ impl Sampling {
     }
 
     /// Batch-drops replicated backup `in_flight` entries on the exact peers
-    /// that acknowledged `Started` for samples that expired in `observe()`.
+    /// that acknowledged `Started` for samples that expired in `observe()`,
+    /// leaving unread completion events intact.
     async fn drop_expired_backups(&self, expired: Vec<ExpiredBackup>) {
         #[derive(Hash, PartialEq, Eq)]
         struct BackupBatchKey {
@@ -1017,58 +1031,41 @@ impl Sampling {
         futures_util::future::join_all(batches.into_iter().filter_map(|(key, ids)| {
             let peer = live.get(&key.peer)?;
             Some(async move {
-                drop(self.peers.drop_samples(peer, &key.target, &ids).await);
+                drop(
+                    self.peers
+                        .drop_samples(peer, &key.target, &ids, DropScope::InFlightOnly)
+                        .await,
+                );
             })
         }))
         .await;
     }
 
     /// Drops acknowledged sample payloads on their holder servers and clears
-    /// replicated `Started` backup entries on the top ranked peers.
+    /// tracked `in_flight` entries and unread completion events across all live
+    /// peers, recording the ids as completed.
     async fn drop_retrieved(&self, target: &FuturesTarget, retrieved: &[RequestId]) {
-        struct PeerDrops {
-            peer: Server,
-            ids: Vec<RequestId>,
-        }
-        let mut by_tag: HashMap<u32, Vec<RequestId>> = HashMap::new();
-        for &id in retrieved {
-            if let Some(tag) = id.sample_tag() {
-                by_tag.entry(tag).or_default().push(id);
-            }
-        }
-        self.queues.clear_in_flight(target, retrieved);
-        if let Some(local_ids) = by_tag.remove(&self.held.tag()) {
+        self.queues.drop_samples(target, retrieved);
+        let local_tag = self.held.tag();
+        let local_ids: Vec<RequestId> = retrieved
+            .iter()
+            .copied()
+            .filter(|id| id.sample_tag() == Some(local_tag))
+            .collect();
+        if !local_ids.is_empty() {
             self.held.drop_samples(target, &local_ids);
         }
-        let mut drops: HashMap<ServerId, PeerDrops> = HashMap::new();
-        for backup in self
-            .peers
-            .rank(target)
+        let active = self.peers.active();
+        let peers: Vec<Server> = active
+            .live
             .into_iter()
             .filter(|server| server.id != self.server)
-            .take(STARTED_REPLICAS)
-        {
-            drops.insert(
-                backup.id,
-                PeerDrops {
-                    peer: backup,
-                    ids: retrieved.to_vec(),
-                },
-            );
-        }
-        for (tag, ids) in by_tag {
-            if let Some(holder) = self.view.server_by_tag(tag)
-                && holder.alive()
-                && !drops.contains_key(&holder.id)
-            {
-                drops.insert(holder.id, PeerDrops { peer: holder, ids });
-            }
-        }
-        futures_util::future::join_all(drops.into_values().map(|entry| {
+            .collect();
+        futures_util::future::join_all(peers.iter().map(|peer| {
             async move {
                 drop(
                     self.peers
-                        .drop_samples(&entry.peer, target, &entry.ids)
+                        .drop_samples(peer, target, retrieved, DropScope::Acked)
                         .await,
                 );
             }
@@ -1087,10 +1084,25 @@ impl Sampling {
             tag: u32,
             outcome: Result<ListedTarget, Report<ServerError>>,
         }
-        let mut samples = self.local_list_target(target, None).unwrap_or_default();
+        let local_tag = self.held.tag();
+        let mut samples = Vec::new();
+        let mut backups = Vec::new();
+        for sample in self
+            .local_list_target(target, None, ListScope::HeldAndBackups)
+            .unwrap_or_default()
+        {
+            if sample.holder_tag == local_tag {
+                samples.push(sample);
+            } else {
+                backups.push(sample);
+            }
+        }
         let active = self.peers.active();
         let mut dead_tags = active.dead_tags.clone();
-        let mut live_tags = HashSet::from([self.held.tag()]);
+        // This process is live even if its own CDC view still sees its renewed
+        // `servers` row expired right after resume.
+        dead_tags.remove(&local_tag);
+        let mut live_tags = HashSet::from([local_tag]);
         let mut complete = true;
         let others: Vec<Server> = active
             .live
@@ -1102,7 +1114,7 @@ impl Sampling {
             async move {
                 let outcome = self
                     .peers
-                    .list_target_samples(peer, target, Some(peer.tag))
+                    .list_target_samples(peer, target, Some(peer.tag), ListScope::HeldAndBackups)
                     .await;
                 PeerListed {
                     tag: peer.tag,
@@ -1113,8 +1125,15 @@ impl Sampling {
         for PeerListed { tag, outcome } in futures_util::future::join_all(queries).await {
             match outcome {
                 Ok(ListedTarget::Live(peer_samples)) => {
+                    dead_tags.remove(&tag);
                     live_tags.insert(tag);
-                    samples.extend(peer_samples);
+                    for sample in peer_samples {
+                        if sample.holder_tag == tag {
+                            samples.push(sample);
+                        } else {
+                            backups.push(sample);
+                        }
+                    }
                 }
                 Ok(ListedTarget::WrongTag) => {
                     dead_tags.insert(tag);
@@ -1128,12 +1147,12 @@ impl Sampling {
                 }
             }
         }
-        // Any pending entry naming a holder tag absent from live servers (such
-        // as a server that stopped cleanly and deleted its row) is already
-        // dead.
-        let unknown_tags: Vec<u32> = samples
+        // Any backup or unread remote completion naming a holder tag absent
+        // from live servers (such as a server that stopped cleanly and deleted
+        // its row) is checked against Postgres so dead tags resolve before
+        // hydrate.
+        let unknown_tags: Vec<u32> = backups
             .iter()
-            .filter(|sample| matches!(sample.state, TargetSampleState::Pending))
             .map(|sample| sample.holder_tag)
             .filter(|tag| !live_tags.contains(tag) && !dead_tags.contains(tag))
             .collect::<HashSet<_>>()
@@ -1141,7 +1160,12 @@ impl Sampling {
             .collect();
         for tag in unknown_tags {
             match self.server_by_tag(tag).await {
-                Ok(Some(holder)) if !active.is_dead(&holder) => {}
+                Ok(Some(holder)) if !active.is_dead(&holder) => {
+                    // Holder is live in Postgres but was missing from our CDC
+                    // view and never queried; force re-hydration on the next
+                    // poll.
+                    complete = false;
+                }
                 Ok(_) => {
                     dead_tags.insert(tag);
                 }
@@ -1151,6 +1175,7 @@ impl Sampling {
                 }
             }
         }
+        merge_hydrated_backups(&mut samples, backups, &live_tags, &dead_tags);
         self.queues.hydrate(
             target,
             HydrateInput {
@@ -1195,7 +1220,7 @@ impl Sampling {
                 };
                 match self
                     .peers
-                    .list_target_samples(&holder, target, Some(tag))
+                    .list_target_samples(&holder, target, Some(tag), ListScope::HeldOnly)
                     .await
                 {
                     Ok(ListedTarget::Live(samples)) => {
@@ -1267,4 +1292,35 @@ fn retryable_worker_error(status: &tonic::Status) -> bool {
             | tonic::Code::Aborted
             | tonic::Code::ResourceExhausted
     )
+}
+
+/// Appends non-holder backup entries whose holder did not answer
+/// `ListTargetSamples`, keeping live holders authoritative so a resumed backup
+/// that missed `DropSamples` cannot resurrect a dropped sample. Pending backups
+/// precede unread completion events, which apply only once the holder is dead
+/// and normalize to `Failed` so clients skip dead-holder payload reservations
+/// and peer iteration order stays deterministic.
+fn merge_hydrated_backups(
+    samples: &mut Vec<TargetSample>, backups: Vec<TargetSample>, live_tags: &HashSet<u32>,
+    dead_tags: &HashSet<u32>,
+) {
+    let mut unread_dead = Vec::new();
+    for backup in backups {
+        if live_tags.contains(&backup.holder_tag) {
+            continue;
+        }
+        match backup.state {
+            TargetSampleState::Pending => samples.push(backup),
+            TargetSampleState::Finished { .. } | TargetSampleState::Failed => {
+                if dead_tags.contains(&backup.holder_tag) {
+                    unread_dead.push(TargetSample {
+                        id: backup.id,
+                        holder_tag: backup.holder_tag,
+                        state: TargetSampleState::Failed,
+                    });
+                }
+            }
+        }
+    }
+    samples.extend(unread_dead);
 }

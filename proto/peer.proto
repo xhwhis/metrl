@@ -125,6 +125,10 @@ message ListTargetSamplesRequest {
   FuturesTarget target = 1;
   // When set, answers `wrong_tag = true` if this server holds another tag.
   optional uint32 expected_tag = 2;
+  // When true, include non-holder backup entries and unread remote-holder
+  // completion events alongside locally held samples (used by hydration;
+  // remote holder liveness probes set this to false).
+  bool include_backups = 3;
 }
 
 message TargetSample {
@@ -145,6 +149,11 @@ message ListTargetSamplesResponse {
 message DropSamplesRequest {
   FuturesTarget target = 1;
   repeated string request_ids = 2;
+  // When true (client ack via `retrieved_request_ids`), also drop held
+  // payloads, remove matching unread completion events, and record the ids as
+  // completed; when false (holder `observe()` expiry), clear only backup
+  // `in_flight` entries.
+  bool clear_events = 3;
 }
 
 message DropSamplesResponse {}

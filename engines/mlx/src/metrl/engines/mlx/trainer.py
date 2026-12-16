@@ -1,11 +1,20 @@
 import math
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 from metrl.engines.mlx import lora, loss
-from metrl.engines.mlx.model import Loaded, score
+from metrl.engines.mlx.model import (
+    SCORE_CHUNK_SIZE,
+    Loaded,
+    checkpointing,
+    chunk_logprobs,
+    hidden_states,
+    score,
+    score_hidden,
+)
 from metrl.worker import (
     AdamParams,
     AdapterWeights,
@@ -261,12 +270,16 @@ class Trainer:
         step = mx.value_and_grad(_objective)
         for example in examples:
             if backward:
-                (value, logprobs, log_ratio), gradients = step(model.weights, model, example, spec)
+                value, logprobs, log_ratio, gradients = _backward_example(
+                    model, example, spec, step
+                )
                 pending = gradients if pending is None else tree_map(mx.add, pending, gradients)
                 mx.eval(value, logprobs, log_ratio, pending)
             else:
-                value, logprobs, log_ratio = _objective(model.weights, model, example, spec)
+                value, logprobs, log_ratio = _forward_example(model, example, spec)
                 mx.eval(value, logprobs, log_ratio)
+            if example.tokens.size > SCORE_CHUNK_SIZE:
+                mx.clear_cache()
             total += float(value)
             if isinstance(spec, loss.Gspo):
                 lr = float(log_ratio)
@@ -361,3 +374,174 @@ def _objective(
     logprobs = score(model.base.model, example.tokens, example.targets)
     value, log_ratio = loss.evaluate(spec, logprobs, example.inputs)
     return value, logprobs, log_ratio
+
+
+def _forward_example(
+    model: _Model, example: loss.Example, spec: loss.Loss
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Evaluates loss and target logprobs without retaining activations; uses
+    chunked unembedding when `example` exceeds `SCORE_CHUNK_SIZE`."""
+    base = model.base
+    if base.backbone is None or example.tokens.size <= SCORE_CHUNK_SIZE:
+        return _objective(model.weights, model, example, spec)
+    lora.install(base.layers, _deltas(model, model.weights))
+    hidden = hidden_states(base.backbone, example.tokens)
+    mx.eval(hidden)
+    logprobs = score_hidden(base.layers[lora.UNEMBEDDING], hidden, example.targets)
+    value, log_ratio = loss.evaluate(spec, logprobs, example.inputs)
+    return value, logprobs, log_ratio
+
+
+def _backward_example(
+    model: _Model,
+    example: loss.Example,
+    spec: loss.Loss,
+    step: Callable[
+        [Weights, _Model, loss.Example, loss.Loss],
+        tuple[tuple[mx.array, mx.array, mx.array], Weights],
+    ],
+) -> tuple[mx.array, mx.array, mx.array, Weights]:
+    """Computes loss, target logprobs, GSPO log-ratio, and exact LoRA gradients
+    with layer activation checkpointing; sequences longer than
+    `SCORE_CHUNK_SIZE` run chunked head VJP so only one chunk of float32 logits
+    is materialized at once."""
+    base = model.base
+    backbone = base.backbone
+    if backbone is None or example.tokens.size <= SCORE_CHUNK_SIZE:
+        with checkpointing(base.checkpointed):
+            (value, logprobs, log_ratio), gradients = step(model.weights, model, example, spec)
+            return value, logprobs, log_ratio, gradients
+    return _backward_chunked(model, backbone, example, spec)
+
+
+def _backward_chunked(
+    model: _Model,
+    backbone: lora.Backbone,
+    example: loss.Example,
+    spec: loss.Loss,
+) -> tuple[mx.array, mx.array, mx.array, Weights]:
+    """Exact two-phase backward for long sequences: evaluates hidden states
+    without autograd, differentiates the loss over chunked unembedding slices
+    (skipping chunks whose cotangent is identically zero), then propagates
+    `d_hidden` through the checkpointed transformer layers."""
+    base = model.base
+    unembed = base.layers[lora.UNEMBEDDING]
+    lora.install(base.layers, _deltas(model, model.weights))
+    hidden = hidden_states(backbone, example.tokens)
+    mx.eval(hidden)
+    logprobs = score_hidden(unembed, hidden, example.targets)
+
+    def loss_only(lp: mx.array) -> tuple[mx.array, mx.array]:
+        return loss.evaluate(spec, lp, example.inputs)
+
+    (value, log_ratio), d_logprobs = cast(
+        tuple[tuple[mx.array, mx.array], mx.array],
+        mx.value_and_grad(loss_only)(logprobs),
+    )
+    mx.eval(value, log_ratio, logprobs, d_logprobs)
+    if bool(mx.all(d_logprobs == 0.0).item()):
+        return value, logprobs, log_ratio, cast(Weights, tree_map(mx.zeros_like, model.weights))
+
+    head_w = model.weights.get(lora.UNEMBEDDING)
+    body_w = {path: arrs for path, arrs in model.weights.items() if path != lora.UNEMBEDDING}
+    need_body = bool(body_w)
+    scale = lora.ALPHA / model.rank
+    d_hidden_chunks: list[mx.array] = []
+    d_head_a: mx.array | None = None
+    d_head_b: mx.array | None = None
+
+    for start in range(0, example.tokens.size, SCORE_CHUNK_SIZE):
+        end = min(start + SCORE_CHUNK_SIZE, example.tokens.size)
+        d_lp_chunk = d_logprobs[start:end]
+        h_chunk = hidden[start:end]
+        if bool(mx.all(d_lp_chunk == 0.0).item()):
+            if need_body:
+                d_hidden_chunks.append(mx.zeros_like(h_chunk))
+            continue
+        d_h_chunk, d_a_chunk, d_b_chunk = _head_vjp_chunk(
+            unembed,
+            h_chunk,
+            example.targets[start:end],
+            d_lp_chunk,
+            head_w,
+            scale,
+            need_body=need_body,
+        )
+        to_eval: list[mx.array] = []
+        if d_h_chunk is not None:
+            d_hidden_chunks.append(d_h_chunk)
+            to_eval.append(d_h_chunk)
+        if d_a_chunk is not None and d_b_chunk is not None:
+            d_head_a = d_a_chunk if d_head_a is None else d_head_a + d_a_chunk
+            d_head_b = d_b_chunk if d_head_b is None else d_head_b + d_b_chunk
+            to_eval.extend((d_head_a, d_head_b))
+        mx.eval(*to_eval)
+
+    del hidden
+    mx.clear_cache()
+
+    gradients: Weights = {}
+    if head_w is not None:
+        gradients[lora.UNEMBEDDING] = {
+            "a": mx.zeros_like(head_w["a"]) if d_head_a is None else d_head_a,
+            "b": mx.zeros_like(head_w["b"]) if d_head_b is None else d_head_b,
+        }
+    if need_body:
+        d_hidden = (
+            d_hidden_chunks[0]
+            if len(d_hidden_chunks) == 1
+            else mx.concatenate(d_hidden_chunks, axis=0)
+        )
+        mx.eval(d_hidden)
+        del d_hidden_chunks
+
+        def body_surrogate(body_weights: Weights) -> mx.array:
+            lora.install(base.layers, _deltas(model, body_weights))
+            recomputed = hidden_states(backbone, example.tokens)
+            return (recomputed.astype(mx.float32) * d_hidden.astype(mx.float32)).sum()
+
+        with checkpointing(base.checkpointed):
+            d_body = cast(Weights, mx.grad(body_surrogate)(body_w))
+            mx.eval(d_body)
+        gradients.update(d_body)
+    return value, logprobs, log_ratio, gradients
+
+
+def _head_vjp_chunk(
+    unembed: lora.Lora,
+    h_chunk: mx.array,
+    t_chunk: mx.array,
+    d_lp_chunk: mx.array,
+    head_w: dict[str, mx.array] | None,
+    scale: float,
+    *,
+    need_body: bool,
+) -> tuple[mx.array | None, mx.array | None, mx.array | None]:
+    """One chunk of unembedding VJP, returning `(d_hidden, d_head_a, d_head_b)`
+    for whichever sides are being trained."""
+    try:
+        if head_w is not None and need_body:
+
+            def head_both(hc: mx.array, ha: mx.array, hb: mx.array) -> mx.array:
+                unembed.delta = lora.Delta(ha, hb, scale)
+                return chunk_logprobs(unembed, hc, t_chunk)
+
+            _, cotangents = mx.vjp(head_both, [h_chunk, head_w["a"], head_w["b"]], [d_lp_chunk])
+            return cotangents[0], cotangents[1], cotangents[2]
+        if head_w is not None:
+
+            def head_only(ha: mx.array, hb: mx.array) -> mx.array:
+                unembed.delta = lora.Delta(ha, hb, scale)
+                return chunk_logprobs(unembed, h_chunk, t_chunk)
+
+            _, cotangents = mx.vjp(head_only, [head_w["a"], head_w["b"]], [d_lp_chunk])
+            return None, cotangents[0], cotangents[1]
+
+        def body_only(hc: mx.array) -> mx.array:
+            unembed.delta = None
+            return chunk_logprobs(unembed, hc, t_chunk)
+
+        _, cotangents = mx.vjp(body_only, [h_chunk], [d_lp_chunk])
+        return cotangents[0], None, None
+    finally:
+        unembed.delta = None
