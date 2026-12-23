@@ -116,7 +116,7 @@ fail = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 insta = "1"
-jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
+jemalloc_pprof = { version = "0.10", features = ["symbolize"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
@@ -152,7 +152,7 @@ sha2 = "0.11"
 shuttle = "0.9"
 shuttle-tokio = { version = "1", features = ["rt", "shuttle", "sync", "time"] }
 thiserror = "2"
-tikv-jemallocator = { version = "0.7", features = [
+tikv-jemallocator = { version = "0.8", features = [
   "profiling",
   "unprefixed_malloc_on_supported_platforms",
 ] }

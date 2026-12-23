@@ -183,8 +183,13 @@ impl Store {
     /// or `lora_modules`, and then records no bases of its own; the previous
     /// registration goes all the same, so its models can move.
     pub async fn register_worker(
-        &self, id: WorkerId, addr: &str, bases: &[Base], ttl: Duration,
+        &self, id: WorkerId, addr: &str, bases: &[Base], max_engine_calls: std::num::NonZeroU32,
+        ttl: Duration,
     ) -> Result<Vec<String>, Report<MetaError>> {
+        let Ok(max_engine_calls) = i32::try_from(max_engine_calls.get()) else {
+            return Err(Report::new(MetaError::QUERY)
+                .attach("max_engine_calls must fit in a positive int4"));
+        };
         let mut client = self.client().await?;
         let transaction = client
             .transaction()
@@ -216,7 +221,7 @@ impl Store {
             let extended = transaction
                 .execute(
                     include_str!("../../sql/extend_worker.sql"),
-                    &[&id.0, &addr, &Json(bases), &ttl],
+                    &[&id.0, &addr, &Json(bases), &max_engine_calls, &ttl],
                 )
                 .await
                 .change_context(MetaError::QUERY)?;
@@ -224,7 +229,7 @@ impl Store {
                 transaction
                     .execute(
                         include_str!("../../sql/upsert_worker.sql"),
-                        &[&id.0, &addr, &Json(bases), &ttl],
+                        &[&id.0, &addr, &Json(bases), &max_engine_calls, &ttl],
                     )
                     .await
                     .change_context(MetaError::QUERY)?;

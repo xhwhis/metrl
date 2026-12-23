@@ -33,6 +33,7 @@ CREATE TABLE workers (
     id uuid PRIMARY KEY,
     addr text NOT NULL,
     bases jsonb NOT NULL,
+    max_engine_calls integer NOT NULL CHECK (max_engine_calls > 0),
     alive_until timestamptz NOT NULL,
     registered_at timestamptz NOT NULL DEFAULT now()
 );

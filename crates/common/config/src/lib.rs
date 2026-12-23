@@ -117,6 +117,7 @@ pub struct WorkerConfig {
     /// Engine calls that run at once. The engine computes one call at a time,
     /// so the rest wait here, where they are shared among their orgs by
     /// weight, instead of in the engine's arrival order.
+    #[serde(deserialize_with = "positive_i32_usize")]
     pub max_engine_calls: NonZeroUsize,
     /// Adapters the sampler keeps loaded, least recently used evicted first;
     /// 8 when left out.
@@ -132,6 +133,22 @@ pub struct WorkerConfig {
 
 fn cached_adapters() -> NonZeroUsize {
     NonZeroUsize::new(8).expect("8 is not zero")
+}
+
+/// Positive integer that fits in Postgres `int4`, matching worker registration.
+fn positive_i32_usize<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroUsize, D::Error> {
+    use serde::de::Error;
+    let value = NonZeroUsize::deserialize(deserializer)?;
+    if i32::try_from(value.get()).is_err() {
+        return Err(D::Error::custom(format!(
+            "max_engine_calls {} must be at most {}",
+            value.get(),
+            i32::MAX
+        )));
+    }
+    Ok(value)
 }
 
 /// Where task inputs, outputs, and checkpoints live. Credentials come from

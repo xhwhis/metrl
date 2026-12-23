@@ -1,6 +1,8 @@
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use metrl_config::WorkerConfig;
+use metrl_types::Role;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -69,6 +71,27 @@ impl BaseConfig {
     #[getter]
     fn path(&self) -> Option<&str> {
         self.0.path.as_deref()
+    }
+
+    /// Roles configured for this base (`"trainer"`, `"sampler"`, or both).
+    #[getter]
+    fn roles(&self) -> Vec<&'static str> {
+        self.0
+            .roles
+            .iter()
+            .map(|role| {
+                match role {
+                    Role::Trainer => "trainer",
+                    Role::Sampler => "sampler",
+                }
+            })
+            .collect()
+    }
+
+    /// Optional context length override from `worker.toml`.
+    #[getter]
+    fn max_context_length(&self) -> Option<u32> {
+        self.0.max_context_length.map(NonZeroU32::get)
     }
 }
 

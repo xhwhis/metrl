@@ -79,6 +79,11 @@ test-mlx: up _wheel
     cargo build -p metrl-bin --bin metrl-server --features failpoints
     uv run --no-sync pytest -q tests/test_mlx.py
 
+# Disaggregated GPU E2E on Megatron trainer + SGLang sampler; Linux CUDA only, outside `check`
+test-gpu:
+    cargo build -p metrl-bin --bin metrl-server --features failpoints
+    uv run --no-sync pytest -q tests/test_gpu.py
+
 # Everything CI checks except the stable toolchain, image build, and macOS MLX job
 check: _wheel lint test
 

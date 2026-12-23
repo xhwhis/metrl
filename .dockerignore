@@ -2,6 +2,7 @@
 .github
 target
 .venv
+.venv-*
 .pytest_cache
 .ruff_cache
 .rumdl_cache
@@ -10,7 +11,9 @@ python/metrl/_core.*.so
 python/metrl/_core.pyi
 docs
 tests
-scripts
+scripts/*
+!scripts/install_megatron.sh
+!scripts/install_sglang.sh
 *.md
 compose.yaml
 justfile

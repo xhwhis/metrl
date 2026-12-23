@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use error_stack::Report;
 use metrl_error::ErrorKind;
 use metrl_worker::WorkerError;
@@ -8,6 +5,7 @@ use pyo3::exceptions::{PyBaseException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyTuple, PyType};
 use pyo3_async_runtimes::TaskLocals;
+use tokio_util::sync::CancellationToken;
 
 /// A Python trainer or sampler whose coroutines run on the worker's event
 /// loop.
@@ -29,13 +27,14 @@ impl Engine {
         &self, method: &'static str,
         args: impl FnOnce(Python<'_>, Context) -> PyResult<Py<PyTuple>> + Send,
     ) -> Result<Py<PyAny>, Report<WorkerError>> {
-        self.call_cancellable(method, Arc::new(AtomicBool::new(false)), args)
+        self.call_cancellable(method, CancellationToken::new(), args)
             .await
     }
 
-    /// Like [`Self::call`], wiring `cancel` into `Context::is_cancelled`.
+    /// Like [`Self::call`], wiring `cancel` into `Context::is_cancelled` and
+    /// `Context::wait_cancelled`.
     pub(crate) async fn call_cancellable(
-        &self, method: &'static str, cancel: Arc<AtomicBool>,
+        &self, method: &'static str, cancel: CancellationToken,
         args: impl FnOnce(Python<'_>, Context) -> PyResult<Py<PyTuple>> + Send,
     ) -> Result<Py<PyAny>, Report<WorkerError>> {
         use tracing::Instrument;
@@ -72,12 +71,12 @@ impl Engine {
 }
 
 /// What every engine call carries first. `span(name)` times a phase of the
-/// call, such as loading an adapter, in its trace; `is_cancelled()` reports
-/// whether a server explicitly cancelled a sampling call.
+/// call, such as loading an adapter, in its trace; `is_cancelled()` and
+/// `wait_cancelled()` report when a server explicitly cancels a sampling call.
 #[pyclass(frozen, module = "metrl._core")]
 pub(crate) struct Context {
     pub(crate) trace: metrl_telemetry::trace::Context,
-    cancel: Arc<AtomicBool>,
+    cancel: CancellationToken,
 }
 
 #[pymethods]
@@ -98,7 +97,13 @@ impl Context {
     /// True once a server explicitly cancelled this call; samplers check it
     /// between decode steps to stop early.
     fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.is_cancelled()
+    }
+
+    /// Completes once a server explicitly cancelled this call; async samplers
+    /// await it alongside generation to abort in-flight work immediately.
+    async fn wait_cancelled(&self) {
+        self.cancel.clone().cancelled_owned().await;
     }
 }
 

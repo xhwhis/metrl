@@ -299,7 +299,7 @@ def test_python_logs_join_the_worker_log_as_json_lines() -> None:
     `METRL_LOG`'s level and `METRL_LOG_FORMAT`'s lines, even for a message that
     is not valid UTF-8, such as a file name `os.fsdecode` gave."""
     env = os.environ | {"METRL_LOG": "info", "METRL_LOG_FORMAT": "jsonl"}
-    command = [sys.executable, "-I", "-c", LOGGING, "config/worker.toml", str(uuid.uuid7())]
+    command = [sys.executable, "-I", "-c", LOGGING, "config/worker.toml", str(uuid.uuid4())]
     logged = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
     records = [json.loads(line) for line in logged.stdout.splitlines()]
     python = [record for record in records if record["target"] == "python"]

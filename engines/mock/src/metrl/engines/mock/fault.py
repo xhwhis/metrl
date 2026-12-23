@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections import Counter
 from dataclasses import dataclass
+from typing import Self
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,7 @@ class Faults:
         self._calls: Counter[str] = Counter()
 
     @classmethod
-    def from_env(cls) -> Faults:
+    def from_env(cls) -> Self:
         return cls(os.environ.get("METRL_MOCK_FAULT", ""))
 
     async def before(self, method: str) -> None:

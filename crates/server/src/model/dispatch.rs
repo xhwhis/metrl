@@ -18,7 +18,7 @@ use metrl_proto::worker::{
 };
 use metrl_telemetry::metric;
 use metrl_types::{
-    AdamParams, CheckpointKind, ErrorCategory, Outcome, RequestId, Restore, Role, Seq, TaskInput,
+    AdamParams, CheckpointKind, ErrorCategory, Outcome, RequestId, Restore, Seq, TaskInput,
     WorkerId,
 };
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,7 @@ use tonic::{Code, Status};
 use uuid::Uuid;
 
 use crate::Workers;
-use crate::registry::Live;
+use crate::registry::{Live, TrainerClaim};
 
 /// Optimizer steps between auto checkpoints, so recovery replays about this
 /// many steps and the tasks between them.
@@ -44,7 +44,9 @@ pub(super) struct Owner {
 
 /// The trainer this generation runs the model's tasks on.
 pub(super) struct Binding {
-    worker: Option<WorkerId>,
+    /// Holds the model's trainer placement credit in [`Workers`] until it
+    /// switches trainers or the actor stops.
+    worker: Option<TrainerClaim>,
     /// The trainer `models.worker_id` names, as this generation last read or
     /// recorded it. Tasks run only on a recorded trainer, so only its state
     /// follows the log; any other drops what it holds for the model.
@@ -89,7 +91,11 @@ impl Binding {
             .filter(|task| matches!(task.outcome, Some(Outcome::OptimStep { .. })))
             .count();
         Self {
-            worker: lease.worker,
+            worker: lease.worker.map(|worker| {
+                owner
+                    .workers
+                    .claim_trainer(lease.model, lease.generation, worker)
+            }),
             recorded: lease.worker,
             unrecorded: None,
             bound: false,
@@ -283,7 +289,12 @@ async fn end_dispatch(owner: &Owner, binding: Binding) -> Finished {
 /// generation owns the model.
 async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> bool {
     let lease = &owner.lease;
-    let Some(worker) = binding.worker.filter(|_| binding.bound) else {
+    let Some(worker) = binding
+        .worker
+        .as_ref()
+        .filter(|_| binding.bound)
+        .map(TrainerClaim::worker)
+    else {
         return true;
     };
     let prefix = metrl_object::auto_checkpoint(&task.org, lease.model, task.seq, lease.generation);
@@ -672,36 +683,67 @@ pub(super) async fn fail_missing(owner: Owner, seq: Seq) -> Finished {
     }
 }
 
+/// Returns the bound live trainer, or picks the least-loaded live trainer for
+/// the model when it has no live trainer yet.
+async fn resolve_trainer(owner: &Owner, binding: &mut Binding) -> Result<Live, Attempt> {
+    if let Some(live) = binding
+        .worker
+        .as_ref()
+        .and_then(|claim| owner.workers.get(claim.worker()))
+    {
+        return Ok(live);
+    }
+    // A trainer that is gone took the model's state with it; another one
+    // rebuilds it.
+    let active = tokio::select! {
+        biased;
+        () = owner.ended.cancelled() => return Err(Attempt::Ended),
+        active = owner.store.active_model_workers() => {
+            match active {
+                Ok(active) => active,
+                Err(report) => {
+                    tracing::warn!(error = ?report, "cannot read active trainer loads");
+                    return Err(Attempt::Retry {
+                        after: Duration::from_secs(1),
+                    });
+                }
+            }
+        }
+    };
+    if owner.ended.is_cancelled() {
+        return Err(Attempt::Ended);
+    }
+    let lease = &owner.lease;
+    match owner.workers.pick_trainer(
+        lease.model,
+        lease.generation,
+        &lease.base,
+        &lease.base_revision,
+        active,
+    ) {
+        Ok((live, claim)) => {
+            binding.worker = Some(claim);
+            binding.bound = false;
+            Ok(live)
+        }
+        Err(report) => {
+            tracing::warn!(error = ?report, "waiting for a trainer");
+            Err(Attempt::Retry {
+                after: Duration::from_secs(1),
+            })
+        }
+    }
+}
+
 /// Binds the trainer if this generation has not, then runs the task on it.
 async fn attempt(owner: &Owner, task: &Task, sent: &mut Sent, binding: &mut Binding) -> Attempt {
     if owner.ended.is_cancelled() {
         return Attempt::Ended;
     }
     let lease = &owner.lease;
-    let mut live = match binding.worker.and_then(|id| owner.workers.get(id)) {
-        Some(live) => live,
-        // A trainer that is gone took the model's state with it; another one
-        // rebuilds it.
-        None => {
-            match owner.workers.pick(
-                &lease.base,
-                &lease.base_revision,
-                Role::Trainer,
-                lease.model.to_string().as_bytes(),
-            ) {
-                Ok(live) => {
-                    binding.worker = Some(live.id);
-                    binding.bound = false;
-                    live
-                }
-                Err(report) => {
-                    tracing::warn!(error = ?report, "waiting for a trainer");
-                    return Attempt::Retry {
-                        after: Duration::from_secs(1),
-                    };
-                }
-            }
-        }
+    let mut live = match resolve_trainer(owner, binding).await {
+        Ok(live) => live,
+        Err(attempt) => return attempt,
     };
     if !binding.bound {
         let at = match bind(owner, &mut live, binding).await {

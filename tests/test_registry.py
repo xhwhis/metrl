@@ -1,5 +1,9 @@
 import hashlib
+import json
+import os
+import struct
 import subprocess
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -7,6 +11,9 @@ import grpc
 import httpx
 import pytest
 from conftest import SERVER, WORKER, Cluster, free_ports, spawn, wait_for
+from metrl._core import BaseConfig, Config
+from metrl.worker import inspect_hf_base
+from training import create, outcome, submit
 
 
 def _grpc_health(addr: str, service: str) -> int:
@@ -269,3 +276,537 @@ def test_dead_worker_expires_and_sweeps(cluster: Cluster, tmp_path: Path) -> Non
             "sweeps never deleted the expired worker row",
             timeout=15,
         )
+
+
+def test_trainer_placement_balances_concurrent_models_and_reuses_ended_slots(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """Four concurrent training models across four trainers land one per
+    trainer instead of colliding on rendezvous hashes; ending one session frees
+    its trainer for the next model; a second wave of four fills 2 per trainer;
+    killing one trainer fails its two models over onto two distinct survivors."""
+    extra_workers: list[tuple[str, subprocess.Popen[bytes]]] = []
+    with ExitStack() as stack:
+        for idx in range(3):
+            grpc_port, system_port = free_ports(2)
+            addr = f"127.0.0.1:{grpc_port}"
+            env = cluster.worker_env | {
+                "METRL_GRPC_ADDR": addr,
+                "METRL_SYSTEM_ADDR": f"127.0.0.1:{system_port}",
+            }
+            log = stack.enter_context((tmp_path / f"worker-{idx + 2}.log").open("wb"))
+            proc = spawn(stack, [WORKER], env, log)
+            extra_workers.append((addr, proc))
+
+        expected_addrs = {
+            cluster.worker_env["METRL_GRPC_ADDR"],
+            *(addr for addr, _ in extra_workers),
+        }
+        wait_for(
+            lambda: expected_addrs.issubset(set(cluster.psql("worker_addrs").splitlines())),
+            "all four trainer workers never registered",
+            timeout=15,
+        )
+        # Create org keys after all four workers registered; `cluster.key` waits
+        # for CDC to deliver the key, so the server's view holds all four workers.
+        alpha = {"X-API-Key": cluster.key("alpha")}
+        beta = {"X-API-Key": cluster.key("beta")}
+
+        client = stack.enter_context(httpx.Client(base_url=cluster.url, timeout=30))
+        sessions = [
+            (
+                alpha,
+                client.post("/api/v1/create_session", headers=alpha).json()["session_id"],
+            ),
+            (
+                alpha,
+                client.post("/api/v1/create_session", headers=alpha).json()["session_id"],
+            ),
+            (
+                beta,
+                client.post("/api/v1/create_session", headers=beta).json()["session_id"],
+            ),
+            (
+                beta,
+                client.post("/api/v1/create_session", headers=beta).json()["session_id"],
+            ),
+        ]
+
+        # Phase 1: create four models across two orgs and dispatch their first
+        # forward_backward concurrently so all four pick trainers simultaneously.
+        wave1 = [create(client, headers, sid, 0) for headers, sid in sessions]
+        wave1_reqs = [
+            (headers, submit(client, headers, model, 1))
+            for (headers, _), model in zip(sessions, wave1, strict=True)
+        ]
+        for headers, req_id in wave1_reqs:
+            outcome(client, headers, req_id)
+
+        wave1_workers = [cluster.psql("model_worker", model=m) for m in wave1]
+        assert all(wave1_workers), f"expected all models to record a trainer, got {wave1_workers}"
+        assert sorted(Counter(wave1_workers).values()) == [1, 1, 1, 1], (
+            f"expected 4 concurrent models to spread [1, 1, 1, 1], got {wave1_workers}"
+        )
+
+        # Phase 2: end the first session, wait until its model releases its
+        # trainer, then start a new model; it must refill that vacated trainer.
+        ended_headers, ended_session = sessions[0]
+        vacated_worker = wave1_workers[0]
+        resp = client.post(f"/api/v1/sessions/{ended_session}/finish", headers=ended_headers)
+        assert resp.status_code == 200
+        wait_for(
+            lambda: cluster.psql("model_worker", model=wave1[0]) == "",
+            "ended model never released its trainer",
+            timeout=15,
+        )
+
+        refill_session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        refill_model = create(client, alpha, refill_session, 0)
+        outcome(client, alpha, submit(client, alpha, refill_model, 1))
+        refill_worker = cluster.psql("model_worker", model=refill_model)
+        assert refill_worker == vacated_worker, (
+            f"expected replacement model to fill vacated trainer {vacated_worker}, "
+            f"got {refill_worker}"
+        )
+
+        # Phase 3: four more concurrent models bring the cluster to 8 active
+        # models, spreading evenly [2, 2, 2, 2] across all four trainers.
+        wave2_sessions = [
+            (alpha, refill_session, 1),
+            (alpha, sessions[1][1], 1),
+            (beta, sessions[2][1], 1),
+            (beta, sessions[3][1], 1),
+        ]
+        wave2 = [create(client, headers, sid, seq) for headers, sid, seq in wave2_sessions]
+        wave2_reqs = [
+            (headers, submit(client, headers, model, 1))
+            for (headers, _, _), model in zip(wave2_sessions, wave2, strict=True)
+        ]
+        for headers, req_id in wave2_reqs:
+            outcome(client, headers, req_id)
+
+        active_entries = [
+            (alpha, refill_model),
+            (alpha, wave1[1]),
+            (beta, wave1[2]),
+            (beta, wave1[3]),
+            *(
+                (headers, model)
+                for (headers, _, _), model in zip(wave2_sessions, wave2, strict=True)
+            ),
+        ]
+        active_workers = [cluster.psql("model_worker", model=m) for _, m in active_entries]
+        assert sorted(Counter(active_workers).values()) == [2, 2, 2, 2], (
+            f"expected 8 active models to spread [2, 2, 2, 2], got {active_workers}"
+        )
+
+        # Phase 4: stop one trainer cleanly and dispatch seq 2 across all 8
+        # models concurrently; the 6 models on live survivors stay put while
+        # the 2 models from the stopped trainer fail over onto two distinct
+        # survivors ([2, 3, 3], never [2, 2, 4]).
+        stopped_addr, stopped_proc = extra_workers[0]
+        stopped_proc.terminate()
+        stopped_proc.wait(timeout=10)
+        wait_for(
+            lambda: stopped_addr not in cluster.psql("worker_addrs").splitlines(),
+            "stopped trainer never unregistered",
+            timeout=15,
+        )
+        # Advance CDC past the worker removal before dispatching seq 2.
+        cluster.key("failover-sync")
+
+        failover_reqs = [
+            (headers, submit(client, headers, model, 2)) for headers, model in active_entries
+        ]
+        for headers, req_id in failover_reqs:
+            outcome(client, headers, req_id)
+
+        failover_workers = [cluster.psql("model_worker", model=m) for _, m in active_entries]
+        stayed = sum(
+            before == after for before, after in zip(active_workers, failover_workers, strict=True)
+        )
+        assert stayed == 6, (
+            f"expected the 6 models on surviving trainers to stay put, got {stayed} "
+            f"(before={active_workers}, after={failover_workers})"
+        )
+        assert sorted(Counter(failover_workers).values()) == [2, 3, 3], (
+            f"expected the 2 failing-over models to spread onto two distinct survivors "
+            f"[2, 3, 3], got {failover_workers}"
+        )
+
+
+def _write_safetensors(path: Path, shapes: dict[str, list[int]]) -> None:
+    """Writes a header-only `.safetensors` fixture whose header declares `shapes`."""
+    header: dict[str, object] = {}
+    offset = 0
+    for name, shape in shapes.items():
+        header[name] = {
+            "dtype": "BF16",
+            "shape": shape,
+            "data_offsets": [offset, offset],
+        }
+    raw_header = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(raw_header)) + raw_header)
+
+
+def _hf_base_config(
+    tmp_path: Path,
+    ckpt_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str = "test/moe",
+) -> BaseConfig:
+    for key in list(os.environ):
+        if key.startswith("METRL_"):
+            monkeypatch.delenv(key, raising=False)
+    toml_path = tmp_path / "worker.toml"
+    toml_path.write_text(
+        "\n".join(
+            [
+                'grpc_addr = "127.0.0.1:7590"',
+                'system_addr = "127.0.0.1:7591"',
+                'servers = ["http://127.0.0.1:7581"]',
+                "max_engine_calls = 1",
+                "[engine]",
+                'name = "mock"',
+                "[object]",
+                f'url = "file://{tmp_path.as_posix()}"',
+                "[[bases]]",
+                f'name = "{name}"',
+                f'path = "{ckpt_dir.as_posix()}"',
+                'roles = ["trainer"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return Config.load(str(toml_path)).bases[0]
+
+
+def _make_hf_checkpoint(
+    tmp_path: Path,
+    *,
+    config: dict[str, object],
+    shards: dict[str, dict[str, list[int]]],
+    index: dict[str, str] | None = None,
+) -> Path:
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir(exist_ok=True)
+    (ckpt_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    for shard_name, shapes in shards.items():
+        _write_safetensors(ckpt_dir / shard_name, shapes)
+    if index is not None:
+        (ckpt_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": index}),
+            encoding="utf-8",
+        )
+    return ckpt_dir
+
+
+def _moe_config(
+    *, hidden_size: int = 32, num_experts: int | None = 4, vlm: bool = False
+) -> dict[str, object]:
+    text: dict[str, object] = {
+        "vocab_size": 128,
+        "hidden_size": hidden_size,
+        "num_hidden_layers": 1,
+        "max_position_embeddings": 2048,
+    }
+    if num_experts is not None:
+        text["num_experts"] = num_experts
+    if vlm:
+        return {
+            "model_type": "qwen4_moe",
+            "tie_word_embeddings": True,
+            "text_config": text,
+        }
+    return {"model_type": "qwen3_moe", "tie_word_embeddings": False, **text}
+
+
+def _valid_moe_tensors(
+    *,
+    prefix: str = "model.layers.0",
+    experts: int = 4,
+    hidden_size: int = 32,
+    inter: int = 12,
+    tied_head: bool = False,
+) -> dict[str, list[int]]:
+    tensors: dict[str, list[int]] = {
+        f"{prefix}.self_attn.q_proj.weight": [48, hidden_size],
+        f"{prefix}.mlp.shared_expert.down_proj.weight": [hidden_size, inter],
+        f"{prefix}.mlp.experts.gate_up_proj": [experts, 2 * inter, hidden_size],
+        f"{prefix}.mlp.experts.down_proj": [experts, hidden_size, inter],
+    }
+    if tied_head:
+        embed_prefix = "model.language_model" if ".language_model." in prefix else "model"
+        tensors[f"{embed_prefix}.embed_tokens.weight"] = [128, hidden_size]
+    else:
+        tensors["lm_head.weight"] = [128, hidden_size]
+    return tensors
+
+
+# Catches 3-D packed MoE discovery regressions: VLM layer prefixes, asymmetric
+# `[E, out, in]` dimension mapping, shared_expert, and tied embed_tokens unembed.
+def test_inspect_packed_3d_moe_vlm_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = _make_hf_checkpoint(
+        tmp_path,
+        config=_moe_config(hidden_size=32, num_experts=4, vlm=True),
+        shards={
+            "model.safetensors": _valid_moe_tensors(
+                prefix="model.language_model.layers.0",
+                experts=4,
+                hidden_size=32,
+                inter=12,
+                tied_head=True,
+            )
+        },
+    )
+    base_cfg = _hf_base_config(tmp_path, ckpt, monkeypatch)
+    spec = inspect_hf_base(base_cfg, ckpt, max_lora_rank=16, unembed_lora=True)
+
+    assert spec.layer_prefix == "model.language_model.layers"
+    modules = spec.base.lora_modules
+    assert set(modules) == {
+        "model.language_model.layers.0.self_attn.q_proj",
+        "model.language_model.layers.0.mlp.shared_expert.down_proj",
+        "model.language_model.layers.0.mlp.experts.gate_up_proj",
+        "model.language_model.layers.0.mlp.experts.down_proj",
+        "lm_head",
+    }
+    gate_up = modules["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+    assert (gate_up.input_dims, gate_up.output_dims, gate_up.group, gate_up.num_experts) == (
+        32,
+        24,
+        "mlp",
+        4,
+    )
+    down = modules["model.language_model.layers.0.mlp.experts.down_proj"]
+    assert (down.input_dims, down.output_dims, down.group, down.num_experts) == (
+        12,
+        32,
+        "mlp",
+        4,
+    )
+    shared = modules["model.language_model.layers.0.mlp.shared_expert.down_proj"]
+    assert (shared.input_dims, shared.output_dims, shared.group, shared.num_experts) == (
+        12,
+        32,
+        "mlp",
+        0,
+    )
+    q_proj = modules["model.language_model.layers.0.self_attn.q_proj"]
+    assert (q_proj.input_dims, q_proj.output_dims, q_proj.group, q_proj.num_experts) == (
+        32,
+        48,
+        "attn",
+        0,
+    )
+    head = modules["lm_head"]
+    assert (head.input_dims, head.output_dims, head.group, head.num_experts) == (
+        32,
+        128,
+        "unembed",
+        0,
+    )
+
+
+# Catches accepting unsupported MoE layouts (per-expert unpacked 2-D, unfused
+# 3-D gate/up, non-3-D expert tensors, `num_experts < 2`, plural
+# `shared_experts`, missing partner tensor, intermediate-dim mismatch, or
+# per-layer / cross-layer expert-count mismatch).
+@pytest.mark.parametrize(
+    ("config", "tensors", "match"),
+    [
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.0.gate_proj.weight": [12, 32],
+                "lm_head.weight": [128, 32],
+            },
+            "unpacked per-expert MoE",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_proj": [4, 12, 32],
+                "model.layers.0.mlp.experts.down_proj": [4, 32, 12],
+                "lm_head.weight": [128, 32],
+            },
+            "unfused 3-D MoE",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.up_proj.weight": [4, 12, 32],
+                "lm_head.weight": [128, 32],
+            },
+            "unfused 3-D MoE",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_up_proj.weight": [24, 32],
+                "lm_head.weight": [128, 32],
+            },
+            "expected 3-D",
+        ),
+        (
+            _moe_config(num_experts=None),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_up_proj": [1, 24, 32],
+                "model.layers.0.mlp.experts.down_proj": [1, 32, 12],
+                "lm_head.weight": [128, 32],
+            },
+            "expected >= 2",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_moe_tensors(experts=4),
+                "model.layers.0.mlp.shared_experts.down_proj.weight": [32, 12],
+            },
+            "plural mlp.shared_experts",
+        ),
+        (
+            _moe_config(num_experts=8),
+            _valid_moe_tensors(experts=4),
+            "has 4 experts, expected 8",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "lm_head.weight": [128, 32],
+            },
+            "configures 4 experts",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_up_proj": [4, 24, 32],
+                "lm_head.weight": [128, 32],
+            },
+            "missing packed expert tensor",
+        ),
+        (
+            _moe_config(num_experts=None),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_up_proj": [4, 24, 32],
+                "model.layers.0.mlp.experts.down_proj": [6, 32, 12],
+                "lm_head.weight": [128, 32],
+            },
+            "mixes expert counts",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                "model.layers.0.self_attn.q_proj.weight": [48, 32],
+                "model.layers.0.mlp.experts.gate_up_proj": [4, 25, 32],
+                "model.layers.0.mlp.experts.down_proj": [4, 32, 12],
+                "lm_head.weight": [128, 32],
+            },
+            "mismatched expert intermediate dims",
+        ),
+        (
+            _moe_config(num_experts=None),
+            {
+                **_valid_moe_tensors(prefix="model.layers.0", experts=4),
+                **_valid_moe_tensors(prefix="model.layers.1", experts=8),
+            },
+            "mixes MoE expert counts across layers",
+        ),
+    ],
+)
+def test_inspect_rejects_invalid_moe_layouts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, object],
+    tensors: dict[str, list[int]],
+    match: str,
+) -> None:
+    ckpt = _make_hf_checkpoint(tmp_path, config=config, shards={"model.safetensors": tensors})
+    base_cfg = _hf_base_config(tmp_path, ckpt, monkeypatch)
+    with pytest.raises(ValueError, match=match):
+        inspect_hf_base(base_cfg, ckpt, max_lora_rank=16, unembed_lora=True)
+
+
+# Catches transposed `[E, in, out]` 3-D MoE checkpoints, including the case
+# where `2 * inter == hidden_size` makes `gate_up_proj` square on axes 1 and 2.
+@pytest.mark.parametrize(
+    ("hidden_size", "gate_up_shape", "down_shape"),
+    [
+        # gate_up_proj transposed `[E, hidden_size, 2*inter]`.
+        (32, [4, 32, 24], [4, 32, 12]),
+        # `2 * inter == hidden_size == 16` so gate_up_proj is `[4, 16, 16]`;
+        # down_proj `[4, 8, 16]` catches `[E, in, out]` transposition.
+        (16, [4, 16, 16], [4, 8, 16]),
+    ],
+)
+def test_inspect_rejects_transposed_3d_moe_axes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hidden_size: int,
+    gate_up_shape: list[int],
+    down_shape: list[int],
+) -> None:
+    ckpt = _make_hf_checkpoint(
+        tmp_path,
+        config=_moe_config(hidden_size=hidden_size, num_experts=4),
+        shards={
+            "model.safetensors": {
+                "model.layers.0.self_attn.q_proj.weight": [hidden_size, hidden_size],
+                "model.layers.0.mlp.experts.gate_up_proj": gate_up_shape,
+                "model.layers.0.mlp.experts.down_proj": down_shape,
+                "lm_head.weight": [128, hidden_size],
+            }
+        },
+    )
+    base_cfg = _hf_base_config(tmp_path, ckpt, monkeypatch)
+    with pytest.raises(ValueError, match=r"expected \[E,"):
+        inspect_hf_base(base_cfg, ckpt, max_lora_rank=16, unembed_lora=True)
+
+
+# Catches silent overwrites from colliding `foo` / `foo.weight` module paths or
+# duplicate tensor names across safetensors shards.
+def test_inspect_rejects_duplicate_modules_and_tensors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    same_shard_dir = tmp_path / "same"
+    same_shard_dir.mkdir()
+    tensors = _valid_moe_tensors()
+    tensors["model.layers.0.mlp.experts.gate_up_proj.weight"] = [4, 24, 32]
+    ckpt_same = _make_hf_checkpoint(
+        same_shard_dir,
+        config=_moe_config(num_experts=4),
+        shards={"model.safetensors": tensors},
+    )
+    same_cfg = _hf_base_config(same_shard_dir, ckpt_same, monkeypatch)
+    with pytest.raises(ValueError, match="duplicate LoRA module"):
+        inspect_hf_base(same_cfg, ckpt_same, max_lora_rank=16, unembed_lora=True)
+
+    multi_shard_dir = tmp_path / "multi"
+    multi_shard_dir.mkdir()
+    shard_a = _valid_moe_tensors()
+    shard_b = {
+        "model.layers.0.self_attn.q_proj.weight": [48, 32],
+        "model.layers.0.self_attn.k_proj.weight": [48, 32],
+    }
+    ckpt_multi = _make_hf_checkpoint(
+        multi_shard_dir,
+        config=_moe_config(num_experts=4),
+        shards={"a.safetensors": shard_a, "b.safetensors": shard_b},
+        index={
+            **dict.fromkeys(shard_a, "a.safetensors"),
+            "model.layers.0.self_attn.k_proj.weight": "b.safetensors",
+        },
+    )
+    multi_cfg = _hf_base_config(multi_shard_dir, ckpt_multi, monkeypatch)
+    with pytest.raises(ValueError, match="duplicate tensor"):
+        inspect_hf_base(multi_cfg, ckpt_multi, max_lora_rank=16, unembed_lora=True)

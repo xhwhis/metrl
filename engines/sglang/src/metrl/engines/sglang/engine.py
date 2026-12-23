@@ -1,0 +1,402 @@
+"""SGLang 1.0 sampler engine entrypoint (`metrl.engines.sglang.load`)."""
+
+import atexit
+import contextlib
+import os
+import sys
+from collections.abc import Generator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+import torch
+from huggingface_hub import snapshot_download
+from metrl.engines.sglang.adapter import SglangAdapterCache, SglangLoraBackend
+from metrl.engines.sglang.cuda import ensure_cuda_toolchain
+from metrl.engines.sglang.sampler import LoadedBase, SglangSampler
+from metrl.worker import (
+    ATTN_MODULES,
+    MLP_MODULES,
+    MOE_EXPERT_MODULES,
+    UNEMBEDDING,
+    AdamParams,
+    AdapterWeights,
+    BaseConfig,
+    ComputeThread,
+    Context,
+    Datum,
+    Engine,
+    ForwardBackwardOutput,
+    LoraLayers,
+    TrainingState,
+    inspect_hf_base,
+)
+
+_ALLOWED_SETTINGS = frozenset(
+    {
+        "attention_backend",
+        "cuda_home",
+        "disable_cuda_graph",
+        "dp_size",
+        "dtype",
+        "enable_lora_overlap_loading",
+        "lora_backend",
+        "max_device_loras",
+        "max_lora_rank",
+        "mem_fraction_static",
+        "moe_runner_backend",
+        "sampling_backend",
+        "tp_size",
+        "trust_remote_code",
+        "unembed_lora",
+    }
+)
+
+_QWEN4_ARCHS = frozenset({"qwen4_moe", "qwen4_exp", "qwen4"})
+_EXTERNAL_MODELS_PKG = "metrl.engines.sglang.models"
+
+_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Settings:
+    max_lora_rank: int
+    unembed_lora: bool
+    tp_size: int
+    dp_size: int
+    max_device_loras: int
+    mem_fraction_static: float | None
+    lora_backend: str
+    moe_runner_backend: str | None
+    attention_backend: str | None
+    sampling_backend: str | None
+    enable_lora_overlap_loading: bool
+    disable_cuda_graph: bool
+    trust_remote_code: bool
+    dtype_name: str
+    dtype: torch.dtype
+    cuda_home: str | None
+
+
+async def load(
+    settings: Mapping[str, object],
+    bases: Sequence[BaseConfig],
+    compute: ComputeThread,
+    cached_adapters: int,
+) -> Engine:
+    """Loads every configured sampler base into SGLang 1.0 with multi-LoRA
+    enabled."""
+    parsed = _parse_settings(settings)
+    if not bases:
+        raise ValueError("the sglang engine requires at least one base")
+    for config in bases:
+        if "trainer" in config.roles:
+            raise ValueError(
+                f"base {config.name!r} configures role 'trainer', which the sglang engine "
+                "does not serve; run a separate trainer worker (such as megatron)"
+            )
+        if "sampler" not in config.roles:
+            raise ValueError(f"base {config.name!r} must enable role 'sampler' for sglang")
+
+    # Build SGLang engines on the main thread so its `TokenizerManager` binds
+    # to the worker's asyncio loop and process signal handlers safely.
+    loaded: dict[str, LoadedBase] = {}
+    try:
+        for config in bases:
+            item = _load_base(config, parsed, compute, cached_adapters)
+            loaded[item.spec.base.name] = item
+    except BaseException:
+        for item in reversed(list(loaded.values())):
+            _shutdown_engine(item.engine)
+        raise
+    return Engine(
+        bases=[item.spec.base for item in loaded.values()],
+        trainer=_UnsupportedTrainer(),
+        sampler=SglangSampler(loaded),
+    )
+
+
+def _load_base(
+    config: BaseConfig,
+    settings: _Settings,
+    compute: ComputeThread,
+    cached_adapters: int,
+) -> LoadedBase:
+    ensure_cuda_toolchain(settings.cuda_home)
+    source = config.path or config.name
+    directory = Path(source) if Path(source).is_dir() else Path(snapshot_download(source))
+    spec = inspect_hf_base(
+        config,
+        directory,
+        max_lora_rank=settings.max_lora_rank,
+        unembed_lora=settings.unembed_lora,
+    )
+
+    import sglang
+
+    targets = [*ATTN_MODULES, *MLP_MODULES]
+    has_moe = any(mod.num_experts > 0 for mod in spec.base.lora_modules.values())
+    if has_moe:
+        for name in MOE_EXPERT_MODULES:
+            if name not in targets:
+                targets.append(name)
+    if any(".linear_attn." in name for name in spec.base.lora_modules):
+        # SGLang 1.0 expects `in_proj_qkvz` (fused q/k/v/z) and `out_proj` for
+        # hybrid Gated DeltaNet layers.
+        targets.extend(("in_proj_qkvz", "out_proj"))
+    if settings.unembed_lora:
+        targets.append(UNEMBEDDING)
+    # Leave `max_host_loras` unset (unbounded host tier in SGLang) so
+    # `SglangAdapterCache` owns eviction exclusively and SGLang never silently
+    # evicts an in-memory `"__tensor__"` adapter.
+    kwargs: dict[str, object] = {
+        "model_path": str(directory),
+        "dtype": settings.dtype_name,
+        "tp_size": settings.tp_size,
+        "dp_size": settings.dp_size,
+        "enable_lora": True,
+        "max_lora_rank": settings.max_lora_rank,
+        "lora_target_modules": targets,
+        "max_device_loras": settings.max_device_loras,
+        "lora_backend": settings.lora_backend,
+        "enable_lora_overlap_loading": settings.enable_lora_overlap_loading,
+        "disable_cuda_graph": settings.disable_cuda_graph,
+        "trust_remote_code": settings.trust_remote_code,
+        "sampling_defaults": "openai",
+    }
+    if has_moe:
+        # Keep shared experts separate so LoRA attaches to `shared_expert.*`
+        # and routed `experts.*` stays sized to `num_experts` (not +1).
+        kwargs["disable_shared_experts_fusion"] = True
+    moe_runner_backend = settings.moe_runner_backend
+    if moe_runner_backend is None and has_moe and settings.lora_backend == "triton_v2":
+        # SGLang 1.0.1 requires pairing `triton_v2` with a `lora_*` MoE runner.
+        moe_runner_backend = "lora_triton"
+    if (
+        has_moe
+        and settings.lora_backend == "triton_v2"
+        and moe_runner_backend is not None
+        and not moe_runner_backend.startswith("lora_")
+    ):
+        raise ValueError(
+            f"sglang lora_backend='triton_v2' on MoE bases requires a 'lora_*' "
+            f"moe_runner_backend, got {moe_runner_backend!r}"
+        )
+    if moe_runner_backend is not None:
+        kwargs["moe_runner_backend"] = moe_runner_backend
+    if config.max_context_length is not None:
+        kwargs["context_length"] = config.max_context_length
+    if settings.mem_fraction_static is not None:
+        kwargs["mem_fraction_static"] = settings.mem_fraction_static
+    if settings.attention_backend is not None:
+        kwargs["attention_backend"] = settings.attention_backend
+    if settings.sampling_backend is not None:
+        kwargs["sampling_backend"] = settings.sampling_backend
+
+    external_pkg = (
+        _qwen4_external_model_package()
+        if spec.base.arch in _QWEN4_ARCHS
+        else contextlib.nullcontext()
+    )
+    with external_pkg:
+        engine = cast(SglangLoraBackend, sglang.Engine(**kwargs))
+    atexit.register(_shutdown_engine, engine)
+    adapters = SglangAdapterCache(engine, compute, cached_adapters, dtype=settings.dtype)
+    return LoadedBase(spec=spec, engine=engine, adapters=adapters, dtype=settings.dtype)
+
+
+@contextlib.contextmanager
+def _qwen4_external_model_package() -> Generator[None, None, None]:
+    """Scopes `SGLANG_EXTERNAL_MODEL_PACKAGE` around `sglang.Engine` startup so
+    spawned scheduler subprocesses load Metrl's `Qwen4ExpForConditionalGeneration`
+    subclass (adding the LoRA hooks for upstream SGLang #59505) without leaking
+    the environment variable across other bases in the same worker."""
+    previous = os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE")
+    if previous is not None and previous.strip() and previous != _EXTERNAL_MODELS_PKG:
+        raise ValueError(
+            f"SGLANG_EXTERNAL_MODEL_PACKAGE is already set to {previous!r}; "
+            f"cannot register {_EXTERNAL_MODELS_PKG!r}"
+        )
+    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = _EXTERNAL_MODELS_PKG
+    try:
+        if "sglang.srt.models.registry" in sys.modules:
+            from sglang.srt.models.registry import ModelRegistry
+
+            ModelRegistry.register(_EXTERNAL_MODELS_PKG, overwrite=True)
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("SGLANG_EXTERNAL_MODEL_PACKAGE", None)
+        else:
+            os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = previous
+
+
+def _shutdown_engine(engine: SglangLoraBackend) -> None:
+    with contextlib.suppress(Exception):
+        engine.shutdown()
+
+
+def _parse_settings(settings: Mapping[str, object]) -> _Settings:
+    unknown = set(settings) - _ALLOWED_SETTINGS
+    if unknown:
+        raise ValueError(f"unknown sglang engine settings: {', '.join(sorted(unknown))}")
+    dtype_raw = _opt_str(settings, "dtype") or "bfloat16"
+    dtype = _DTYPES.get(dtype_raw.lower())
+    if dtype is None:
+        raise ValueError(f"sglang dtype must be one of {sorted(_DTYPES)}, got {dtype_raw!r}")
+    dtype_name = "bfloat16" if dtype is torch.bfloat16 else "float16"
+    dp_size = _pos_int(settings, "dp_size", 1)
+    if dp_size != 1:
+        raise ValueError(
+            f"sglang dynamic LoRA loading requires dp_size=1, got {dp_size}; "
+            "scale out by running multiple sampler workers"
+        )
+    lora_backend = _opt_str(settings, "lora_backend") or "csgmv"
+    moe_runner_backend = _opt_str(settings, "moe_runner_backend")
+    if (
+        moe_runner_backend is not None
+        and moe_runner_backend.startswith("lora_")
+        and lora_backend != "triton_v2"
+    ):
+        raise ValueError(
+            f"sglang moe_runner_backend {moe_runner_backend!r} requires "
+            f"lora_backend='triton_v2', got {lora_backend!r}"
+        )
+    enable_lora_overlap_loading = _bool(settings, "enable_lora_overlap_loading", False)
+    if enable_lora_overlap_loading:
+        raise ValueError(
+            "sglang enable_lora_overlap_loading=true is unsupported because Metrl leaves "
+            "max_host_loras unbounded so SglangAdapterCache owns adapter eviction"
+        )
+    return _Settings(
+        max_lora_rank=_pos_int(settings, "max_lora_rank", 64),
+        unembed_lora=_bool(settings, "unembed_lora", True),
+        tp_size=_pos_int(settings, "tp_size", 1),
+        dp_size=dp_size,
+        max_device_loras=_pos_int(settings, "max_device_loras", 8),
+        mem_fraction_static=_opt_fraction(settings, "mem_fraction_static"),
+        lora_backend=lora_backend,
+        moe_runner_backend=moe_runner_backend,
+        attention_backend=_opt_str(settings, "attention_backend"),
+        sampling_backend=_opt_str(settings, "sampling_backend"),
+        enable_lora_overlap_loading=enable_lora_overlap_loading,
+        disable_cuda_graph=_bool(settings, "disable_cuda_graph", False),
+        trust_remote_code=_bool(settings, "trust_remote_code", False),
+        dtype_name=dtype_name,
+        dtype=dtype,
+        cuda_home=_opt_str(settings, "cuda_home"),
+    )
+
+
+def _pos_int(settings: Mapping[str, object], key: str, default: int) -> int:
+    if key not in settings:
+        return default
+    raw = settings[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"sglang setting {key!r} must be a positive integer")
+    try:
+        value = int(raw) if isinstance(raw, (int, str)) else -1
+    except ValueError as exc:
+        raise ValueError(f"sglang setting {key!r} must be a positive integer") from exc
+    if value <= 0:
+        raise ValueError(f"sglang setting {key!r} must be positive, got {value}")
+    return value
+
+
+def _bool(settings: Mapping[str, object], key: str, default: bool) -> bool:
+    if key not in settings:
+        return default
+    raw = settings[key]
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in ("true", "1", "yes"):
+            return True
+        if lowered in ("false", "0", "no"):
+            return False
+    raise ValueError(f"sglang setting {key!r} must be a boolean, got {raw!r}")
+
+
+def _opt_str(settings: Mapping[str, object], key: str) -> str | None:
+    if key not in settings or settings[key] is None:
+        return None
+    raw = settings[key]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"sglang setting {key!r} must be a non-empty string")
+    return raw.strip()
+
+
+def _opt_fraction(settings: Mapping[str, object], key: str) -> float | None:
+    if key not in settings or settings[key] is None:
+        return None
+    raw = settings[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"sglang setting {key!r} must be in (0, 1]")
+    try:
+        value = float(raw) if isinstance(raw, (int, float, str)) else -1.0
+    except ValueError as exc:
+        raise ValueError(f"sglang setting {key!r} must be a float in (0, 1]") from exc
+    if not (0.0 < value <= 1.0):
+        raise ValueError(f"sglang setting {key!r} must be in (0, 1], got {value}")
+    return value
+
+
+class _UnsupportedTrainer:
+    """Sampler-only stub satisfying `metrl.worker.Trainer`."""
+
+    async def create_model(
+        self,
+        ctx: Context,
+        model_id: str,
+        base_model: str,
+        rank: int,
+        seed: int,
+        lora_layers: LoraLayers,
+    ) -> None:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def forward(
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
+    ) -> ForwardBackwardOutput:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def forward_backward(
+        self,
+        ctx: Context,
+        model_id: str,
+        data: list[Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, float | str],
+    ) -> ForwardBackwardOutput:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def optim_step(
+        self, ctx: Context, model_id: str, adam_params: AdamParams
+    ) -> dict[str, float]:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def save_weights_for_sampler(self, ctx: Context, model_id: str) -> AdapterWeights:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def save_state(self, ctx: Context, model_id: str) -> TrainingState:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def load_state(self, ctx: Context, model_id: str, state: TrainingState) -> None:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def load_adapter(self, ctx: Context, model_id: str, weights: AdapterWeights) -> None:
+        raise ValueError("the sglang engine only serves the sampler role")
+
+    async def delete_model(self, ctx: Context, model_id: str) -> None:
+        return None

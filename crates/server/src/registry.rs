@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use error_stack::Report;
 use metrl_error::ErrorKind;
-use metrl_meta::{HeldModel, Store, View};
+use metrl_meta::{BoundTrainer, HeldModel, Store, View};
 use metrl_proto::server::server_service_server::{ServerService, ServerServiceServer};
 use metrl_proto::server::{
     self, RegisterRequest, RegisterResponse, UnregisterRequest, UnregisterResponse,
@@ -48,12 +48,137 @@ fn worker_rpc_timeout() -> Duration {
 pub struct Workers {
     view: View,
     channels: Arc<Mutex<HashMap<String, Channel>>>,
+    trainer_claims: Arc<Mutex<TrainerClaims>>,
+}
+
+#[derive(Default)]
+struct TrainerClaims {
+    next_token: u64,
+    /// Active trainer placements held by model actors on this server, keyed by
+    /// model. Each claim carries a monotonic token so a dropped old actor or
+    /// superseded pick cannot erase a newer claim for the same model.
+    active: HashMap<ModelId, ClaimedTrainer>,
+}
+
+struct ClaimedTrainer {
+    worker: WorkerId,
+    generation: Generation,
+    token: u64,
+}
+
+impl TrainerClaims {
+    /// Records a trainer binding (inherited on lease acquisition or chosen by
+    /// [`Self::select`]) and returns its claim token. A strictly older
+    /// generation never overwrites a newer generation's live claim for the same
+    /// model, so an aborted actor racing past an `.await` cannot clobber or
+    /// drop the replacement actor's placement credit.
+    fn claim(&mut self, model: ModelId, generation: Generation, worker: WorkerId) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        let token = self.next_token;
+        if self
+            .active
+            .get(&model)
+            .is_some_and(|existing| existing.generation > generation)
+        {
+            return token;
+        }
+        self.active.insert(
+            model,
+            ClaimedTrainer {
+                worker,
+                generation,
+                token,
+            },
+        );
+        token
+    }
+
+    /// Picks the candidate trainer with the fewest active bound models
+    /// (breaking ties by candidate order, which is rendezvous rank descending),
+    /// records an in-process claim for `model`, and returns `(chosen_idx,
+    /// token)`.
+    fn select(
+        &mut self, model: ModelId, generation: Generation, candidates: &[WorkerId],
+        mut active: HashMap<ModelId, BoundTrainer>,
+    ) -> (usize, u64) {
+        assert!(
+            !candidates.is_empty(),
+            "trainer placement requires at least one candidate"
+        );
+        for (&claimed_model, entry) in &self.active {
+            // Prefer the local claim when Postgres has not recorded this model
+            // yet, or still holds this or an older generation (for example
+            // while a failover Bind is in flight). A strictly newer generation
+            // in Postgres came from another server that fenced our actor, so
+            // Postgres wins.
+            let fenced = active
+                .get(&claimed_model)
+                .is_some_and(|recorded| recorded.generation > entry.generation);
+            if !fenced {
+                active.insert(
+                    claimed_model,
+                    BoundTrainer {
+                        worker: entry.worker,
+                        generation: entry.generation,
+                    },
+                );
+            }
+        }
+        // Exclude the model being placed so failover never counts its own
+        // previous binding against a candidate.
+        active.remove(&model);
+
+        let mut counts: HashMap<WorkerId, usize> = HashMap::new();
+        for bound in active.into_values() {
+            *counts.entry(bound.worker).or_insert(0) += 1;
+        }
+        let chosen_idx = candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|&(idx, id)| (counts.get(id).copied().unwrap_or(0), idx))
+            .expect("candidates is non-empty")
+            .0;
+        let token = self.claim(model, generation, candidates[chosen_idx]);
+        (chosen_idx, token)
+    }
+
+    fn release(&mut self, model: ModelId, token: u64) {
+        if self
+            .active
+            .get(&model)
+            .is_some_and(|entry| entry.token == token)
+        {
+            self.active.remove(&model);
+        }
+    }
+}
+
+/// Holds a model actor's in-process trainer placement credit in [`Workers`]
+/// until the model switches trainers or its actor ends or drops.
+pub(crate) struct TrainerClaim {
+    model: ModelId,
+    worker: WorkerId,
+    token: u64,
+    claims: Arc<Mutex<TrainerClaims>>,
+}
+
+impl TrainerClaim {
+    pub(crate) fn worker(&self) -> WorkerId {
+        self.worker
+    }
+}
+
+impl Drop for TrainerClaim {
+    fn drop(&mut self) {
+        self.claims.lock().release(self.model, self.token);
+    }
 }
 
 pub(crate) struct Live {
     pub(crate) id: WorkerId,
     /// Each call continues the caller's trace on the worker.
     pub(crate) client: WorkerServiceClient<InterceptedService<Channel, Propagate>>,
+    pub(crate) max_engine_calls: std::num::NonZeroU32,
     bases: Vec<Base>,
 }
 
@@ -72,6 +197,7 @@ impl Workers {
         Self {
             view,
             channels: Arc::new(Mutex::new(HashMap::new())),
+            trainer_claims: Arc::new(Mutex::new(TrainerClaims::default())),
         }
     }
 
@@ -102,6 +228,7 @@ impl Workers {
                     client: WorkerServiceClient::with_interceptor(channel, Propagate)
                         .max_decoding_message_size(metrl_proto::MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(metrl_proto::MAX_MESSAGE_BYTES),
+                    max_engine_calls: worker.max_engine_calls,
                     bases: worker.bases,
                 })
             })
@@ -160,32 +287,87 @@ impl Workers {
         bases
     }
 
-    /// The worker serving `base` at `revision` for `role` that ranks first
-    /// for `affinity`. Every server ranks alike without coordinating, and
-    /// when a worker joins or leaves only the keys it ranks first for move.
-    pub(crate) fn pick(
+    /// Workers serving `base` at `revision` for `role`, ordered by rendezvous
+    /// rank descending for `affinity`. Every server ranks alike without
+    /// coordinating, and when a worker joins or leaves the relative order of
+    /// the rest stays unchanged.
+    pub(crate) fn rank(
         &self, base: &str, revision: &str, role: Role, affinity: &[u8],
-    ) -> Result<Live, Report<ServerError>> {
+    ) -> Vec<Live> {
         use sha2::Digest;
-        self.live()
+        let mut ranked: Vec<([u8; 32], Live)> = self
+            .live()
             .into_iter()
             .filter(|live| {
                 live.bases.iter().any(|known| {
                     known.name == base && known.revision == revision && known.roles.contains(&role)
                 })
             })
-            .max_by_key(|live| {
-                <[u8; 32]>::from(
+            .map(|live| {
+                let score = <[u8; 32]>::from(
                     sha2::Sha256::new()
                         .chain_update(affinity)
                         .chain_update(live.id.0.as_bytes())
                         .finalize(),
-                )
+                );
+                (score, live)
             })
-            .ok_or_else(|| {
-                Report::new(ServerError::unavailable("no worker serves the base"))
-                    .attach(format!("base {base} revision {revision}, role {role:?}"))
-            })
+            .collect();
+        ranked.sort_by(|(a_score, a_live), (b_score, b_live)| {
+            b_score
+                .cmp(a_score)
+                .then_with(|| b_live.id.0.cmp(&a_live.id.0))
+        });
+        ranked.into_iter().map(|(_, live)| live).collect()
+    }
+
+    /// Records an existing trainer binding (such as one inherited on lease
+    /// acquisition) so [`Self::pick_trainer`] stays aligned with the actor's
+    /// binding lifecycle.
+    pub(crate) fn claim_trainer(
+        &self, model: ModelId, generation: Generation, worker: WorkerId,
+    ) -> TrainerClaim {
+        let token = self.trainer_claims.lock().claim(model, generation, worker);
+        TrainerClaim {
+            model,
+            worker,
+            token,
+            claims: Arc::clone(&self.trainer_claims),
+        }
+    }
+
+    /// Picks the live trainer serving `base` at `revision` with the fewest
+    /// active bound models, breaking ties by rendezvous rank for `model`.
+    /// Merges cluster-wide `active` bindings from Postgres with in-process
+    /// claims held by other actors on this server, and returns a
+    /// [`TrainerClaim`] that keeps `model`'s placement visible to concurrent
+    /// picks until the binding drops or moves.
+    pub(crate) fn pick_trainer(
+        &self, model: ModelId, generation: Generation, base: &str, revision: &str,
+        active: HashMap<ModelId, BoundTrainer>,
+    ) -> Result<(Live, TrainerClaim), Report<ServerError>> {
+        let mut candidates = self.rank(base, revision, Role::Trainer, model.to_string().as_bytes());
+        if candidates.is_empty() {
+            return Err(
+                Report::new(ServerError::unavailable("no worker serves the base")).attach(format!(
+                    "base {base} revision {revision}, role {:?}",
+                    Role::Trainer
+                )),
+            );
+        }
+        let ids: Vec<WorkerId> = candidates.iter().map(|live| live.id).collect();
+        let (chosen_idx, token) = self
+            .trainer_claims
+            .lock()
+            .select(model, generation, &ids, active);
+        let chosen = candidates.swap_remove(chosen_idx);
+        let claim = TrainerClaim {
+            model,
+            worker: chosen.id,
+            token,
+            claims: Arc::clone(&self.trainer_claims),
+        };
+        Ok((chosen, claim))
     }
 }
 
@@ -256,6 +438,14 @@ impl Registration {
             ))
             .attach(format!("addr {}", request.addr)));
         }
+        let max_engine_calls = std::num::NonZeroU32::new(described.max_engine_calls)
+            .filter(|calls| i32::try_from(calls.get()).is_ok())
+            .ok_or_else(|| {
+                Report::new(ServerError::invalid(
+                    "worker max_engine_calls must be a positive 32-bit signed integer",
+                ))
+                .attach(format!("addr {}", request.addr))
+            })?;
         let bases = described
             .bases
             .into_iter()
@@ -263,7 +453,7 @@ impl Registration {
             .collect::<Result<Vec<_>, _>>()?;
         let conflicts = self
             .store
-            .register_worker(id, &request.addr, &bases, WORKER_TTL)
+            .register_worker(id, &request.addr, &bases, max_engine_calls, WORKER_TTL)
             .await
             .change_context(crate::error::DATABASE)
             .attach_with(|| format!("worker {} at {}", id.0, request.addr))?;
@@ -429,6 +619,7 @@ fn base(base: worker::Base) -> Result<Base, Report<ServerError>> {
                 input_dims: module.input_dims,
                 output_dims: module.output_dims,
                 group,
+                num_experts: module.num_experts,
             };
             Ok((path, module))
         })
@@ -453,4 +644,226 @@ fn base(base: worker::Base) -> Result<Base, Report<ServerError>> {
         roles,
         lora_modules: Arc::new(lora_modules),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use metrl_meta::BoundTrainer;
+    use metrl_types::{Generation, ModelId, SessionId, WorkerId};
+    use parking_lot::Mutex;
+    use uuid::Uuid;
+
+    use super::{TrainerClaim, TrainerClaims};
+
+    fn model(index: u64) -> ModelId {
+        ModelId {
+            session: SessionId(Uuid::from_u128(1)),
+            index,
+        }
+    }
+
+    fn worker(id: u128) -> WorkerId {
+        WorkerId(Uuid::from_u128(id))
+    }
+
+    fn pick(
+        claims: &Arc<Mutex<TrainerClaims>>, model: ModelId, generation: u64,
+        candidates: &[WorkerId], active: HashMap<ModelId, BoundTrainer>,
+    ) -> TrainerClaim {
+        let (idx, token) = claims
+            .lock()
+            .select(model, Generation(generation), candidates, active);
+        TrainerClaim {
+            model,
+            worker: candidates[idx],
+            token,
+            claims: Arc::clone(claims),
+        }
+    }
+
+    // Catches trainer selection breaking ties out of rendezvous order,
+    // double-counting models present in both Postgres and local claims,
+    // counting a failing-over model against itself, or misordering local
+    // failover claims against newer Postgres generations.
+    #[test]
+    fn least_loaded_placement_merges_db_and_claims_with_rendezvous_tiebreak() {
+        let claims = Arc::new(Mutex::new(TrainerClaims::default()));
+        let w = [worker(10), worker(20), worker(30), worker(40)];
+
+        // Four concurrent models all start before Postgres records any
+        // worker_id; even with identical candidate order, each gets its own
+        // idle trainer in rendezvous order.
+        let c0 = pick(&claims, model(0), 1, &w, HashMap::new());
+        let c1 = pick(&claims, model(1), 1, &w, HashMap::new());
+        let c2 = pick(&claims, model(2), 1, &w, HashMap::new());
+        let c3 = pick(&claims, model(3), 1, &w, HashMap::new());
+        assert_eq!(
+            [c0.worker(), c1.worker(), c2.worker(), c3.worker()],
+            [w[0], w[1], w[2], w[3]],
+            "four concurrent picks must spread across all four trainers in candidate order"
+        );
+
+        // Once model(0) and model(1) also appear in Postgres, deduplication by
+        // ModelId keeps every worker at load 1 rather than double-counting
+        // w[0]/w[1], so model(4) picks its own rank-1 candidate (w[2] here).
+        let db = HashMap::from([
+            (
+                model(0),
+                BoundTrainer {
+                    worker: w[0],
+                    generation: Generation(1),
+                },
+            ),
+            (
+                model(1),
+                BoundTrainer {
+                    worker: w[1],
+                    generation: Generation(1),
+                },
+            ),
+        ]);
+        let m4_order = [w[2], w[3], w[0], w[1]];
+        let c4 = pick(&claims, model(4), 1, &m4_order, db.clone());
+        assert_eq!(
+            c4.worker(),
+            w[2],
+            "deduplicated equal loads must break ties by candidate rendezvous order"
+        );
+
+        // Ending model(1) drops its claim and removes it from Postgres; the
+        // next model fills w[1] (load 0) even though w[0] ranks first for it.
+        drop(c1);
+        let mut db_after_end = db;
+        db_after_end.remove(&model(1));
+        let c5 = pick(&claims, model(5), 1, &w, db_after_end);
+        assert_eq!(
+            c5.worker(),
+            w[1],
+            "next model must fill the vacated trainer before any busy trainer"
+        );
+
+        // Same-generation failover: model(0) moves from dead w[0] to w[1]
+        // locally while Postgres still has (model(0), w[0], gen=1). A
+        // concurrent pick for model(6) sees model(0) on w[1] (not dead w[0]),
+        // and model(0) itself is excluded when picking its replacement.
+        let failover_db = HashMap::from([
+            (
+                model(0),
+                BoundTrainer {
+                    worker: w[0],
+                    generation: Generation(1),
+                },
+            ),
+            (
+                model(2),
+                BoundTrainer {
+                    worker: w[2],
+                    generation: Generation(1),
+                },
+            ),
+        ]);
+        let survivors = [w[1], w[2], w[3]];
+        drop(c3);
+        drop(c4);
+        drop(c5);
+        // Active now: model(0) being replaced (excluded), model(2) on w[2].
+        // Free survivors are w[1] and w[3]; w[1] ranks first.
+        let c0_new = pick(&claims, model(0), 1, &survivors, failover_db.clone());
+        assert_eq!(
+            c0_new.worker(),
+            w[1],
+            "failover picks the least-loaded surviving trainer"
+        );
+        // Next pick while failover_db still names old w[0] at gen=1 must honor
+        // local gen=1 claim on w[1] and pick idle w[3].
+        let c6 = pick(&claims, model(6), 1, &survivors, failover_db);
+        assert_eq!(
+            c6.worker(),
+            w[3],
+            "local same-generation failover claim must override stale Postgres row"
+        );
+
+        // Strictly newer generation in Postgres (from a fencing peer server)
+        // must override a stale local claim on model(0).
+        let fenced_db = HashMap::from([
+            (
+                model(0),
+                BoundTrainer {
+                    worker: w[3],
+                    generation: Generation(2),
+                },
+            ),
+            (
+                model(2),
+                BoundTrainer {
+                    worker: w[2],
+                    generation: Generation(1),
+                },
+            ),
+        ]);
+        drop(c6);
+        let c7 = pick(&claims, model(7), 1, &survivors, fenced_db);
+        assert_eq!(
+            c7.worker(),
+            w[1],
+            "strictly newer Postgres generation must override fenced local claim"
+        );
+
+        drop((c0, c0_new, c2, c7));
+    }
+
+    // Catches an older TrainerClaim dropping (or an aborted older generation
+    // racing to claim/select after a newer generation already claimed the same
+    // model) and overwriting or erasing the newer generation's claim.
+    #[test]
+    fn stale_claim_drop_preserves_newer_claim_for_same_model() {
+        let claims = Arc::new(Mutex::new(TrainerClaims::default()));
+        let w = [worker(10), worker(20)];
+
+        let old_claim = pick(&claims, model(0), 1, &w, HashMap::new());
+        assert_eq!(old_claim.worker(), w[0]);
+
+        // Reassign model(0) to w[1] in gen=2 while old_claim (gen=1) is still
+        // alive.
+        let new_claim = pick(&claims, model(0), 2, &[w[1]], HashMap::new());
+        assert_eq!(new_claim.worker(), w[1]);
+
+        // Dropping old_claim must NOT clear model(0)'s claim on w[1].
+        drop(old_claim);
+        let other = pick(&claims, model(1), 1, &[w[1], w[0]], HashMap::new());
+        assert_eq!(
+            other.worker(),
+            w[0],
+            "dropping a superseded claim must not release the newer claim on w[1]"
+        );
+
+        // An aborted gen=1 actor racing into `claim` or `select` after gen=2
+        // already holds `model(0)` on w[1] must neither overwrite gen=2 nor
+        // delete it when the stale guard drops.
+        let stale_inherited = TrainerClaim {
+            model: model(0),
+            worker: w[0],
+            token: claims.lock().claim(model(0), Generation(1), w[0]),
+            claims: Arc::clone(&claims),
+        };
+        let stale_picked = pick(&claims, model(0), 1, &[w[0]], HashMap::new());
+        drop((stale_inherited, stale_picked));
+
+        drop(other);
+        let next = pick(&claims, model(2), 1, &[w[1], w[0]], HashMap::new());
+        assert_eq!(
+            next.worker(),
+            w[0],
+            "late gen=1 claim/drop must leave gen=2's claim on w[1] intact"
+        );
+
+        drop((new_claim, next));
+        assert!(
+            claims.lock().active.is_empty(),
+            "all claims must be released once every guard drops"
+        );
+    }
 }

@@ -3,7 +3,7 @@ name = "metrl"
 version = "0.0.0"
 description = "Metrl worker runtime and engine protocols"
 license = "Unlicense"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = ["uvloop>=0.24"]
 
 [project.scripts]
@@ -13,19 +13,19 @@ metrl-worker = "metrl.worker.main:main"
 dev = [
   "grpcio>=1.86",
   "httpx>=0.29",
-  "maturin>=1.16",
+  "maturin>=1.17",
   "metrl-engine-mlx",
   "metrl-engine-mock",
   "opentelemetry-proto>=1.46",
   "pytest>=9.2",
   "ruff>=0.17",
   "tinker>=0.43",
-  "types-protobuf>=7.35",
-  "ty>=1.4",
+  "types-protobuf>=7.37",
+  "ty>=1.5",
 ]
 
 [build-system]
-requires = ["maturin>=1.16"]
+requires = ["maturin>=1.17"]
 build-backend = "maturin"
 
 [tool.maturin]
@@ -44,13 +44,14 @@ cache-keys = [
 
 [tool.uv.workspace]
 members = ["engines/*"]
+exclude = ["engines/megatron", "engines/sglang"]
 
 [tool.uv.sources]
 metrl-engine-mlx = { workspace = true }
 metrl-engine-mock = { workspace = true }
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
@@ -78,9 +79,15 @@ select = [
 ban-relative-imports = "all"
 
 [tool.ty.environment]
-python-version = "3.14"
+python-version = "3.12"
+
+[tool.ty.src]
+# GPU engines install incompatible CUDA stacks in dedicated Python 3.12 venvs
+# (`scripts/install_{megatron,sglang}.sh`) and are type-checked there directly.
+exclude = ["engines/megatron", "engines/sglang"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Runs on macOS only, through `just test-mlx`; naming the file still runs it.
-addopts = ["--ignore=tests/test_mlx.py"]
+# Hardware-specific E2E suites run through `just test-mlx` and `just test-gpu`;
+# naming a file still runs it.
+addopts = ["--ignore=tests/test_mlx.py", "--ignore=tests/test_gpu.py"]

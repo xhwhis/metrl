@@ -19,14 +19,29 @@ from metrl._core import (
     TensorData,
     TopkLogprobs,
     TrainingState,
+    uuid7,
 )
 from metrl.worker.adapters import AdapterCache
 from metrl.worker.compute import ComputeThread
 from metrl.worker.engine import Engine, Load
+from metrl.worker.hf import (
+    ATTN_MODULES,
+    LINEAR_ATTN_MODULES,
+    MLP_MODULES,
+    MOE_EXPERT_MODULES,
+    UNEMBEDDING,
+    HFModelSpec,
+    inspect_hf_base,
+)
 from metrl.worker.sampler import Sampler
 from metrl.worker.trainer import Trainer
 
 __all__ = [
+    "ATTN_MODULES",
+    "LINEAR_ATTN_MODULES",
+    "MLP_MODULES",
+    "MOE_EXPERT_MODULES",
+    "UNEMBEDDING",
     "AdamParams",
     "Adapter",
     "AdapterCache",
@@ -38,6 +53,7 @@ __all__ = [
     "Datum",
     "Engine",
     "ForwardBackwardOutput",
+    "HFModelSpec",
     "Load",
     "LoraLayers",
     "LoraModule",
@@ -51,4 +67,6 @@ __all__ = [
     "TopkLogprobs",
     "Trainer",
     "TrainingState",
+    "inspect_hf_base",
+    "uuid7",
 ]

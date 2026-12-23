@@ -1,0 +1,600 @@
+"""Megatron-Core + Megatron-Bridge trainer engine entrypoint
+(`metrl.engines.megatron.load`)."""
+
+import importlib
+import importlib.util
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Protocol, cast
+
+import torch
+from huggingface_hub import snapshot_download
+from metrl.engines.megatron.dist import ensure_initialized
+from metrl.engines.megatron.model import (
+    ALPHA,
+    AdapterPair,
+    AutoBridgeProtocol,
+    LoadedBase,
+    inspect_wrappers,
+    probe_chunked_head,
+    probe_packed_thd,
+    verify_wrappers_match_spec,
+)
+from metrl.engines.megatron.qwen4 import (
+    configure_qwen4_exp_config,
+    offload_frozen_ple_to_cpu,
+    register_qwen4_moe,
+)
+from metrl.engines.megatron.single_slot import install_single_slot_fast_path
+from metrl.engines.megatron.trainer import MegatronTrainer
+from metrl.worker import (
+    Adapter,
+    BaseConfig,
+    ComputeThread,
+    Context,
+    Engine,
+    HFModelSpec,
+    SampleOptions,
+    SampleResponse,
+    SamplingParams,
+    inspect_hf_base,
+)
+
+_ALLOWED_SETTINGS = frozenset(
+    {
+        "device",
+        "dtype",
+        "ep_size",
+        "gpu_slots",
+        "max_lora_rank",
+        "pack_max_tokens",
+        "pp_size",
+        "recompute_activations",
+        "score_chunk_size",
+        "tp_size",
+        "unembed_lora",
+    }
+)
+
+# Phase 1 trains in bfloat16 only; float16 requires dynamic loss scaling (GradScaler).
+_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+}
+
+_DEFAULT_GPU_SLOTS = 4
+# PyTorch CUDA `torch._grouped_mm` rejects `>= 1024` groups (`RuntimeError:
+# Can't process more than 1024 groups`), and `MultiLoRAGroupedExpertLinear`
+# creates `gpu_slots * (num_experts // ep_size)` groups per MoE layer.
+_MAX_GROUPED_MM_GROUPS = 1023
+
+
+@dataclass(frozen=True, slots=True)
+class _Settings:
+    device_index: int
+    dtype: torch.dtype
+    max_lora_rank: int
+    gpu_slots: int | None
+    unembed_lora: bool
+    recompute_activations: bool
+    score_chunk_size: int
+    pack_max_tokens: int
+    tp_size: int
+    pp_size: int
+    ep_size: int
+
+
+async def load(
+    settings: Mapping[str, object],
+    bases: Sequence[BaseConfig],
+    compute: ComputeThread,
+    cached_adapters: int,
+) -> Engine:
+    """Loads every configured trainer base via `Megatron-Bridge` with
+    `MultiLoRA` slots enabled."""
+    _ = cached_adapters
+    parsed = _parse_settings(settings)
+    if not bases:
+        raise ValueError("the megatron engine requires at least one base")
+    for config in bases:
+        if "sampler" in config.roles:
+            raise ValueError(
+                f"base {config.name!r} configures role 'sampler', which the megatron engine "
+                "does not serve; run a separate sampler worker (such as sglang)"
+            )
+        if "trainer" not in config.roles:
+            raise ValueError(f"base {config.name!r} must enable role 'trainer' for megatron")
+
+    if not os.environ.get("OMP_NUM_THREADS"):
+        # Cap PyTorch's CPU OpenMP pool when operators leave OMP_NUM_THREADS
+        # unset or empty; multi-worker hosts otherwise oversubscribe host cores
+        # and livelock during concurrent CPU AdamW updates. Give larger hosts
+        # up to 8 threads per worker for single-pass fused CPU AdamW.
+        per_gpu = (os.cpu_count() or 4) // max(torch.cuda.device_count(), 1)
+        torch.set_num_threads(min(torch.get_num_threads(), max(4, min(per_gpu, 8))))
+
+    inspected = [await compute.run(partial(_inspect_base, config, parsed)) for config in bases]
+    if parsed.pack_max_tokens > 0 or any(
+        mod.num_experts > 0 for _, _, spec in inspected for mod in spec.base.lora_modules.values()
+    ):
+        await compute.run(_enable_deterministic_algorithms)
+
+    loaded_list = [
+        await compute.run(partial(_load_base, config, directory, spec, parsed))
+        for config, directory, spec in inspected
+    ]
+    loaded = {item.spec.base.name: item for item in loaded_list}
+    return Engine(
+        bases=[item.spec.base for item in loaded_list],
+        trainer=MegatronTrainer(compute, loaded),
+        sampler=_UnsupportedSampler(),
+    )
+
+
+def _inspect_base(config: BaseConfig, settings: _Settings) -> tuple[BaseConfig, Path, HFModelSpec]:
+    source = config.path or config.name
+    directory = Path(source) if Path(source).is_dir() else Path(snapshot_download(source))
+    spec = inspect_hf_base(
+        config,
+        directory,
+        max_lora_rank=settings.max_lora_rank,
+        unembed_lora=settings.unembed_lora,
+    )
+    return config, directory, spec
+
+
+def _load_base(
+    config: BaseConfig, directory: Path, spec: HFModelSpec, settings: _Settings
+) -> LoadedBase:
+    device = ensure_initialized(
+        device_index=settings.device_index,
+        tp_size=settings.tp_size,
+        pp_size=settings.pp_size,
+        ep_size=settings.ep_size,
+    )
+    gpu_slots = _resolve_gpu_slots(spec, settings)
+
+    _install_fla_compat()
+    register_qwen4_moe()
+
+    import megatron.bridge.peft.multi_lora_layers as mll
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.conversion.model_bridge import ModelConfigNotSupportedError
+    from megatron.bridge.peft.multi_lora import MultiLoRA
+    from megatron.core.transformer.module import MegatronModule
+
+    bridge = AutoBridge.from_hf_pretrained(str(directory), torch_dtype=settings.dtype)
+
+    has_linear_attn = any(".linear_attn." in name for name in spec.base.lora_modules)
+    raw_targets = ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
+    if has_linear_attn:
+        raw_targets.extend(("in_proj", "out_proj"))
+    if settings.unembed_lora:
+        raw_targets.append("output_layer")
+    # VLMs wrap `vision_model` and `language_model` in one root module; scope
+    # wildcard targets to `language_model` so frozen vision blocks stay unwrapped.
+    if spec.layer_prefix == "model.language_model.layers":
+        targets = [
+            f"language_model.{t}" if t == "output_layer" else f"language_model.*.{t}"
+            for t in raw_targets
+        ]
+    else:
+        targets = raw_targets
+    multi_lora = MultiLoRA(
+        target_modules=targets,
+        n_adapters=gpu_slots,
+        dim=settings.max_lora_rank,
+        alpha=int(ALPHA),
+        dropout=0.0,
+    )
+
+    try:
+        model_config: object | None = bridge.get_model_config()
+    except ModelConfigNotSupportedError:
+        model_config = None
+
+    if model_config is not None:
+        cfg_source: object = model_config
+        is_qwen4 = configure_qwen4_exp_config(model_config)
+        _configure_common(
+            model_config,
+            config,
+            spec,
+            settings,
+            allow_recompute=not is_qwen4,
+        )
+
+        if is_qwen4:
+            # Move the 38 GiB frozen PLE table to host RAM before streaming HF
+            # shards so `PLENGramEmbeddingMapping` copies directly into CPU RAM
+            # instead of allocating a second 38 GiB GPU buffer during load.
+            def _offload_load_and_wrap(model: list[MegatronModule]) -> list[MegatronModule]:
+                offload_frozen_ple_to_cpu(model, copy_weights=False)
+                bridge.load_hf_weights(model)
+                return cast(list[MegatronModule], multi_lora(model, training=True))
+
+            model_config.pre_wrap_hooks.append(_offload_load_and_wrap)
+            chunks = cast(
+                list[torch.nn.Module],
+                bridge.get_model(model_config, load_weights=False, wrap_with_ddp=False),
+            )
+        else:
+            model_config.pre_wrap_hooks.append(
+                lambda model: cast(list[MegatronModule], multi_lora(model, training=True))
+            )
+            chunks = cast(
+                list[torch.nn.Module],
+                bridge.get_model(model_config, load_weights=True, wrap_with_ddp=False),
+            )
+    else:
+        provider = bridge.to_megatron_provider(load_weights=True)
+        cfg_source = provider
+        _configure_common(provider, config, spec, settings, allow_recompute=True)
+        provider.register_pre_wrap_hook(lambda model: multi_lora(model, training=True))
+        provider.finalize()
+        chunks = cast(
+            list[torch.nn.Module], provider.provide_distributed_model(wrap_with_ddp=False)
+        )
+
+    text_cfg = spec.text_config
+    hf_num_layers = _cfg_pos_int(text_cfg, "num_hidden_layers")
+    hybrid_pattern = getattr(cfg_source, "hybrid_layer_pattern", None)
+    megatron_num_layers = getattr(cfg_source, "num_layers", None)
+    layer_index_divisor = (
+        2
+        if isinstance(hybrid_pattern, str)
+        and hybrid_pattern
+        and megatron_num_layers == 2 * hf_num_layers
+        else 1
+    )
+
+    wrappers = inspect_wrappers(chunks[0], layer_index_divisor=layer_index_divisor)
+    for slot in range(gpu_slots):
+        mll.clear_adapter_slot(chunks, slot)
+        for info in wrappers.values():
+            adapter = cast(AdapterPair, info.module.adapters[slot])
+            in_w = cast(torch.Tensor, adapter.linear_in.weight)
+            out_w = cast(torch.Tensor, adapter.linear_out.weight)
+            in_w.requires_grad_(False)
+            out_w.requires_grad_(False)
+            in_w.grad = None
+            out_w.grad = None
+
+    num_heads = _cfg_pos_int(text_cfg, "num_attention_heads")
+    num_kv_heads = _cfg_pos_int(text_cfg, "num_key_value_heads", default=num_heads)
+    head_dim = _cfg_pos_int(text_cfg, "head_dim", default=spec.hidden_size // num_heads)
+    attn_output_gate = bool(getattr(cfg_source, "attention_output_gate", False))
+    use_mrope = getattr(cfg_source, "position_embedding_type", None) == "mrope" or bool(
+        getattr(cfg_source, "qwen4_mrope", False)
+    )
+    gdn_qkv_dim: int | None = None
+    gdn_qkvz_dim: int | None = None
+    gdn_beta_alpha_dim: int | None = None
+    if has_linear_attn:
+        k_heads = _cfg_pos_int(text_cfg, "linear_num_key_heads")
+        v_heads = _cfg_pos_int(text_cfg, "linear_num_value_heads")
+        k_dim = _cfg_pos_int(text_cfg, "linear_key_head_dim")
+        v_dim = _cfg_pos_int(text_cfg, "linear_value_head_dim")
+        gdn_qkv_dim = 2 * k_heads * k_dim + v_heads * v_dim
+        gdn_qkvz_dim = gdn_qkv_dim + v_heads * v_dim
+        gdn_beta_alpha_dim = 2 * v_heads
+    verify_wrappers_match_spec(
+        spec,
+        wrappers,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        attn_output_gate=attn_output_gate,
+        gdn_qkv_dim=gdn_qkv_dim,
+        gdn_qkvz_dim=gdn_qkvz_dim,
+        gdn_beta_alpha_dim=gdn_beta_alpha_dim,
+    )
+
+    single_slot = (
+        install_single_slot_fast_path(chunks, wrappers, device)
+        if settings.tp_size == 1 and settings.ep_size == 1
+        else None
+    )
+    if single_slot is None:
+        mll.set_tokens_per_adapter_slot(
+            chunks, torch.tensor([2, *([0] * (gpu_slots - 1))], device=device)
+        )
+    supports_chunked_head = probe_chunked_head(chunks, device, spec.vocab_size, use_mrope=use_mrope)
+    supports_packed_thd = (
+        probe_packed_thd(
+            chunks,
+            device,
+            spec.vocab_size,
+            use_mrope=use_mrope,
+            check_chunked_head=supports_chunked_head,
+            route_slot=(
+                None
+                if single_slot is not None
+                else lambda n: mll.set_tokens_per_adapter_slot(
+                    chunks, torch.tensor([n, *([0] * (gpu_slots - 1))], device=device)
+                )
+            ),
+        )
+        if settings.pack_max_tokens > 0
+        else False
+    )
+
+    return LoadedBase(
+        spec=spec,
+        bridge=cast(AutoBridgeProtocol, bridge),
+        chunks=chunks,
+        wrappers=wrappers,
+        device=device,
+        dtype=settings.dtype,
+        max_lora_rank=settings.max_lora_rank,
+        gpu_slots=gpu_slots,
+        score_chunk_size=settings.score_chunk_size,
+        supports_chunked_head=supports_chunked_head,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        attn_output_gate=attn_output_gate,
+        use_mrope=use_mrope,
+        gdn_qkv_dim=gdn_qkv_dim,
+        gdn_qkvz_dim=gdn_qkvz_dim,
+        gdn_beta_alpha_dim=gdn_beta_alpha_dim,
+        single_slot=single_slot,
+        pack_max_tokens=settings.pack_max_tokens,
+        supports_packed_thd=supports_packed_thd,
+    )
+
+
+class _DeterministicModule(Protocol):
+    fill_uninitialized_memory: bool
+
+
+def _enable_deterministic_algorithms() -> None:
+    """Enables deterministic CUDA kernels (MoE `index_add_` unpermute and
+    FlashAttention THD dQ) without NaN-filling freshly allocated buffers."""
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    cast(_DeterministicModule, torch.utils.deterministic).fill_uninitialized_memory = False
+
+
+def _configure_common(
+    cfg: object,
+    config: BaseConfig,
+    spec: HFModelSpec,
+    settings: _Settings,
+    *,
+    allow_recompute: bool,
+) -> None:
+    """Applies Metrl's deterministic single-GPU LoRA training settings to either
+    a legacy `GPTModelProvider` or a builder-backed `ModelConfig`."""
+    target = cast(_ConfigurableModel, cfg)
+    target.tensor_model_parallel_size = settings.tp_size
+    target.pipeline_model_parallel_size = settings.pp_size
+    target.bf16 = settings.dtype is torch.bfloat16
+    target.fp16 = False
+    target.params_dtype = settings.dtype
+    target.autocast_dtype = settings.dtype
+    # Model stays in `.train()` for activation recomputation; zero dropout keeps
+    # `forward`, `probe_chunked_head`, and chunked unembedding VJP deterministic.
+    target.hidden_dropout = 0.0
+    target.attention_dropout = 0.0
+    # Avoid vocab padding on single-GPU Phase 1 so `output_layer` LoRA matches HF `lm_head`.
+    target.make_vocab_size_divisible_by = 1
+    # APEX fused_weight_gradient_mlp_cuda is not installed in wheel-only envs.
+    target.gradient_accumulation_fusion = False
+    # Metrl does not train MTP heads; keeping `mtp_num_layers` doubles `hidden`
+    # when `post_process=False` and breaks chunked unembedding.
+    if hasattr(cfg, "mtp_num_layers"):
+        target.mtp_num_layers = None
+    if hasattr(cfg, "language_max_sequence_length"):
+        target.language_max_sequence_length = (
+            config.max_context_length or spec.base.max_context_length
+        )
+    if getattr(cfg, "num_moe_experts", None):
+        # `MultiLoRAGroupedExpertLinear` requires unfused permutation so it can
+        # replay the alltoall token gather; disabling aux loss keeps frozen-router
+        # training aligned with Tinker's exact `loss_fn` gradients.
+        target.moe_permute_fusion = False
+        target.moe_router_load_balancing_type = "none"
+        target.moe_aux_loss_coeff = 0.0
+        # Unfused MoE `unpermute` falls back to non-deterministic `scatter_add_`
+        # unless deterministic algorithms are enabled (in which case it uses
+        # deterministic, faster `index_add_`).
+        _enable_deterministic_algorithms()
+    if settings.pack_max_tokens > 0:
+        # TE 2.22 cuDNN FusedAttention THD backward both allocates a ~16 GiB
+        # workspace under deterministic MoE mode and produces NaN dK/dV on
+        # short packed sequences (`head_dim = 256`); FlashAttention avoids both
+        # and stays consistent across all bases in a process. Enable
+        # deterministic algorithms so TE sets `DotProductAttention.deterministic`
+        # and FlashAttention uses deterministic dQ reductions on dense bases too.
+        from megatron.core.transformer.enums import AttnBackend
+
+        _enable_deterministic_algorithms()
+        target.attention_backend = AttnBackend.flash
+    if settings.recompute_activations and allow_recompute:
+        target.recompute_granularity = "full"
+        target.recompute_method = "uniform"
+        target.recompute_num_layers = 1
+
+
+def _install_fla_compat() -> None:
+    """Aliases `flash-linear-attention` 0.6 submodules back to the 0.5 module
+    paths `megatron-core` 0.20 checks for `GatedDeltaNet` (`HAVE_FLA`)."""
+    if importlib.util.find_spec("fla") is None:
+        return
+    for legacy, current in (
+        ("fla.modules.convolution", "fla.modules.causal_conv1d"),
+        ("fla.modules.l2norm", "fla.modules.norm.l2norm"),
+    ):
+        if legacy in sys.modules:
+            continue
+        with suppress(ImportError):
+            if importlib.util.find_spec(legacy) is None:
+                sys.modules[legacy] = importlib.import_module(current)
+
+
+def _cfg_pos_int(cfg: Mapping[str, object], key: str, *, default: int | None = None) -> int:
+    value = cfg.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    if default is not None:
+        return default
+    raise ValueError(f"model config missing positive integer {key!r}")
+
+
+def _parse_settings(settings: Mapping[str, object]) -> _Settings:
+    unknown = set(settings) - _ALLOWED_SETTINGS
+    if unknown:
+        raise ValueError(f"unknown megatron engine settings: {', '.join(sorted(unknown))}")
+    dtype_raw = _opt_str(settings, "dtype") or "bfloat16"
+    dtype = _DTYPES.get(dtype_raw.lower())
+    if dtype is None:
+        raise ValueError(f"megatron dtype must be one of {sorted(_DTYPES)}, got {dtype_raw!r}")
+    return _Settings(
+        device_index=_nonneg_int(settings, "device", 0),
+        dtype=dtype,
+        max_lora_rank=_pos_int(settings, "max_lora_rank", 64),
+        gpu_slots=_opt_pos_int(settings, "gpu_slots"),
+        unembed_lora=_bool(settings, "unembed_lora", True),
+        recompute_activations=_bool(settings, "recompute_activations", True),
+        score_chunk_size=_pos_int(settings, "score_chunk_size", 1024),
+        pack_max_tokens=_nonneg_int(settings, "pack_max_tokens", 0),
+        tp_size=_pos_int(settings, "tp_size", 1),
+        pp_size=_pos_int(settings, "pp_size", 1),
+        ep_size=_pos_int(settings, "ep_size", 1),
+    )
+
+
+def _resolve_gpu_slots(spec: HFModelSpec, settings: _Settings) -> int:
+    num_experts = max((m.num_experts for m in spec.base.lora_modules.values()), default=0)
+    if num_experts == 0:
+        return _DEFAULT_GPU_SLOTS if settings.gpu_slots is None else settings.gpu_slots
+    if settings.max_lora_rank % 8 != 0:
+        raise ValueError(
+            f"megatron max_lora_rank ({settings.max_lora_rank}) must be a multiple of 8 "
+            "for MoE bases (16-byte BF16 grouped-GEMM alignment)"
+        )
+    if num_experts % settings.ep_size != 0:
+        raise ValueError(
+            f"megatron ep_size ({settings.ep_size}) must divide num_experts ({num_experts})"
+        )
+    local_experts = num_experts // settings.ep_size
+    max_slots = _MAX_GROUPED_MM_GROUPS // local_experts
+    if max_slots <= 0:
+        raise ValueError(
+            f"megatron local experts ({local_experts}) exceeds torch._grouped_mm "
+            f"limit {_MAX_GROUPED_MM_GROUPS}; increase ep_size"
+        )
+    if settings.gpu_slots is None:
+        return min(_DEFAULT_GPU_SLOTS, max_slots)
+    # Single-GPU runs use the single-active-slot fast path (`local_experts`
+    # groups per grouped GEMM regardless of `gpu_slots`); multi-rank TP/EP
+    # falls back to upstream MultiLoRA (`gpu_slots * local_experts` groups).
+    if (settings.tp_size > 1 or settings.ep_size > 1) and settings.gpu_slots > max_slots:
+        raise ValueError(
+            f"megatron gpu_slots ({settings.gpu_slots}) * local experts ({local_experts}) = "
+            f"{settings.gpu_slots * local_experts} exceeds torch._grouped_mm limit "
+            f"{_MAX_GROUPED_MM_GROUPS}; set gpu_slots <= {max_slots} or increase ep_size"
+        )
+    return settings.gpu_slots
+
+
+def _opt_pos_int(settings: Mapping[str, object], key: str) -> int | None:
+    if key not in settings or settings[key] is None:
+        return None
+    return _pos_int(settings, key, 1)
+
+
+def _nonneg_int(settings: Mapping[str, object], key: str, default: int) -> int:
+    if key not in settings:
+        return default
+    raw = settings[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(f"megatron setting {key!r} must be a non-negative integer, got {raw!r}")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"megatron setting {key!r} must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(f"megatron setting {key!r} must be non-negative, got {value}")
+    return value
+
+
+def _pos_int(settings: Mapping[str, object], key: str, default: int) -> int:
+    value = _nonneg_int(settings, key, default)
+    if value <= 0:
+        raise ValueError(f"megatron setting {key!r} must be positive, got {value}")
+    return value
+
+
+def _bool(settings: Mapping[str, object], key: str, default: bool) -> bool:
+    if key not in settings:
+        return default
+    raw = settings[key]
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in ("true", "1", "yes"):
+            return True
+        if lowered in ("false", "0", "no"):
+            return False
+    raise ValueError(f"megatron setting {key!r} must be a boolean, got {raw!r}")
+
+
+def _opt_str(settings: Mapping[str, object], key: str) -> str | None:
+    if key not in settings or settings[key] is None:
+        return None
+    raw = settings[key]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"megatron setting {key!r} must be a non-empty string")
+    return raw.strip()
+
+
+class _ConfigurableModel(Protocol):
+    tensor_model_parallel_size: int
+    pipeline_model_parallel_size: int
+    bf16: bool
+    fp16: bool
+    params_dtype: torch.dtype
+    autocast_dtype: torch.dtype
+    hidden_dropout: float
+    attention_dropout: float
+    make_vocab_size_divisible_by: int
+    gradient_accumulation_fusion: bool
+    mtp_num_layers: int | None
+    language_max_sequence_length: int
+    moe_permute_fusion: bool
+    moe_router_load_balancing_type: str
+    moe_aux_loss_coeff: float
+    recompute_granularity: str | None
+    recompute_method: str | None
+    recompute_num_layers: int | None
+    attention_backend: object
+
+
+class _UnsupportedSampler:
+    """Trainer-only stub satisfying `metrl.worker.Sampler`."""
+
+    def has_adapter(self, key: str) -> bool:
+        _ = key
+        return False
+
+    async def sample(
+        self,
+        ctx: Context,
+        model_id: str,
+        base_model: str,
+        adapter: Adapter | None,
+        prompt: list[int],
+        num_samples: int,
+        sampling_params: SamplingParams,
+        options: SampleOptions,
+    ) -> SampleResponse:
+        raise ValueError("the megatron engine only serves the trainer role")

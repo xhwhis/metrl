@@ -18,7 +18,7 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 - `crates/bin`: the `metrl-server` binary.
 - `crates/bindings/python`: `metrl-py`, builds the `metrl` wheel (`metrl._core`).
 - `python/metrl/worker`: engine Protocols, `serve()`, and the `metrl-worker` script.
-- `engines/{mlx,mock}`: one package per engine, imported as `metrl.engines.<name>`.
+- `engines/{megatron,mlx,mock,sglang}`: one package per engine, imported as `metrl.engines.<name>`.
 - `proto/`: all `.proto` files, flat. Each consuming crate compiles them in its `build.rs`.
 - `config/`: default config files and the Grafana dashboard.
 
@@ -29,7 +29,7 @@ Prerequisites: Rust nightly, Rust 1.100.0 with `cargo-hawk`, `protoc`, `uv`, `ju
 `samply` for profiling, `everystate` for protocol specs.
 
 `just setup | up | db-reset | dev | worker | cluster | key | rl | fmt | lint | test |
-test-mlx | check | tinker-proto | bench | profile | specs`
+test-mlx | test-gpu | check | tinker-proto | bench | profile | specs`
 
 `just check` runs everything CI runs except the stable-toolchain build, the image build,
 and the macOS job, which `just test-mlx` runs.
@@ -111,7 +111,7 @@ and the macOS job, which `just test-mlx` runs.
 
 ## Python
 
-- Python 3.14, fully typed, checked by `ty` and `ruff`.
+- Python 3.12+ (3.14 for local/CI, 3.12 for GPU workers), fully typed, checked by `ty` and `ruff`.
 - Plain data uses `@dataclass(frozen=True, slots=True)`. No pydantic; engines and the
   worker package stay dependency-light.
 - Interfaces are `typing.Protocol`, not ABCs. No `Any` in public signatures.

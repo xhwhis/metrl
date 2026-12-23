@@ -111,7 +111,7 @@ async def main(port: int, servers: list[str]) -> None:
                     if connection.our_state is h11.MUST_CLOSE:
                         return
                     connection.start_next_cycle()
-            except ConnectionError, h11.ProtocolError:
+            except (ConnectionError, h11.ProtocolError):
                 return
             finally:
                 writer.close()

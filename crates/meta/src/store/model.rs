@@ -1,7 +1,7 @@
 //! Models as created through the API. Lease and fencing state is in
 //! [`super::lease`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
 use error_stack::{Report, ResultExt};
@@ -42,6 +42,15 @@ pub struct HeldModel {
     pub model: ModelId,
     pub generation: Generation,
     pub worker_epoch: u64,
+}
+
+/// An active model's recorded trainer and lease generation, used to place new
+/// models onto the least-loaded trainer without double-counting in-process
+/// picks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BoundTrainer {
+    pub worker: WorkerId,
+    pub generation: Generation,
 }
 
 fn load_weights_delay() -> Option<Duration> {
@@ -248,6 +257,36 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Models currently recorded on a trainer across the cluster (including
+    /// ended models whose trainer has not released state yet), keyed by model
+    /// so callers can merge local pending picks without double-counting.
+    pub async fn active_model_workers(
+        &self,
+    ) -> Result<HashMap<ModelId, BoundTrainer>, Report<MetaError>> {
+        store::bounded(async {
+            self.client()
+                .await?
+                .query(
+                    include_str!("../../sql/select_active_model_workers.sql"),
+                    &[],
+                )
+                .await
+                .change_context(MetaError::QUERY)?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        view::model_id(row, "id")?,
+                        BoundTrainer {
+                            worker: WorkerId(Columns::get(row, "worker_id")?),
+                            generation: Generation(Columns::get::<i64>(row, "generation")? as u64),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .await
     }
 }
 

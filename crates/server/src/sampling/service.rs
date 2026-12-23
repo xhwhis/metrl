@@ -18,7 +18,7 @@ use super::futures::{
 };
 use super::held::{
     Admitted, CancelOutcome, ExpiredBackup, FuturesTarget, Held, HeldOutcome, PendingGuard,
-    SampleResult, TargetSample, TargetSampleState,
+    Placement, SampleResult, SamplerCandidate, TargetSample, TargetSampleState,
 };
 use super::peer::{ListedTarget, MAX_WAIT, Peers};
 use crate::error::DATABASE;
@@ -440,6 +440,21 @@ impl Sampling {
         })
     }
 
+    /// Context window of `base`, preferring a ranked sampler candidate before
+    /// falling back to any registered worker for `base`.
+    fn context_limit(&self, candidates: &[Live], base: &str) -> Option<usize> {
+        candidates
+            .first()
+            .and_then(|live| live.max_context_length(base))
+            .or_else(|| {
+                self.workers
+                    .bases()
+                    .into_iter()
+                    .find(|known| known.name == base)
+                    .map(|known| known.max_context_length as usize)
+            })
+    }
+
     pub async fn sample(
         &self, org: &OrgId, sampler: SamplerId, seq: u64, mut request: SampleRequest,
         max_tokens: Option<u32>,
@@ -457,44 +472,65 @@ impl Sampling {
         request.max_tokens = max_tokens.unwrap_or(0);
         let digest = request_hash(&request);
         let quotas = self.view.quotas(org);
+        let live_servers = self.view.live_servers().max(1);
         // Each live server runs its share of the org's samples at once.
         let share = quotas
             .max_sampling_inflight
-            .map(|max| (max as usize).div_ceil(self.view.live_servers().max(1)));
-        // Samples of one adapter go to the worker that has it loaded; those
-        // of a bare base stay with their session's worker.
+            .map(|max| (max as usize).div_ceil(live_servers));
+        // Samples of one adapter prefer the worker that ranks first for its
+        // checkpoint (or session on a bare base), spilling to lower-ranked
+        // replicas in rendezvous order when hot.
         let affinity = adapter
             .as_ref()
             .map_or(sampler.0, |adapter| adapter.checkpoint.0);
-        let worker = self
-            .workers
-            .pick(&base, &revision, Role::Sampler, affinity.as_bytes());
-        let limit = worker
-            .as_ref()
-            .ok()
-            .and_then(|live| live.max_context_length(&base))
-            .or_else(|| {
-                self.workers
-                    .bases()
-                    .into_iter()
-                    .find(|known| known.name == base)
-                    .map(|known| known.max_context_length as usize)
-            });
-        let fits = resolve_bounds(&mut request, max_tokens, limit);
-        let worker_id = worker.as_ref().ok().map(|live| live.id);
+        let mut candidates =
+            self.workers
+                .rank(&base, &revision, Role::Sampler, affinity.as_bytes());
+        let fits = resolve_bounds(
+            &mut request,
+            max_tokens,
+            self.context_limit(&candidates, &base),
+        );
+        let candidate_caps: Vec<_> = candidates
+            .iter()
+            .map(|live| {
+                SamplerCandidate {
+                    id: live.id,
+                    max_engine_calls: live.max_engine_calls,
+                }
+            })
+            .collect();
+        let placement = Placement {
+            affinity,
+            candidates: &candidate_caps,
+            live_servers,
+        };
         let futures_target = FuturesTarget {
             org: org.clone(),
             sampler,
             clone_id: seq / CLONE_SEQ_STRIDE,
         };
-        let (id, finish, cancel) =
+        let (id, worker_idx, finish, cancel) =
             match self
                 .held
-                .admit(&futures_target, seq, digest, worker_id, fits, share)?
+                .admit(&futures_target, seq, digest, placement, fits, share)?
             {
                 Admitted::Existing(id) => return Ok(id),
-                Admitted::Accepted { id, finish, cancel } => (id, finish, cancel),
+                Admitted::Accepted {
+                    id,
+                    worker_idx,
+                    finish,
+                    cancel,
+                } => (id, worker_idx, finish, cancel),
             };
+        let worker = worker_idx
+            .map(|idx| candidates.swap_remove(idx))
+            .ok_or_else(|| {
+                Report::new(ServerError::unavailable("no worker serves the base")).attach(format!(
+                    "base {base} revision {revision}, role {:?}",
+                    Role::Sampler
+                ))
+            });
         // Left out of the retry check above: an inflight session's adapter
         // moves with each inflight save, the weight may change, and each
         // admission gets its own request_id.

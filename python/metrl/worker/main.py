@@ -5,7 +5,6 @@ import importlib
 import os
 import signal
 import sys
-import uuid
 from typing import cast
 
 import uvloop
@@ -15,7 +14,7 @@ from metrl.worker.logs import forward_logs
 
 
 async def run(config: _core.Config) -> None:
-    worker_id = str(uuid.uuid7())
+    worker_id = _core.uuid7()
     # Before the engine loads, so its logs and its libraries' go to Rust too.
     forward_logs(_core.init_telemetry(worker_id, config))
     load = cast(Load, importlib.import_module(f"metrl.engines.{config.engine}").load)

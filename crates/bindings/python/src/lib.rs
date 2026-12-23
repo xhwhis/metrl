@@ -11,6 +11,13 @@ mod trainer;
 
 use pyo3::prelude::*;
 
+/// Generates a fresh RFC 9562 `UUIDv7` string for worker and request IDs across
+/// Python 3.12+ runtimes.
+#[pyfunction]
+fn uuid7() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 #[pymodule]
 mod _core {
     #[pymodule_export]
@@ -34,4 +41,6 @@ mod _core {
     use crate::trainer::{
         AdamParams, AdapterWeights, Datum, ForwardBackwardOutput, LoraLayers, TrainingState,
     };
+    #[pymodule_export]
+    use crate::uuid7;
 }

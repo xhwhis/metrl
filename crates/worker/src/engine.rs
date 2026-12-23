@@ -3,12 +3,11 @@
 //! wire format by the runtime.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use error_stack::Report;
 use metrl_proto::worker::{SampleRequest, SampleResponse};
 use metrl_types::{AdamParams, LoraLayers, ModelId};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Adapter, AdapterWeights, ForwardBackward, ForwardBackwardOutput, TrainingState, WorkerError,
@@ -20,10 +19,10 @@ pub trait Sampler: Send + Sync + 'static {
     fn has_adapter(&self, key: &str) -> bool;
 
     /// Samples `request` on its base, with `adapter` applied when it is set.
-    /// `cancel` turns true when a server explicitly cancels the request; the
+    /// `cancel` triggers when a server explicitly cancels the request; the
     /// engine may stop generating early and return cleanly.
     fn sample(
-        &self, request: SampleRequest, adapter: Option<Adapter>, cancel: Arc<AtomicBool>,
+        &self, request: SampleRequest, adapter: Option<Adapter>, cancel: CancellationToken,
     ) -> impl Future<Output = Result<SampleResponse, Report<WorkerError>>> + Send;
 }
 

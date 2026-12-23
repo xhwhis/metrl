@@ -9,6 +9,7 @@ connections.
 import asyncio
 import threading
 from types import TracebackType
+from typing import Self
 
 
 class TcpProxy:
@@ -33,7 +34,7 @@ class TcpProxy:
         assert self._port != 0, "TcpProxy must be entered before reading port"
         return self._port
 
-    def __enter__(self) -> TcpProxy:
+    def __enter__(self) -> Self:
         self._thread = threading.Thread(target=self._run, name="tcp-proxy", daemon=True)
         self._thread.start()
         self._ready.wait()
@@ -181,7 +182,7 @@ class TcpProxy:
                     return
                 writer.write(data)
                 await writer.drain()
-        except ConnectionError, OSError:
+        except (ConnectionError, OSError):
             return
         finally:
             if not self._frozen:

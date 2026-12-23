@@ -1,6 +1,6 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use error_stack::Report;
 use metrl_error::ErrorKind;
@@ -11,6 +11,7 @@ use metrl_proto::worker::{
     ReleaseRequest, ReleaseResponse, SampleRequest, SampleResponse,
 };
 use metrl_types::{RequestId, WorkerId};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::adapter::Downloads;
@@ -22,6 +23,7 @@ use crate::{Adapter, Sampler, Trainer, WorkerError};
 pub(crate) struct Worker<S, T> {
     pub(crate) id: WorkerId,
     pub(crate) bases: Vec<worker::Base>,
+    pub(crate) max_engine_calls: NonZeroUsize,
     pub(crate) sampler: Arc<S>,
     pub(crate) training: Arc<Training<T>>,
     pub(crate) object: metrl_object::Store,
@@ -30,11 +32,11 @@ pub(crate) struct Worker<S, T> {
     /// Active sample calls keyed by `RequestId`, so `CancelSample` can signal
     /// cooperative early exit while queued, downloading, or running in the
     /// engine without dropping gate places.
-    pub(crate) active_samples: Arc<Mutex<HashMap<RequestId, Arc<AtomicBool>>>>,
+    pub(crate) active_samples: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
 }
 
 struct ActiveSampleGuard {
-    active: Arc<Mutex<HashMap<RequestId, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
     request_id: Option<RequestId>,
 }
 
@@ -50,12 +52,12 @@ impl Drop for ActiveSampleGuard {
 /// `Sample` handler is dropped before the engine returns (for example on client
 /// disconnect or server cancellation).
 struct CancelOnDrop {
-    cancel: Arc<AtomicBool>,
+    cancel: CancellationToken,
     armed: bool,
 }
 
 impl CancelOnDrop {
-    fn new(cancel: Arc<AtomicBool>) -> Self {
+    fn new(cancel: CancellationToken) -> Self {
         Self {
             cancel,
             armed: true,
@@ -70,7 +72,7 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.cancel.cancel();
         }
     }
 }
@@ -94,12 +96,12 @@ impl<S: Sampler, T: Trainer> Worker<S, T> {
     /// and aborts cleanly if `cancel` was signalled while downloading or
     /// waiting.
     async fn acquire_sample_place(
-        &self, adapter_prefix: &str, tenant: &worker::Tenant, cancel: &AtomicBool,
+        &self, adapter_prefix: &str, tenant: &worker::Tenant, cancel: &CancellationToken,
         span: &tracing::Span,
     ) -> Result<(gate::Place, Option<Adapter>), Status> {
         if adapter_prefix.is_empty() {
             let place = self.gate.enter(gate::Kind::Sample, tenant).await;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 place.release();
                 return Err(Status::cancelled("sample cancelled"));
             }
@@ -115,13 +117,13 @@ impl<S: Sampler, T: Trainer> Worker<S, T> {
                     .map_err(|report| span.in_scope(|| status(&report)))?,
             )
         };
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(Status::cancelled("sample cancelled"));
         }
         // Taken here, so a call the server gives up on while it waits gives up
         // its turn.
         let mut place = self.gate.enter(gate::Kind::Sample, tenant).await;
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             place.release();
             return Err(Status::cancelled("sample cancelled"));
         }
@@ -133,11 +135,11 @@ impl<S: Sampler, T: Trainer> Worker<S, T> {
                     .await
                     .map_err(|report| span.in_scope(|| status(&report)))?,
             );
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return Err(Status::cancelled("sample cancelled"));
             }
             place = self.gate.enter(gate::Kind::Sample, tenant).await;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 place.release();
                 return Err(Status::cancelled("sample cancelled"));
             }
@@ -158,9 +160,12 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
     async fn describe(
         &self, _request: Request<DescribeRequest>,
     ) -> Result<Response<DescribeResponse>, Status> {
+        let max_engine_calls = u32::try_from(self.max_engine_calls.get().min(i32::MAX as usize))
+            .expect("i32::MAX fits in u32");
         Ok(Response::new(DescribeResponse {
             worker_id: self.id.0.to_string(),
             bases: self.bases.clone(),
+            max_engine_calls,
         }))
     }
 
@@ -177,16 +182,16 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
                 Status::invalid_argument(format!("invalid request_id: {error}"))
             })?)
         };
-        // Register the cancel flag before downloading adapters or waiting on
+        // Register the cancel token before downloading adapters or waiting on
         // the gate so a `CancelSample` arriving in the queue aborts before
         // invoking the engine.
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
         let guard = ActiveSampleGuard {
             active: Arc::clone(&self.active_samples),
             request_id,
         };
         if let Some(id) = request_id {
-            self.active_samples.lock().insert(id, Arc::clone(&cancel));
+            self.active_samples.lock().insert(id, cancel.clone());
         }
         let num_samples = request.num_samples as usize;
         let max_tokens = request.max_tokens as usize;
@@ -195,12 +200,18 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
             .bases
             .iter()
             .find(|base| base.name == request.base_model)
-            && request.prompt.len().saturating_add(max_tokens) > base.max_context_length as usize
         {
-            return Err(Status::invalid_argument(format!(
-                "the prompt and max_tokens exceed the base's max_context_length {}",
-                base.max_context_length
-            )));
+            if !base.roles().any(|role| role == worker::Role::Sampler) {
+                return Err(Status::failed_precondition(
+                    "worker does not sample the requested base",
+                ));
+            }
+            if request.prompt.len().saturating_add(max_tokens) > base.max_context_length as usize {
+                return Err(Status::invalid_argument(format!(
+                    "the prompt and max_tokens exceed the base's max_context_length {}",
+                    base.max_context_length
+                )));
+            }
         }
         let expected = ExpectedSample {
             num_samples,
@@ -225,11 +236,11 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
             .acquire_sample_place(&request.adapter, tenant, &cancel, &span)
             .await?;
         let sampler = Arc::clone(&self.sampler);
-        let cancel_run = Arc::clone(&cancel);
-        let mut cancel_on_drop = CancelOnDrop::new(Arc::clone(&cancel));
+        let cancel_run = cancel.clone();
+        let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
         // The engine runs until it returns or exits early on `cancel`, so the
         // call keeps its place until the engine returns.
-        let response = tokio::spawn(
+        let result = tokio::spawn(
             async move {
                 let _guard = guard;
                 place
@@ -239,11 +250,12 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
             .instrument(span.clone()),
         )
         .await
-        .map_err(|error| Status::internal(error.to_string()))??;
+        .map_err(|error| Status::internal(error.to_string()))?;
         cancel_on_drop.disarm();
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(Status::cancelled("sample cancelled"));
         }
+        let response = result?;
         if let Err(reason) = validate_sample_response(&expected, &response) {
             let report = Report::new(WorkerError::failed()).attach(reason);
             return Err(span.in_scope(|| status(&report)));
@@ -257,9 +269,9 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         let request = request.into_inner();
         self.addressed(&request.worker_id)?;
         if let Ok(request_id) = request.request_id.parse::<RequestId>()
-            && let Some(flag) = self.active_samples.lock().get(&request_id)
+            && let Some(token) = self.active_samples.lock().get(&request_id)
         {
-            flag.store(true, Ordering::Relaxed);
+            token.cancel();
         }
         Ok(Response::new(CancelSampleResponse {}))
     }

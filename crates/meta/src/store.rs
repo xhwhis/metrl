@@ -19,7 +19,7 @@ pub use checkpoint::{
 pub use lease::{
     AutoCheckpoint, Ended, Lease, Load, MissingTask, NewCheckpoint, SaveRecord, TaskRecord,
 };
-pub use model::{Created, HeldModel, TrainingRunPage, TrainingRunRecord};
+pub use model::{BoundTrainer, Created, HeldModel, TrainingRunPage, TrainingRunRecord};
 pub use org::ApiKey;
 pub use pool::{Store, connect};
 use pool::{bounded, read_snapshot, trim_page};

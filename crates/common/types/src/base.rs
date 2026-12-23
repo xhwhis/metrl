@@ -75,12 +75,15 @@ impl Base {
     }
 }
 
-/// The input and output sizes and layer group of a module that low-rank
-/// adapters adapt: an adapter of rank r holds `lora_A` of shape (r, input) and
-/// `lora_B` of shape (output, r) for it.
+/// The input and output sizes, layer group, and optional packed-expert count
+/// of a module that low-rank adapters adapt: an adapter of rank `r` holds
+/// `lora_A` of shape `(r, input)` and `lora_B` of shape `(output, r)` when
+/// `num_experts == 0`, or `(num_experts, r, input)` and
+/// `(num_experts, output, r)` for a 3-D packed `MoE` expert projection.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LoraModule {
     pub input_dims: u32,
     pub output_dims: u32,
     pub group: LoraModuleGroup,
+    pub num_experts: u32,
 }

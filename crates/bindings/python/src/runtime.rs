@@ -202,6 +202,7 @@ fn resolve_bases(
                             input_dims: module.input_dims,
                             output_dims: module.output_dims,
                             group,
+                            num_experts: module.num_experts,
                         };
                         (path.clone(), module)
                     })

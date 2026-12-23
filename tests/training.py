@@ -101,7 +101,7 @@ def outcome(
 def run(client: httpx.Client, headers: dict[str, str], model: str, seqs: range) -> list[object]:
     """Runs `seqs` in batches the pending limit admits; returns their outcomes in order."""
     outcomes = []
-    for batch in itertools.batched(seqs, 50, strict=False):
+    for batch in itertools.batched(seqs, 50):
         requests = [submit(client, headers, model, seq) for seq in batch]
         outcomes += [outcome(client, headers, request, timeout=60) for request in requests]
     return outcomes

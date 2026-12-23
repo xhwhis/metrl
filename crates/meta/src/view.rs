@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,6 +44,7 @@ pub struct Worker {
     pub id: WorkerId,
     pub addr: String,
     pub bases: Vec<Base>,
+    pub max_engine_calls: NonZeroU32,
     /// Local monotonic deadline while the worker is considered alive; `None`
     /// once its row read expired.
     alive_until: Option<Instant>,
@@ -231,6 +233,7 @@ pub(crate) enum Change {
         id: WorkerId,
         addr: String,
         bases: Vec<Base>,
+        max_engine_calls: NonZeroU32,
         alive_for: Duration,
     },
     /// A worker renewal whose unchanged TOAST `bases` value Postgres omitted;
@@ -238,6 +241,7 @@ pub(crate) enum Change {
     ExtendWorker {
         id: WorkerId,
         addr: String,
+        max_engine_calls: NonZeroU32,
         alive_for: Duration,
     },
     DeleteWorker {
@@ -334,6 +338,7 @@ impl State {
                 id,
                 addr,
                 bases,
+                max_engine_calls,
                 alive_for,
             } => {
                 self.workers.insert(
@@ -342,6 +347,7 @@ impl State {
                         id,
                         addr,
                         bases,
+                        max_engine_calls,
                         alive_until: deadline(received, alive_for),
                     },
                 );
@@ -349,6 +355,7 @@ impl State {
             Change::ExtendWorker {
                 id,
                 addr,
+                max_engine_calls,
                 alive_for,
             } => {
                 let Some(worker) = self.workers.get_mut(&id) else {
@@ -357,6 +364,7 @@ impl State {
                         .attach(format!("unchanged value for unknown worker {}", id.0)));
                 };
                 worker.addr = addr;
+                worker.max_engine_calls = max_engine_calls;
                 worker.alive_until = deadline(received, alive_for);
             }
             Change::DeleteWorker { id } => {
@@ -1015,10 +1023,15 @@ pub(crate) fn scanned_server_change(row: &impl Columns) -> Result<Change, Report
 
 pub(crate) fn scanned_worker(row: &impl Columns) -> Result<Change, Report<MetaError>> {
     let Json(bases) = row.get::<Json<Vec<Base>>>("bases")?;
+    let max_engine_calls = positive_u32(
+        row.get::<i32>("max_engine_calls")?,
+        "workers.max_engine_calls",
+    )?;
     Ok(Change::PutWorker {
         id: WorkerId(row.get("id")?),
         addr: row.get("addr")?,
         bases,
+        max_engine_calls,
         alive_for: non_negative_secs(row.get("alive_for")?),
     })
 }
@@ -1042,6 +1055,10 @@ pub(crate) fn streamed_worker(
 ) -> Result<Change, Report<MetaError>> {
     let id = WorkerId(row.get("id")?);
     let addr = row.get("addr")?;
+    let max_engine_calls = positive_u32(
+        row.get::<i32>("max_engine_calls")?,
+        "workers.max_engine_calls",
+    )?;
     let alive_until: SystemTime = row.get("alive_until")?;
     let alive_for = alive_until
         .duration_since(committed)
@@ -1052,6 +1069,7 @@ pub(crate) fn streamed_worker(
                 id,
                 addr,
                 bases,
+                max_engine_calls,
                 alive_for,
             })
         }
@@ -1059,10 +1077,18 @@ pub(crate) fn streamed_worker(
             Ok(Change::ExtendWorker {
                 id,
                 addr,
+                max_engine_calls,
                 alive_for,
             })
         }
     }
+}
+
+fn positive_u32(value: i32, column: &'static str) -> Result<NonZeroU32, Report<MetaError>> {
+    u32::try_from(value)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| Report::new(MetaError::CDC).attach(format!("{column} must be positive")))
 }
 
 #[cfg(test)]
@@ -1092,6 +1118,10 @@ mod tests {
                 Column {
                     name: "bases".to_owned(),
                     type_oid: Type::JSONB.oid(),
+                },
+                Column {
+                    name: "max_engine_calls".to_owned(),
+                    type_oid: Type::INT4.oid(),
                 },
                 Column {
                     name: "alive_until".to_owned(),
@@ -1174,6 +1204,7 @@ mod tests {
             Value::Binary(Bytes::from_static(&[7_u8; 16])),
             encode(&Type::TEXT, &"127.0.0.1:7591"),
             Value::Unchanged,
+            encode(&Type::INT4, &16_i32),
             encode(&Type::TIMESTAMPTZ, &behind_renewed),
         ];
         let unknown = streamed_worker(
@@ -1194,6 +1225,7 @@ mod tests {
             Value::Binary(Bytes::from_static(&[7_u8; 16])),
             encode(&Type::TEXT, &"127.0.0.1:7591"),
             encode(&Type::JSONB, &Json(&bases)),
+            encode(&Type::INT4, &16_i32),
             encode(&Type::TIMESTAMPTZ, &ahead_expired),
         ];
         let inserted = streamed_worker(
@@ -1237,6 +1269,11 @@ mod tests {
         );
         assert_eq!(live[0].id, id, "worker id must match");
         assert_eq!(live[0].bases, bases, "TOASTed bases must stay intact");
+        assert_eq!(
+            live[0].max_engine_calls.get(),
+            16,
+            "worker max_engine_calls must round-trip across renewals"
+        );
         assert!(
             live[0].alive_until.is_some_and(|until| until > received),
             "alive_until must run forward from arrival on the local monotonic clock"
@@ -1665,12 +1702,21 @@ mod tests {
         let unknown = WorkerId(
             FromSql::from_sql(&Type::UUID, &[2_u8; 16]).expect("16 bytes decode as a UUID"),
         );
+        let extend = |id, addr: &str| {
+            Change::ExtendWorker {
+                id,
+                addr: addr.to_owned(),
+                max_engine_calls: NonZeroU32::MIN,
+                alive_for: Duration::from_secs(30),
+            }
+        };
         state
             .apply(
                 Change::PutWorker {
                     id: existing,
                     addr: "127.0.0.1:7591".to_owned(),
                     bases: Vec::new(),
+                    max_engine_calls: NonZeroU32::MIN,
                     alive_for: Duration::from_secs(30),
                 },
                 received,
@@ -1680,45 +1726,37 @@ mod tests {
         // Deleting an existing worker and extending an unknown (or
         // just-deleted) worker in the same transaction must fail pre-validation
         // without mutating `state`.
-        let failing = [
-            Change::DeleteWorker { id: existing },
-            Change::ExtendWorker {
-                id: unknown,
-                addr: "127.0.0.1:7592".to_owned(),
-                alive_for: Duration::from_secs(30),
-            },
-        ];
         assert!(
-            state.check(&failing).is_err(),
+            state
+                .check(&[
+                    Change::DeleteWorker { id: existing },
+                    extend(unknown, "127.0.0.1:7592"),
+                ])
+                .is_err(),
             "unknown ExtendWorker must fail pre-validation"
         );
-        let deleted_then_extended = [
-            Change::DeleteWorker { id: existing },
-            Change::ExtendWorker {
-                id: existing,
-                addr: "127.0.0.1:7591".to_owned(),
-                alive_for: Duration::from_secs(30),
-            },
-        ];
         assert!(
-            state.check(&deleted_then_extended).is_err(),
+            state
+                .check(&[
+                    Change::DeleteWorker { id: existing },
+                    extend(existing, "127.0.0.1:7591"),
+                ])
+                .is_err(),
             "ExtendWorker after DeleteWorker in the same batch must fail pre-validation"
         );
-        let inserted_then_extended = [
-            Change::PutWorker {
-                id: unknown,
-                addr: "127.0.0.1:7592".to_owned(),
-                bases: Vec::new(),
-                alive_for: Duration::from_secs(30),
-            },
-            Change::ExtendWorker {
-                id: unknown,
-                addr: "127.0.0.1:7592".to_owned(),
-                alive_for: Duration::from_secs(30),
-            },
-        ];
         assert!(
-            state.check(&inserted_then_extended).is_ok(),
+            state
+                .check(&[
+                    Change::PutWorker {
+                        id: unknown,
+                        addr: "127.0.0.1:7592".to_owned(),
+                        bases: Vec::new(),
+                        max_engine_calls: NonZeroU32::MIN,
+                        alive_for: Duration::from_secs(30),
+                    },
+                    extend(unknown, "127.0.0.1:7592"),
+                ])
+                .is_ok(),
             "ExtendWorker after PutWorker in the same batch must pass pre-validation"
         );
         assert!(

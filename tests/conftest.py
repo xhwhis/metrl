@@ -270,7 +270,7 @@ def cluster(
     name = f"metrl_test_{uuid.uuid4().hex[:12]}"
     balancer, worker_grpc, worker_system, *server_ports = free_ports(3 + 3 * servers)
     # Each server's HTTP, gRPC, and system ports.
-    ports = list(itertools.batched(server_ports, 3, strict=True))
+    ports = list(itertools.batched(server_ports, 3))
     object_dir = tmp_path / "objects" if local_objects else None
     if object_dir is not None:
         object_dir.mkdir()

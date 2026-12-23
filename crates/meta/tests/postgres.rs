@@ -110,6 +110,7 @@ fn toasted_base() -> Base {
                 input_dims: 1024 + index,
                 output_dims: 2048 + index,
                 group: LoraModuleGroup::Attn,
+                num_experts: 0,
             },
         );
     }
@@ -177,11 +178,14 @@ fn cdc_preserves_real_postgres_toasted_bases_and_fences_stale_owner() {
 async fn verify_toasted_worker_renewal(store: &Store, view: &mut View, org: &OrgId) {
     let worker_id = WorkerId(Uuid::now_v7());
     let base = toasted_base();
+    let eight = std::num::NonZeroU32::new(8).expect("8 is non-zero");
+    let sixteen = std::num::NonZeroU32::new(16).expect("16 is non-zero");
     let conflicts = store
         .register_worker(
             worker_id,
             "127.0.0.1:7590",
             std::slice::from_ref(&base),
+            eight,
             Duration::from_secs(30),
         )
         .await
@@ -194,14 +198,15 @@ async fn verify_toasted_worker_renewal(store: &Store, view: &mut View, org: &Org
     )
     .await;
 
-    // Second registration with identical addr and bases runs
-    // `extend_worker.sql`, updating only `alive_until` so Postgres sends
+    // Second registration with identical addr, bases, and max_engine_calls
+    // runs `extend_worker.sql`, updating only `alive_until` so Postgres sends
     // `bases` as a binary pgoutput `u` (TOAST unchanged) column.
     let conflicts = store
         .register_worker(
             worker_id,
             "127.0.0.1:7590",
             std::slice::from_ref(&base),
+            eight,
             Duration::from_secs(60),
         )
         .await
@@ -229,12 +234,53 @@ async fn verify_toasted_worker_renewal(store: &Store, view: &mut View, org: &Org
         .expect("worker must remain live after TOAST renewal");
     assert_eq!(
         kept.bases,
-        vec![base],
+        vec![base.clone()],
         "TOAST-unchanged renewal must preserve every field of workers.bases"
+    );
+    assert_eq!(
+        kept.max_engine_calls, eight,
+        "TOAST-unchanged renewal must preserve workers.max_engine_calls"
+    );
+
+    // Changing only `max_engine_calls` must miss `extend_worker.sql`, fall
+    // through to `upsert_worker.sql`, and propagate the new capacity via CDC.
+    let conflicts = store
+        .register_worker(
+            worker_id,
+            "127.0.0.1:7590",
+            std::slice::from_ref(&base),
+            sixteen,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("third register_worker (capacity update)");
+    assert!(
+        conflicts.is_empty(),
+        "capacity update has no base conflicts"
+    );
+    wait_view(
+        view,
+        |v| {
+            v.workers()
+                .iter()
+                .any(|w| w.id == worker_id && w.max_engine_calls == sixteen)
+        },
+        "updated max_engine_calls never reached CDC view",
+    )
+    .await;
+    let updated = view
+        .workers()
+        .into_iter()
+        .find(|w| w.id == worker_id)
+        .expect("worker must remain live after capacity update");
+    assert_eq!(
+        updated.bases,
+        vec![base],
+        "capacity update must preserve workers.bases"
     );
     assert!(
         view.ensure_fresh().is_ok(),
-        "view must remain fresh after TOAST-unchanged renewal"
+        "view must remain fresh after TOAST-unchanged renewal and capacity update"
     );
 }
 

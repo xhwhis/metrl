@@ -335,6 +335,8 @@ message DescribeRequest {}
 message DescribeResponse {
   string worker_id = 1;
   repeated Base bases = 2;
+  // Maximum engine calls this worker runs concurrently (`max_engine_calls`).
+  uint32 max_engine_calls = 3;
 }
 
 enum Role {
@@ -364,9 +366,12 @@ enum LoraModuleGroup {
 }
 
 // An adapter of rank r holds `lora_A` of shape (r, input_dims) and `lora_B` of
-// shape (output_dims, r) for the module.
+// shape (output_dims, r) when `num_experts == 0`, or 3-D packed MoE tensors of
+// shape (num_experts, r, input_dims) and (num_experts, output_dims, r) when
+// `num_experts > 0`.
 message LoraModule {
   uint32 input_dims = 1;
   uint32 output_dims = 2;
   LoraModuleGroup group = 3;
+  uint32 num_experts = 4;
 }

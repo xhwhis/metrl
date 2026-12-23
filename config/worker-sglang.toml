@@ -1,0 +1,35 @@
+grpc_addr = "127.0.0.1:7592"
+system_addr = "0.0.0.0:7593"
+servers = ["http://127.0.0.1:7581"]
+# High concurrency lets SGLang continuously batch across orgs while the Rust
+# worker gate enforces per-org deficit round-robin fairness.
+max_engine_calls = 32
+cached_adapters = 16
+
+[engine]
+name = "sglang"
+
+[engine.sglang]
+dtype = "bfloat16"
+max_lora_rank = 64
+unembed_lora = true
+tp_size = 1
+dp_size = 1
+max_device_loras = 8
+lora_backend = "csgmv"
+# mem_fraction_static = 0.85
+
+# The secret key comes from METRL_OBJECT__SECRET_ACCESS_KEY.
+[object]
+url = "s3://metrl"
+endpoint = "http://127.0.0.1:9000"
+access_key_id = "metrl"
+
+[[bases]]
+name = "Qwen/Qwen3-0.6B"
+roles = ["sampler"]
+# max_context_length = 8192
+
+# Spans go to this OTLP gRPC endpoint over plain HTTP; unset or empty exports none.
+[telemetry]
+# otlp_endpoint = "http://127.0.0.1:4317"

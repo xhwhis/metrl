@@ -1,0 +1,37 @@
+grpc_addr = "127.0.0.1:7590"
+system_addr = "0.0.0.0:7591"
+servers = ["http://127.0.0.1:7581"]
+max_engine_calls = 4
+
+[engine]
+name = "megatron"
+
+[engine.megatron]
+device = 0
+dtype = "bfloat16"
+max_lora_rank = 64
+gpu_slots = 4
+unembed_lora = true
+recompute_activations = true
+score_chunk_size = 1024
+# Token budget for variable-length THD microbatch packing (0 disables packing;
+# e.g. 4096 packs multiple datums per backbone pass when VRAM headroom allows).
+pack_max_tokens = 0
+tp_size = 1
+pp_size = 1
+ep_size = 1
+
+# The secret key comes from METRL_OBJECT__SECRET_ACCESS_KEY.
+[object]
+url = "s3://metrl"
+endpoint = "http://127.0.0.1:9000"
+access_key_id = "metrl"
+
+[[bases]]
+name = "Qwen/Qwen3-0.6B"
+roles = ["trainer"]
+# max_context_length = 8192
+
+# Spans go to this OTLP gRPC endpoint over plain HTTP; unset or empty exports none.
+[telemetry]
+# otlp_endpoint = "http://127.0.0.1:4317"

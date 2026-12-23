@@ -9,7 +9,7 @@ import httpx
 import numpy as np
 import pytest
 import tinker
-from conftest import SERVER, Cluster, spawn, wait_for
+from conftest import SERVER, WORKER, Cluster, free_ports, spawn, wait_for
 from tinker.proto.response_conv import deserialize_sample_response
 
 
@@ -1323,3 +1323,104 @@ def test_slow_sample_timeout_fails_terminally_without_retrying(cluster: Cluster)
     assert 1.4 <= elapsed < 3.5, (
         f"expected worker_rpc_timeout_ms=1500 to fail terminally near 1.5s, got {elapsed:.2f}s"
     )
+
+
+@pytest.mark.parametrize("worker_extra_env", [{"METRL_MAX_ENGINE_CALLS": "2"}])
+@pytest.mark.parametrize("mock_fault", ["delay:sample:*:1.0"])
+def test_hot_lora_spills_across_sampler_replicas(cluster: Cluster, tmp_path: Path) -> None:
+    """Small bursts on one LoRA stay pinned to its rank-1 sampler (preserving
+    adapter cache locality), while a hot burst beyond the primary worker's
+    capacity spills across replicas and splits load evenly."""
+    worker2_grpc, worker2_system = free_ports(2)
+    worker2_addr = f"127.0.0.1:{worker2_grpc}"
+    worker2_metrics_url = f"http://127.0.0.1:{worker2_system}/metrics"
+    worker2_env = cluster.worker_env | {
+        "METRL_GRPC_ADDR": worker2_addr,
+        "METRL_SYSTEM_ADDR": f"127.0.0.1:{worker2_system}",
+    }
+
+    with (
+        ExitStack() as stack,
+        (tmp_path / "worker2.log").open("wb") as log2,
+    ):
+        spawn(stack, [WORKER], worker2_env, log2)
+        wait_for(
+            lambda: worker2_addr in cluster.psql("worker_addrs").splitlines(),
+            "second sampler worker never registered",
+            timeout=15,
+        )
+        # Create a key after registration and wait for CDC to apply it so the
+        # server's view is guaranteed to contain both live workers.
+        alpha_key = cluster.key("alpha")
+        wait_for(
+            lambda: cluster.capabilities(alpha_key).status_code == 200,
+            "CDC view never caught up past second worker registration",
+        )
+
+        def sample_counts() -> tuple[int, int]:
+            return (
+                int(
+                    cluster.metrics(cluster.worker_metrics_url).get(
+                        'metrl_engine_call_duration_seconds_count{kind="sample",status="ok"}',
+                        0,
+                    )
+                ),
+                int(
+                    cluster.metrics(worker2_metrics_url).get(
+                        'metrl_engine_call_duration_seconds_count{kind="sample",status="ok"}',
+                        0,
+                    )
+                ),
+            )
+
+        def adapter_loads() -> tuple[int, int]:
+            return (
+                int(
+                    cluster.metrics(cluster.worker_metrics_url).get(
+                        'metrl_adapter_loads_total{status="ok"}', 0
+                    )
+                ),
+                int(
+                    cluster.metrics(worker2_metrics_url).get(
+                        'metrl_adapter_loads_total{status="ok"}', 0
+                    )
+                ),
+            )
+
+        prompt = tinker.ModelInput.from_ints([2, 7, 11, 13])
+        params = tinker.SamplingParams(max_tokens=4, seed=42)
+
+        async def run() -> None:
+            client = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+            training = await client.create_lora_training_client(base_model="mock")
+            sampler = await training.save_weights_and_get_sampling_client()
+
+            # Phase 1: 2 concurrent samples fit within rank-1's max_engine_calls=2,
+            # so both stay on the primary worker and only that worker loads the adapter.
+            small = await asyncio.gather(*[sampler.sample(prompt, 1, params) for _ in range(2)])
+            assert [r.sequences[0].tokens for r in small] == [small[0].sequences[0].tokens] * 2
+            after_small = sample_counts()
+            loads_after_small = adapter_loads()
+            assert sorted(zip(after_small, loads_after_small, strict=True)) == [
+                (0, 0),
+                (2, 1),
+            ], (
+                "expected small burst and adapter load to stay on the same rank-1 worker, "
+                f"got counts {after_small} and loads {loads_after_small}"
+            )
+
+            # Phase 2: 4 concurrent samples exceed rank-1's capacity of 2, so the
+            # excess spills to rank-2 and splits 2/2 across both replicas.
+            hot = await asyncio.gather(*[sampler.sample(prompt, 1, params) for _ in range(4)])
+            assert [r.sequences[0].tokens for r in hot] == [small[0].sequences[0].tokens] * 4
+            after_hot = sample_counts()
+            deltas = (after_hot[0] - after_small[0], after_hot[1] - after_small[1])
+            assert deltas == (2, 2), (
+                f"expected hot burst to split 2/2 across both replicas, got deltas {deltas}"
+            )
+            loads_after_hot = adapter_loads()
+            assert loads_after_hot == (1, 1), (
+                f"expected both replicas to load the hot adapter once, got {loads_after_hot}"
+            )
+
+        asyncio.run(run())

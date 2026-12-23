@@ -143,6 +143,7 @@ pub async fn serve<S: Sampler, T: Trainer>(
     let worker = Worker {
         id: identity.id,
         bases: identity.bases,
+        max_engine_calls,
         sampler: Arc::new(sampler),
         training,
         object,

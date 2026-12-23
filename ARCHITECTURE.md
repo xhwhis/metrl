@@ -30,11 +30,17 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   its models recover on other trainers and ended models finish releasing, and has its
   row swept after 10 minutes. On SIGINT/SIGTERM a worker
   unregisters, keeps serving for 1s while the removal reaches every server, then lets
-  requests in flight finish for up to 30s; a second signal exits at once. Sampling picks
-  the registered worker that serves the base and ranks first for the checkpoint id, or
-  for the sampling session on a bare base (rendezvous hashing, so every server agrees
-  and a joining or leaving worker moves only its own keys), and names it in the request,
-  so a different process at that address rejects it. Before taking a worker gate place,
+  requests in flight finish for up to 30s; a second signal exits at once. Sampling ranks
+  the registered workers that serve the base by rendezvous hashing over the checkpoint
+  id, or the sampling session on a bare base (so every server agrees on order and a
+  joining or leaving worker moves only its own keys), and picks the highest-ranked
+  worker below its bounded concurrent share, preserving rank-1 adapter cache affinity
+  with a `1.25×` slack over fair share while an adapter stays below its affinity floor
+  (cluster-wide 16, capped by each worker's `max_engine_calls`) and tightening to exact
+  fair share once hot so single-LoRA rollouts spill evenly across lower-ranked replicas
+  in deterministic order. Each request names the chosen worker, so a different process
+  at that address
+  rejects it. Before taking a worker gate place,
   the worker asks `Sampler.has_adapter` whether the adapter is cached and preloads a
   miss once across concurrent misses, dropping its reference once those calls finish; it
   gives the engine an `Adapter` whose `key` is the checkpoint's immutable prefix and
@@ -148,9 +154,16 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   and it waits for them to stop before it exits. A server whose view is stale (30s
   without a heartbeat) renews nothing, so its models move to a server whose stream
   works. Every fenced write and trainer record is bounded by 5s. An actor runs
-  `scheduler::model` over the tasks CDC delivers. It binds a trainer that serves the
-  base, records it in `models.worker_id`, sends `Execute` for `applied + 1`, and commits
-  the outcome and `applied` fenced by generation. Workers report their idle held
+  `scheduler::model` over the tasks CDC delivers. When binding a new or replacement
+  trainer, it merges every `models.worker_id` row still held in Postgres (including
+  ended models waiting for `Release`) with this server's in-process trainer claims
+  (keyed by model id with lease generation and a monotonic drop token, preventing
+  double-counting and concurrent `Bind` collisions on the same server while
+  overlapping cross-server `Bind`s break ties by rendezvous rank), picks the live
+  trainer serving the base with the fewest bound models (breaking ties by rendezvous
+  rank for the model id), binds it, records it in `models.worker_id`, sends `Execute`
+  for `applied + 1`, and commits the outcome and `applied` fenced by generation.
+  Workers report their idle held
   `(model_id, generation, worker_epoch)` tuples on every registration and drop any that
   the server finds deleted, ended, or superseded on another trainer (either in a newer
   generation or at a newer `worker_epoch` within the same generation), cleaning up
@@ -212,6 +225,52 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   sequences longer than 512 tokens score and backpropagate through the unembedding in
   512-token chunks (skipping chunks whose loss cotangent is zero) so float32 logits stay
   bounded in memory.
+- GPU engines (NVIDIA CUDA, ADR 0019): disaggregated trainer and sampler workers in
+  separate Python 3.12 environments (`scripts/install_megatron.sh`,
+  `scripts/install_sglang.sh`, `docker/Dockerfile.{megatron,sglang}`), sharing
+  `metrl.worker.hf.inspect_hf_base` so both sides report byte-identical `Base`
+  descriptors (`revision`, `arch`, `tokenizer_id`, `max_context_length`,
+  `max_lora_rank`, `lora_modules`):
+  - `engines/megatron` (`config/worker-megatron.toml`): trainer-only worker built on
+    `Megatron-Core 0.21` + `Megatron-Bridge 0.8` + `Transformer Engine 2.22`. Wraps the
+    frozen base — dense, hybrid Gated DeltaNet + gated-attention VLMs (such as
+    Qwen3.8-27B with nested `text_config`, M-RoPE, and `mtp_num_layers = None`), and
+    packed 3-D MoE models (such as Qwen4-35B-A3B `qwen4_moe` via `qwen4_exp` bridge
+    aliases, host-RAM offload of the frozen 38 GiB PLE n-gram table, and
+    `MultiLoRAGroupedExpertLinear` with `moe_permute_fusion = false` and aux loss
+    disabled) — with `MultiLoRA` (including `output_layer` when `unembed_lora = true`),
+    keeps FP32 master LoRA weights and AdamW moments per tenant in host memory swapped
+    into an LRU pool of GPU slots (with double-buffered 64 MiB pinned H2D weight
+    staging, flat GPU gradient slabs, single-DMA pinned D2H up to 4 GiB / staged D2H
+    above 4 GiB, and flat global grad-norm clipping in `transfer.py`), accelerates
+    single-GPU (`tp=ep=1`) MoE layers via `single_slot.py` (single-active-slot
+    `MultiLoRA`, `TE grouped_tensor` MoE LoRA, hybrid `TE grouped_tensor` /
+    `torch._grouped_mm` packed frozen base, and `EP=1` identity `sort_chunks_by_idxs`
+    dispatcher bypass), disables PyTorch's uninitialized-buffer NaN fill while keeping
+    deterministic CUDA kernels, supports all six built-in losses, `lora_layers`, optional
+    variable-length THD microbatch packing (`pack_max_tokens`), and single-backbone
+    chunked unembedding backward with GPU microbatch gradient accumulation above
+    `score_chunk_size`, masks `linear_attn` `in_proj_b`/`in_proj_a` rows to zero before
+    CPU transfer, and exports/imports PEFT `AdapterWeights` with
+    GQA QKV interleaving (including `provider.attention_output_gate`), packed 3-D MoE
+    expert tensors (`[num_experts, r, in]` / `[num_experts, out, r]`), and contiguous
+    `linear_attn` fusion (Phase 1 is single-GPU `tp=pp=ep=1`).
+  - `engines/sglang` (`config/worker-sglang.toml`): sampler-only worker built on
+    `SGLang 1.0.1`. Runs requests directly on `uvloop` for continuous batching across
+    orgs, caches in-memory LoRA adapters (`load_lora_adapter_from_tensors`, fusing
+    shared-`lora_A` `linear_attn` `in_proj_qkv`+`in_proj_z` into `in_proj_qkvz`) in a
+    reference-counted LRU cache, defaults to `lora_backend = "csgmv"`, enables
+    `disable_shared_experts_fusion` on MoE bases, and auto-pairs
+    `moe_runner_backend = "lora_triton"` when `lora_backend = "triton_v2"` is configured
+    without an explicit MoE runner (rejecting mismatched `lora_*` / `triton_v2` pairings
+    and `enable_lora_overlap_loading = true`). On `qwen4`/`qwen4_moe`/`qwen4_exp` bases,
+    it registers an external `Qwen4ExpForConditionalGeneration` subclass that adds LoRA
+    hooks, disables non-deterministic `fused_hc_mix` GPU atomics and BF16-mode
+    `kv_fp4_quant` round-trips, and computes MoE router logits in FP32 to match
+    Megatron; forwards `CancelSample` through `await ctx.wait_cancelled()` to
+    `tokenizer_manager.abort_request`, and supports prompt/sample logprobs, top-K
+    logprobs, and target prompt logprobs (up to 256 unique targets;
+    `prompt_alt_tokens_k > 0` returns a user error).
 - Training API: a model's id is Tinker's `{session_id}:train:{model_seq_id}`, which the
   SDK also derives itself, so a retry with the same session and `model_seq_id` finds the
   model the first call created, even on another server. `create_model` checks the base
@@ -305,7 +364,9 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   existing live checkpoints. Finish then copies the file under the model
   `{upload}:train:0`, so a later put cannot change it, checks that its safetensors
   header holds exactly the `base_model.model.<module>.lora_{A,B}.weight` tensors of
-  those shapes, writes the config with Tinker's `lora_alpha` 32 and the manifest, and
+  those shapes (`(r, in)` / `(out, r)` for 2-D modules and `(num_experts, r, in)` /
+  `(num_experts, out, r)` for 3-D packed MoE modules), writes the config with Tinker's
+  `lora_alpha` 32 and the manifest, and
   in one statement deletes the upload row and records the model, ended at creation and
   with its checkpoint as its source, with its `external` checkpoint named `upload`. It
   answers with that checkpoint's path, and a retry answers the same. A copy that fails
@@ -500,9 +561,9 @@ crates/
   worker      worker gRPC runtime       ◀── bindings/python
   bin         metrl-server
   bindings/python   metrl-py → metrl._core
-python/metrl/worker   Protocols, serve(), metrl-worker
-engines/{mlx,mock}    metrl.engines.<name>
-proto/                worker.proto, server.proto, peer.proto, tinker.proto
+python/metrl/worker              Protocols, serve(), hf.py, metrl-worker
+engines/{megatron,mlx,mock,sglang}  metrl.engines.<name>
+proto/                           worker.proto, server.proto, peer.proto, tinker.proto
 ```
 
 Crates are split by ownership boundary, not by layer: the scheduler is pure so it can be
@@ -565,8 +626,12 @@ effects.
 
 ## Sampling path
 
-Sampling skips the task log. The receiving server picks a sampler by adapter affinity,
-then session stickiness, and keeps the result in memory (1h TTL, at most 16384 results
+Sampling skips the task log. The receiving server picks a sampler by bounded-load
+rendezvous hashing (adapter affinity, then session stickiness: keeping cold bursts pinned
+to rank-1 with a `1.25×` slack over fair share under multi-tenant load, and tightening to
+exact fair share once an adapter reaches the cluster-wide affinity floor of 16 or the
+worker's `max_engine_calls` share so hot adapters spill evenly across replicas), and keeps
+the result in memory (1h TTL, at most 16384 results
 and 1024 per org on each server). The sample's request id names the server, so other
 servers fetch payloads with peer `GetSampleResult` and cancel in-flight work with peer
 `CancelSample` (followed by cooperative `WorkerService::CancelSample`), looking the
@@ -646,8 +711,10 @@ once older than the grace period (Retention above).
 ## Workers and base models
 
 A worker registers with any server; every server dials it. Registration reports the
-bases of `worker.toml` (`name`, `revision`, `arch`, `tokenizer_id`,
-`max_context_length`, `max_lora_rank`, `roles`, `lora_modules`), each name at most
+worker's `max_engine_calls` gate limit (validated as a positive 32-bit integer and used
+for bounded-load sampler spillover) and the bases of `worker.toml` (`name`, `revision`,
+`arch`, `tokenizer_id`, `max_context_length`, `max_lora_rank`, `roles`, `lora_modules`),
+each name at most
 once; a base's optional `max_context_length` there lowers the engine's, and one of 0 or
 above the engine's stops the worker at startup. Registered workers serve a name at one
 revision, one `max_context_length`, one `max_lora_rank`, and one set of `lora_modules`,

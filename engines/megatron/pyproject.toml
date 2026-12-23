@@ -1,0 +1,24 @@
+[project]
+name = "metrl-engine-megatron"
+version = "0.0.0"
+description = "Metrl GPU trainer engine on NVIDIA Megatron-Core and Megatron-Bridge"
+license = "Unlicense"
+requires-python = ">=3.12,<3.13"
+# Installed via scripts/install_megatron.sh or docker/Dockerfile.megatron due to
+# upstream megatron-bridge 0.8.0 dependency workarounds (nemo-lens Python
+# mismatch, flashinfer-cubin wheel index, flashinfer-jit-cache* extras, broken
+# fast-hadamard-transform sdist, and transformer-engine-torch source build).
+dependencies = [
+  "huggingface-hub>=2.8",
+  "megatron-bridge==0.8.0",
+  "megatron-core==0.21.0",
+  "numpy>=2.5",
+  "torch>=2.16",
+]
+
+[build-system]
+requires = ["uv_build>=0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "metrl.engines.megatron"

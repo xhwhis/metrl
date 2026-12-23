@@ -1,11 +1,9 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use error_stack::Report;
 use metrl_proto::worker;
 use metrl_worker::WorkerError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, engine_error};
 use crate::trainer::AdapterWeights;
@@ -386,7 +384,7 @@ impl metrl_worker::Sampler for PythonSampler {
 
     async fn sample(
         &self, request: worker::SampleRequest, adapter: Option<metrl_worker::Adapter>,
-        cancel: Arc<AtomicBool>,
+        cancel: CancellationToken,
     ) -> Result<worker::SampleResponse, Report<WorkerError>> {
         let (target_rows, target_tokens, scatter) = match request.target_prompt_logprobs {
             Some(target) => {
@@ -406,7 +404,7 @@ impl metrl_worker::Sampler for PythonSampler {
         };
         let response = self
             .0
-            .call_cancellable("sample", Arc::clone(&cancel), |py, ctx| {
+            .call_cancellable("sample", cancel.clone(), |py, ctx| {
                 let adapter = adapter.map(|adapter| {
                     Adapter {
                         adapter,
@@ -453,7 +451,7 @@ impl metrl_worker::Sampler for PythonSampler {
         })
         .map_err(engine_error)?;
         if let Some(scatter) = scatter {
-            if !cancel.load(Ordering::Relaxed) {
+            if !cancel.is_cancelled() {
                 let Some(scored) = target_values else {
                     return Err(Report::new(WorkerError::failed())
                         .attach("engine omitted requested target_prompt_logprobs"));
