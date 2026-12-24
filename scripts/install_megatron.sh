@@ -64,8 +64,8 @@ megatron-core==${MEGATRON_CORE_VERSION}
 transformer-engine==${TE_VERSION}
 transformer-engine-cu13==${TE_VERSION}
 # transformer-engine-torch==2.22.0 includes torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp,
-# which torch 2.16 removed.
-torch>=2.15,<2.16
+# which torch 2.16 removed; match sglang==1.0.1's exact torch==2.15.0 pin.
+torch==2.15.0
 flashinfer-python==${FLASHINFER_CUBIN_VERSION}
 flashinfer-cubin==${FLASHINFER_CUBIN_VERSION}
 # A dependency of the excluded transformer-engine-torch, resolved here since

@@ -2,7 +2,6 @@
 members = [
   "crates/api",
   "crates/bin",
-  "crates/bindings/python",
   "crates/common/config",
   "crates/common/error",
   "crates/common/proto",
@@ -11,6 +10,7 @@ members = [
   "crates/common/utils",
   "crates/meta",
   "crates/object",
+  "crates/py",
   "crates/scheduler",
   "crates/server",
   "crates/worker",

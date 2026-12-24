@@ -29,8 +29,8 @@ requires = ["maturin>=1.17"]
 build-backend = "maturin"
 
 [tool.maturin]
-manifest-path = "crates/bindings/python/Cargo.toml"
-python-source = "python"
+manifest-path = "crates/py/Cargo.toml"
+python-source = "crates/py"
 module-name = "metrl._core"
 
 [tool.uv]

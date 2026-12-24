@@ -24,10 +24,10 @@ ordering, retries, and recovery.
 - Benchmarks are ~300ms scenarios on real processes and the mock engine, on release
   builds, each reported as its median in integer milliseconds; `just bench` runs them,
   outside CI.
-- TLA+ models in `docs/specs/` check the cross-process protocols in ADR 0004, ADR 0005,
-  ADR 0008, and ADR 0014 (leases, fencing, ending, replay, auto checkpoints, checkpoint
-  and upload retention, sweeps, and gaps) with `everystate`; `just specs` runs them,
-  outside `just check` and CI.
+- TLA+ models in `docs/specs/` check the cross-process protocols in ADR 0003, ADR 0004,
+  ADR 0005, ADR 0008, and ADR 0014 (leases, fencing, ending, replay, auto checkpoints,
+  checkpoint and upload retention, sweeps, gaps, and multi-server `retrieve_futures`
+  failover) with `everystate`; `just specs` runs them, outside `just check` and CI.
 
 ## Alternatives
 

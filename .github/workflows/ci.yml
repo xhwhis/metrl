@@ -163,8 +163,8 @@ jobs:
 
       - name: build images
         run: |
-          docker buildx build --target server --load -t metrl-server .
-          docker buildx build --target worker --load -t metrl-worker .
+          docker buildx build -f docker/Dockerfile --target server --load -t metrl-server .
+          docker buildx build -f docker/Dockerfile --target worker --load -t metrl-worker .
 
       - name: run images
         run: |
@@ -183,44 +183,46 @@ jobs:
             exit 1
           fi
 
-  mlx:
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
-
-      - name: install dependencies
-        run: |
-          brew install protobuf postgresql@18 rustfs/homebrew-tap/rustfs
-          uv sync --locked
-
-      - name: start postgres
-        run: |
-          pg="$(brew --prefix postgresql@18)/bin"
-          echo "$pg" >> "$GITHUB_PATH"
-          "$pg/initdb" -D "$RUNNER_TEMP/postgres" -U metrl --auth=trust
-          "$pg/pg_ctl" -D "$RUNNER_TEMP/postgres" -l "$RUNNER_TEMP/postgres.log" -w start \
-            -o "-c wal_level=logical -c listen_addresses=127.0.0.1"
-
-      - name: start rustfs
-        run: |
-          mkdir -p "$RUNNER_TEMP/rustfs"
-          nohup rustfs server --address 127.0.0.1:9000 "$RUNNER_TEMP/rustfs" \
-            > "$RUNNER_TEMP/rustfs.log" 2>&1 &
-          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9000/health
-          aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://metrl
-        env:
-          RUSTFS_ACCESS_KEY: metrl
-          RUSTFS_SECRET_KEY: metrl-dev-secret
-          AWS_ACCESS_KEY_ID: metrl
-          AWS_SECRET_ACCESS_KEY: metrl-dev-secret
-          AWS_REGION: us-east-1
-
-      - name: e2e
-        run: |
-          cargo +nightly build -p metrl-bin --bin metrl-server --features failpoints
-          uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
-          uv run --no-sync pytest -q tests/test_mlx.py
+  # Disabled while GitHub macOS runners are unavailable; run `just test-mlx`
+  # locally on Apple silicon.
+  # mlx:
+  #   runs-on: macos-latest
+  #
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #     - uses: dtolnay/rust-toolchain@nightly
+  #     - uses: Swatinem/rust-cache@v2
+  #     - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+  #
+  #     - name: install dependencies
+  #       run: |
+  #         brew install protobuf postgresql@18 rustfs/homebrew-tap/rustfs
+  #         uv sync --locked
+  #
+  #     - name: start postgres
+  #       run: |
+  #         pg="$(brew --prefix postgresql@18)/bin"
+  #         echo "$pg" >> "$GITHUB_PATH"
+  #         "$pg/initdb" -D "$RUNNER_TEMP/postgres" -U metrl --auth=trust
+  #         "$pg/pg_ctl" -D "$RUNNER_TEMP/postgres" -l "$RUNNER_TEMP/postgres.log" -w start \
+  #           -o "-c wal_level=logical -c listen_addresses=127.0.0.1"
+  #
+  #     - name: start rustfs
+  #       run: |
+  #         mkdir -p "$RUNNER_TEMP/rustfs"
+  #         nohup rustfs server --address 127.0.0.1:9000 "$RUNNER_TEMP/rustfs" \
+  #           > "$RUNNER_TEMP/rustfs.log" 2>&1 &
+  #         curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9000/health
+  #         aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://metrl
+  #       env:
+  #         RUSTFS_ACCESS_KEY: metrl
+  #         RUSTFS_SECRET_KEY: metrl-dev-secret
+  #         AWS_ACCESS_KEY_ID: metrl
+  #         AWS_SECRET_ACCESS_KEY: metrl-dev-secret
+  #         AWS_REGION: us-east-1
+  #
+  #     - name: e2e
+  #       run: |
+  #         cargo +nightly build -p metrl-bin --bin metrl-server --features failpoints
+  #         uv run --no-sync maturin develop --uv --generate-stubs --features failpoints
+  #         uv run --no-sync pytest -q tests/test_mlx.py

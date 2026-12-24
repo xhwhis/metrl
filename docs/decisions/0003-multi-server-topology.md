@@ -12,13 +12,16 @@ workers must keep serving when a server dies.
   server through CDC, and every server dials the worker.
 - Training requests are routed through Postgres to the owner of the model, the live
   server the model ranks first for (0004).
-- The only server-to-server RPC is `GetSampleResult`, because sample results live in the
-  memory of the server that ran them. A sample's request id carries that server's tag,
-  and `servers` maps live tags to peer addresses, so any server knows whom to ask from
-  its view; a tag the view lacks, from a holder that joined after the view last caught
-  up or one whose row is gone, costs a lookup in Postgres. If that server is gone the
-  answer is 410: its row lapsed, or its address refuses connections or is answered by
-  a process that did not issue the id.
+- Server-to-server RPCs (`PeerService`) handle only in-memory sampling state:
+  `GetSampleResult` fetches results from the server that ran the sample, `CancelSample`
+  cancels in-flight work on that holder, and `NotifySample`, `RetrieveFutures`,
+  `ListTargetSamples`, and `DropSamples` coordinate `retrieve_futures` completion queues
+  and RF-3 failover across peer servers. A sample's request id carries its holder
+  server's tag, and `servers` maps live tags to peer addresses, so any server knows whom
+  to ask from its view; a tag the view lacks, from a holder that joined after the view
+  last caught up or one whose row is gone, costs a lookup in Postgres. If that server is
+  gone the answer is 410: its row lapsed, or its address refuses connections or is
+  answered by a process that did not issue the id.
 
 ## Alternatives
 

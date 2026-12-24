@@ -17,14 +17,18 @@ setup:
 
 # Start Postgres and the object store, and create the bucket
 up:
-    docker compose up -d --wait
-    docker compose run --rm rustfs-init
+    docker compose -f docker/compose.yaml up -d --wait
+    docker compose -f docker/compose.yaml run --rm rustfs-init
+
+# Stop the cluster, Postgres, and the object store while keeping their data
+down:
+    docker compose -f docker/compose.yaml --profile cluster --profile observability down
 
 # Delete all local data and recreate the schema
 db-reset:
-    docker compose --profile cluster --profile observability down --volumes
-    docker compose up -d --wait
-    docker compose run --rm rustfs-init
+    docker compose -f docker/compose.yaml --profile cluster --profile observability down --volumes
+    docker compose -f docker/compose.yaml up -d --wait
+    docker compose -f docker/compose.yaml run --rm rustfs-init
     cargo run -p metrl-bin --bin metrl-server -- migrate
 
 # Run the server against local dependencies
@@ -39,7 +43,7 @@ worker config="config/worker.toml":
 # `just cluster observability` adds Grafana on 3000 with their metrics and traces
 cluster *profiles: up
     OTLP_ENDPOINT={{ if profiles =~ "observability" { "http://lgtm:4317" } else { "" } }} \
-        docker compose --profile cluster {{ prepend("--profile ", profiles) }} up -d --build --wait
+        docker compose -f docker/compose.yaml --profile cluster {{ prepend("--profile ", profiles) }} up -d --build --wait
 
 # Create an API key for an org and print it
 key org:

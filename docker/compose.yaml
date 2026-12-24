@@ -1,7 +1,9 @@
+name: metrl
+
 # A `cluster` server; each one adds its own peer address.
 x-server: &server
   image: metrl-server
-  build: {context: ., target: server}
+  build: {context: .., dockerfile: docker/Dockerfile, target: server}
   profiles: [cluster]
   read_only: true
   # A heap profile is dumped to a temporary file before it is served.
@@ -89,7 +91,7 @@ services:
 
   worker:
     image: metrl-worker
-    build: {context: ., target: worker}
+    build: {context: .., dockerfile: docker/Dockerfile, target: worker}
     profiles: [cluster]
     read_only: true
     depends_on:
@@ -178,7 +180,7 @@ configs:
           options:
             path: /otel-lgtm/metrl-dashboard.json
   dashboard:
-    file: config/grafana-dashboard.json
+    file: ../config/grafana-dashboard.json
 
 volumes:
   postgres:

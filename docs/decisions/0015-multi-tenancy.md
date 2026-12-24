@@ -24,7 +24,8 @@ org's load must not starve the others.
   sha256 hashes, and servers cache them through CDC, so a revoked key is refused once
   its deletion reaches each view.
 - Requests are accepted, then queued. Limits: 413 above 256 MiB for `forward_backward`
-  and 2 MiB elsewhere, checked after the API key.
+  (both compressed and decompressed, with at most 4 concurrent zstd decompressions),
+  32 MiB for `asample`, and 2 MiB elsewhere, checked after the API key.
 - Quotas are per org in `orgs`, published so every server applies them: `max_models`
   with a live session, `max_pending_per_model`, and `max_sampling_inflight`, which each
   live server enforces for its share. Fixed per-org caps also bound live sessions

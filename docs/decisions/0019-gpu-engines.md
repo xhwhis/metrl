@@ -25,13 +25,14 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     `SGLang 1.0.1`.
 - Keep both GPU engines outside the root `uv.lock` workspace and install them in
   separate Python 3.12 virtual environments (via `scripts/install_megatron.sh`,
-  `scripts/install_sglang.sh`, and `docker/Dockerfile.{megatron,sglang}`), because
+  `scripts/install_sglang.sh`, and `docker/{megatron,sglang}.Dockerfile`), because
   SGLang 1.0.1 (`torch 2.15`, `transformers 5.19`) and Megatron-Bridge 0.8
   (`torch 2.15`, `transformers 5.23`) have incompatible dependency pins.
-  Lower `requires-python` on `metrl`, `engines/mock`, and `engines/mlx` to `>=3.12`
-  so the same `metrl._core` wheel builds for both Python 3.12 GPU workers and Python
-  3.14 local/CI environments.
-- Share base-model inspection in `python/metrl/worker/hf.py` (`inspect_hf_base`), a
+  Pin `.python-version` to `3.12` and keep `requires-python = ">=3.12"` on `metrl`,
+  `engines/mock`, and `engines/mlx` so local, CI, and GPU workers share one Python 3.12
+  runtime.
+- Share base-model inspection in `crates/py/metrl/worker/hf.py`
+  (`inspect_hf_base`), a
   pure-stdlib reader of Hugging Face `config.json` (including nested `text_config` on
   multimodal checkpoints such as Qwen3.5/Qwen3.8/Qwen4 VLMs) and `.safetensors` headers
   that computes the deterministic `blake2b` `revision` and PEFT `lora_modules` map
@@ -183,7 +184,7 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
 - In `engines/sglang`:
   - Run `SglangSampler.sample` directly on the worker's `uvloop` event loop (not on
     `ComputeThread`) so SGLang continuously batches across orgs while Rust's worker
-    `Gate` enforces deficit round-robin fairness; offload adapter tensor loading
+    `Gate` enforces smooth weighted round-robin fairness; offload adapter tensor loading
     (accepting both `bfloat16` and `float32` via GIL-free `TensorData.copy_into`,
     streaming directly into target-dtype CPU tensors without an intermediate FP32 dict)
     and serialization to `ComputeThread` so `uvloop` stays responsive. On hybrid Gated

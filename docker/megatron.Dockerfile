@@ -1,16 +1,14 @@
-# Production GPU sampler image running SGLang 1.0 on Python 3.12 + CUDA 13.
-# Separate from the root mock Dockerfile so CPU CI images stay small and fast.
+# Production GPU trainer image running Megatron-Core 0.21 + Megatron-Bridge 0.8
+# + Transformer Engine 2.22 on Python 3.12 + CUDA 13.
 #
 # Build:
-#   docker build -f docker/Dockerfile.sglang -t metrl-worker-sglang .
+#   docker build -f docker/megatron.Dockerfile -t metrl-worker-megatron .
 
 FROM python:3.12-trixie AS wheel-build
 COPY --from=rust:1.100-trixie /usr/local/cargo /usr/local/cargo
 COPY --from=rust:1.100-trixie /usr/local/rustup /usr/local/rustup
 COPY --from=astral/uv:0.13.9 /uv /usr/local/bin/uv
 ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
-# Pin Python 3.12 explicitly so root `.python-version` (3.14) never builds a cp314 wheel.
-ENV UV_PYTHON=3.12 UV_PYTHON_DOWNLOADS=never
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
@@ -19,9 +17,9 @@ COPY . .
 ARG UV_INDEX_URL
 ENV MATURIN_PEP517_ARGS=--locked
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=metrl-sglang-wheel \
+    --mount=type=cache,target=/src/target,id=metrl-megatron-wheel \
     uv build --wheel --out-dir /dist . \
-    && uv build --wheel --out-dir /dist engines/sglang
+    && uv build --wheel --out-dir /dist engines/megatron
 
 FROM python:3.12-slim-trixie AS runtime
 COPY --from=astral/uv:0.13.9 /uv /usr/local/bin/uv
@@ -31,23 +29,25 @@ RUN useradd --uid 65532 --user-group --no-create-home --home-dir /tmp \
     && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
+        curl \
+        git \
         libnuma1 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Install third-party GPU dependencies before mounting `/dist` so code edits do
 # not bust this layer.
-COPY scripts/install_sglang.sh /src/scripts/install_sglang.sh
+COPY scripts/install_megatron.sh /src/scripts/install_megatron.sh
 ARG UV_INDEX_URL
 RUN --mount=type=cache,target=/root/.cache/uv \
-    DEPS_ONLY=1 VENV_DIR=/opt/venv bash /src/scripts/install_sglang.sh \
+    --mount=type=cache,target=/root/.cache/metrl-gpu \
+    DEPS_ONLY=1 VENV_DIR=/opt/venv bash /src/scripts/install_megatron.sh \
     && rm -rf /src/scripts
 RUN --mount=type=bind,from=wheel-build,source=/dist,target=/dist \
     VIRTUAL_ENV=/opt/venv UV_COMPILE_BYTECODE=1 uv pip install --no-deps /dist/*.whl
-COPY config/worker-sglang.toml /etc/metrl/worker.toml
+COPY config/worker-megatron.toml /etc/metrl/worker.toml
 ENV PATH=/opt/venv/bin:$PATH \
     HOME=/tmp \
     HF_HOME=/tmp/huggingface \
-    FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer \
     TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
     TRITON_CACHE_DIR=/tmp/triton
 WORKDIR /tmp

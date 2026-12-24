@@ -7,7 +7,7 @@ for the native module.
 
 ## Decision
 
-- `crates/bindings/python` (`metrl-py`) builds the `metrl` wheel with module
+- `crates/py` (`metrl-py`) builds the `metrl` wheel with module
   `metrl._core`.
 - Async Rust functions are exposed as `#[pyfunction] async fn` and awaited from Python.
   Python cancellation must stop the Rust work. It drops the Rust future, unless the

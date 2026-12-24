@@ -2,5 +2,5 @@
 /.venv
 /.venv-*
 __pycache__/
-/python/metrl/_core.*.so
-/python/metrl/_core.pyi
+/crates/py/metrl/_core.*.so
+/crates/py/metrl/_core.pyi

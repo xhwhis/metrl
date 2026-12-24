@@ -4,8 +4,9 @@ End-to-end and chaos tests drive real `metrl-server` and `metrl-worker` processe
 through the Tinker SDK.
 
 - Default engine is `mock`. `test_mlx.py` runs the RL loop and sampling flows on the
-  MLX engine with a tiny Qwen3. The default run leaves it out; `just test-mlx` runs it
-  on macOS, and CI runs it on a macOS runner.
+  MLX engine with a tiny Qwen3 (`just test-mlx`, macOS and macOS CI). `test_gpu.py`
+  runs disaggregated Megatron trainer + SGLang sampler E2E on real NVIDIA GPUs
+  (`just test-gpu`, Linux CUDA). The default `just test` run excludes both.
 - Each test gets its own Postgres database cloned from a template, and its own
   object store prefix.
 - A test that sets the `servers` fixture above 1 runs that many servers behind

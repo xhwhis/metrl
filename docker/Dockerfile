@@ -1,14 +1,14 @@
 # Images for `metrl-server` (target `server`) and the mock worker (target
-# `worker`), as `docker compose --profile cluster` runs them, for linux/amd64
-# and linux/arm64. Both run as the unprivileged uid 65532 and write nothing but
-# the server's heap profiles, to /tmp, so they run on a read-only root
-# filesystem with a tmpfs there, and check their own health on the system port.
-# They carry the default configs, owned by root so the user cannot change them,
-# which the environment overrides.
+# `worker`), as `just cluster` runs them, for linux/amd64 and linux/arm64. Both
+# run as the unprivileged uid 65532 and write nothing but the server's heap
+# profiles, to /tmp, so they run on a read-only root filesystem with a tmpfs
+# there, and check their own health on the system port. They carry the default
+# configs, owned by root so the user cannot change them, which the environment
+# overrides.
 
 # Python for the worker's wheel, Rust for both builds, and the image's C
 # toolchain for the server's jemalloc.
-FROM python:3.14-trixie AS toolchain
+FROM python:3.12-trixie AS toolchain
 COPY --from=rust:1.100-trixie /usr/local/cargo /usr/local/cargo
 COPY --from=rust:1.100-trixie /usr/local/rustup /usr/local/rustup
 COPY --from=astral/uv:0.13.9 /uv /usr/local/bin/uv
@@ -53,7 +53,7 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=1m --start-interval=1s \
     CMD ["metrl-server", "--config", "/etc/metrl/server.toml", "health"]
 ENTRYPOINT ["metrl-server", "--config", "/etc/metrl/server.toml"]
 
-FROM python:3.14-slim-trixie AS worker
+FROM python:3.12-slim-trixie AS worker
 RUN useradd --uid 65532 --user-group --no-create-home --home-dir /nonexistent \
     --shell /usr/sbin/nologin nonroot
 COPY --from=worker-build /opt/venv /opt/venv

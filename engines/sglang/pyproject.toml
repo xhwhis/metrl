@@ -3,12 +3,12 @@ name = "metrl-engine-sglang"
 version = "0.0.0"
 description = "Metrl GPU sampler engine on SGLang 1.0"
 license = "Unlicense"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "huggingface-hub>=2.8",
   "numpy>=2.5",
   "sglang==1.0.1",
-  "torch>=2.16",
+  "torch==2.15.0",
 ]
 
 [build-system]

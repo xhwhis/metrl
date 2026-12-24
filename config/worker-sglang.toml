@@ -2,7 +2,7 @@ grpc_addr = "127.0.0.1:7592"
 system_addr = "0.0.0.0:7593"
 servers = ["http://127.0.0.1:7581"]
 # High concurrency lets SGLang continuously batch across orgs while the Rust
-# worker gate enforces per-org deficit round-robin fairness.
+# worker gate enforces per-org smooth weighted round-robin fairness.
 max_engine_calls = 32
 cached_adapters = 16
 
