@@ -66,8 +66,9 @@ and the macOS job, which `just test-mlx` runs.
   code; silencing it to make `just check` pass is not a fix. Fix `deslop-please`
   findings from first principles (layering for `module-cycle`/`tangle`, narrower
   interfaces for `field-leak`/`shallow-module`, cohesive domain splits for
-  `wide-directory`/`long-file`, waiting on the event or injecting the clock for
-  `time-in-test`), not mechanical moves. If a rule does not fit a module without
+  `wide-directory`/`long-file`), not mechanical moves (`time-in-test` is ignored
+  globally in root lint commands because Rust unit tests inject `Instant` and
+  Python E2E tests drive real clusters). If a rule does not fit a module without
   artificial indirection, propose a root config or `.deslop-please.allow` change
   (with a `#` comment explaining why) and stop for review. The only source-level
   exception is a module that includes generated protobuf code.

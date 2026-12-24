@@ -59,8 +59,15 @@ class Example:
     """One validated datum materialized on the training device."""
 
     tokens: torch.Tensor
+    # Host copy of `tokens` (`(length,)`, `int64`) so host-RAM PLE lookups can
+    # compute n-gram indices and prefetch asynchronously without a GPU→CPU copy.
+    tokens_cpu: torch.Tensor
     targets: torch.Tensor
     inputs: dict[str, torch.Tensor]
+    # Per-token host boolean mask (`(length,)`) marking positions that can emit
+    # a non-zero loss gradient, avoiding per-chunk GPU `.item()` syncs during
+    # chunked unembedding backward.
+    active_tokens: np.ndarray
 
 
 def parse(loss_fn: str, config: Mapping[str, float | str]) -> Loss:
@@ -119,6 +126,7 @@ def check_example(
         raise ValueError(f"data[{index}].target_tokens must be token ids below {vocab_size}")
 
     inputs: dict[str, torch.Tensor] = {}
+    raw_arrays: dict[str, np.ndarray] = {}
     for name in required:
         tensor = _float_input(raw, index, loss_fn, name, shape)
         array = np.frombuffer(tensor.view(), np.float32).reshape(shape)
@@ -129,11 +137,32 @@ def check_example(
                 raise ValueError(
                     f"data[{index}]: gspo sequence_ratio_mask must mark at least one token"
                 )
+        raw_arrays[name] = array
         inputs[name] = torch.from_numpy(array.copy()).to(device=device, dtype=torch.float32)
 
-    tokens_t = torch.tensor(tokens, dtype=torch.long, device=device)
+    match spec:
+        case CrossEntropy():
+            weights = raw_arrays["weights"]
+            active_tokens = (weights != 0.0).any(axis=1) if weights.ndim == 2 else (weights != 0.0)
+        case ImportanceSampling() | Ppo() | Cispo():
+            active_tokens = raw_arrays["advantages"] != 0.0
+        case Dro(beta):
+            active_tokens = (
+                np.ones(length, dtype=np.bool_) if beta > 0.0 else (raw_arrays["advantages"] != 0.0)
+            )
+        case Gspo():
+            active_tokens = np.ones(length, dtype=np.bool_)
+
+    tokens_cpu = torch.tensor(tokens, dtype=torch.long)
+    tokens_t = tokens_cpu.to(device=device)
     targets_t = torch.from_numpy(targets_np.copy()).to(device=device, dtype=torch.long)
-    return Example(tokens=tokens_t, targets=targets_t, inputs=inputs)
+    return Example(
+        tokens=tokens_t,
+        tokens_cpu=tokens_cpu,
+        targets=targets_t,
+        inputs=inputs,
+        active_tokens=np.asarray(active_tokens, dtype=np.bool_),
+    )
 
 
 def evaluate(

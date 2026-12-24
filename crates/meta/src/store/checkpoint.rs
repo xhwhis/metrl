@@ -335,7 +335,7 @@ impl Store {
             .iter()
             .map(checkpoint_record)
             .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = store::trim_page(&mut checkpoints, query.limit, |last| {
+        let next_cursor = store::trim_page(&mut checkpoints, query.limit).map(|last| {
             CheckpointCursor {
                 created_at: last.created_at,
                 id: last.id,

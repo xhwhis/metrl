@@ -30,6 +30,11 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
   `await compute.run(fn)`, in submission order. A cancelled await leaves a running
   call running to the end and drops one still queued, so engine state never sees half
   a call. The worker never cancels an engine call, so only a closing loop does this.
+  Engines with independent non-device work may overlap it outside `ComputeThread` when
+  they preserve per-`model_id` isolation and cancellation safety (for example, SGLang
+  drives continuous batching on the event loop, and `MegatronTrainer` runs CPU-only
+  `optim_step` and CPU weight serialization/init on dedicated single-thread executors;
+  decision 0019).
 - Engines exchange tensors and metadata only: `save_weights_for_sampler` returns
   `AdapterWeights` (rank, alpha, target modules, and `TensorData` by PEFT name), and the
   worker's Rust runtime encodes and stores them; `sample` gets an `Adapter` whose

@@ -1,16 +1,16 @@
 """Loaded Megatron-Bridge `GPTModel` wrapped with `MultiLoRA` plus exact HF PEFT
 adapter conversion (export and lossless fused-QKV/MLP import)."""
 
+import contextlib
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, cast
 
-import numpy as np
 import torch
 import torch.nn.functional as F
+from metrl.engines.megatron.qwen4 import PlePrefetcher
 from metrl.engines.megatron.single_slot import SingleSlotRoute
 from metrl.worker import (
     ATTN_MODULES,
@@ -72,18 +72,6 @@ class GptModel(Protocol):
     def shared_embedding_or_output_weight(self) -> torch.Tensor: ...
 
 
-class AutoBridgeProtocol(Protocol):
-    """Megatron-Bridge `AutoBridge` export surface."""
-
-    def export_adapter_weights(
-        self,
-        model: list[torch.nn.Module],
-        *,
-        cpu: bool = True,
-        show_progress: bool = False,
-    ) -> Iterable[tuple[str, torch.Tensor]]: ...
-
-
 @dataclass(frozen=True, slots=True)
 class WrappedSlotModule:
     """One `MultiLoRALinear` module inside the resident Megatron base."""
@@ -114,7 +102,6 @@ class LoadedBase:
     """A resident frozen Megatron base model wrapped with `MultiLoRA` slots."""
 
     spec: HFModelSpec
-    bridge: AutoBridgeProtocol
     chunks: list[torch.nn.Module]
     wrappers: dict[str, WrappedSlotModule]
     device: torch.device
@@ -132,6 +119,7 @@ class LoadedBase:
     gdn_qkvz_dim: int | None = None
     gdn_beta_alpha_dim: int | None = None
     single_slot: SingleSlotRoute | None = None
+    ple_prefetch: PlePrefetcher | None = None
     pack_max_tokens: int = 0
     supports_packed_thd: bool = False
 
@@ -329,12 +317,29 @@ def verify_wrappers_match_spec(
         )
 
 
+def _route_probe_slot(
+    chunks: list[torch.nn.Module],
+    device: torch.device,
+    route_slots: int | None,
+    tokens: int,
+) -> None:
+    if route_slots is None:
+        return
+    assert route_slots > 0, "route_slots must be positive when MultiLoRA routing is active"
+    import megatron.bridge.peft.multi_lora_layers as mll
+
+    mll.set_tokens_per_adapter_slot(
+        chunks, torch.tensor([tokens, *([0] * (route_slots - 1))], device=device)
+    )
+
+
 def probe_chunked_head(
     chunks: list[torch.nn.Module],
     device: torch.device,
     vocab_size: int,
     *,
     use_mrope: bool = False,
+    route_slots: int | None = None,
 ) -> bool:
     """Returns True when splitting `GPTModel` at `post_process=False` and
     projecting through `output_layer` matches full `forward_logits`
@@ -345,6 +350,7 @@ def probe_chunked_head(
     probe = torch.tensor([0, min(1, vocab_size - 1)], dtype=torch.long, device=device)
     try:
         with torch.no_grad():
+            _route_probe_slot(chunks, device, route_slots, int(probe.shape[0]))
             direct = forward_logits(chunks, probe, vocab_size, use_mrope=use_mrope).unsqueeze(0)
             projected = project_hidden(
                 gpt, forward_hidden(chunks, probe, use_mrope=use_mrope), vocab_size
@@ -394,7 +400,12 @@ def project_hidden(gpt: GptModel, hidden: torch.Tensor, vocab_size: int) -> torc
 
 
 def forward_hidden(
-    chunks: list[torch.nn.Module], tokens: torch.Tensor, *, use_mrope: bool = False
+    chunks: list[torch.nn.Module],
+    tokens: torch.Tensor,
+    *,
+    use_mrope: bool = False,
+    ple_prefetch: PlePrefetcher | None = None,
+    tokens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Runs `GPTModel` backbone with `post_process=False`, returning hidden
     states of shape `(S, 1, H)` (or `(1, S, H)` depending on layout) in model
@@ -404,7 +415,10 @@ def forward_hidden(
     pos = _position_ids(int(tokens.shape[0]), tokens.device, use_mrope=use_mrope)
     gpt.post_process = False
     try:
-        return gpt(input_ids=ids, position_ids=pos, attention_mask=None)
+        with contextlib.ExitStack() as stack:
+            if ple_prefetch is not None and tokens_cpu is not None:
+                stack.enter_context(ple_prefetch.prefetch(tokens_cpu.unsqueeze(0), None))
+            return gpt(input_ids=ids, position_ids=pos, attention_mask=None)
     finally:
         gpt.post_process = True
 
@@ -415,21 +429,31 @@ def forward_logits(
     vocab_size: int,
     *,
     use_mrope: bool = False,
+    ple_prefetch: PlePrefetcher | None = None,
+    tokens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Runs the language model, returning `(S, vocab_size)` logits for a single
     sequence."""
     gpt = gpt_model(chunks)
     ids = tokens.unsqueeze(0)
     pos = _position_ids(int(tokens.shape[0]), tokens.device, use_mrope=use_mrope)
-    logits = gpt(input_ids=ids, position_ids=pos, attention_mask=None)
+    with contextlib.ExitStack() as stack:
+        if ple_prefetch is not None and tokens_cpu is not None:
+            stack.enter_context(ple_prefetch.prefetch(tokens_cpu.unsqueeze(0), None))
+        logits = gpt(input_ids=ids, position_ids=pos, attention_mask=None)
     return logits[0, :, :vocab_size]
 
 
 def _build_thd_inputs(
     token_seqs: Sequence[torch.Tensor], *, use_mrope: bool
-) -> tuple[torch.Tensor, torch.Tensor, object]:
-    """Builds `(input_ids [1, T], position_ids, PackedSeqParams)` for THD
-    packed execution across `len(token_seqs) >= 2` variable-length sequences."""
+) -> tuple[torch.Tensor, torch.Tensor, object, torch.Tensor, int, torch.Tensor]:
+    """Builds `(input_ids [1, T], position_ids, PackedSeqParams, cu_seqlens,
+    total_tokens, cu_seqlens_cpu)` for THD packed execution across
+    `len(token_seqs) >= 2` variable-length sequences.
+
+    Precomputes `seq_idx` on CPU so `PackedSeqParams.__post_init__` never runs
+    `torch.repeat_interleave` on CUDA (which triggers a GPU→CPU stream sync).
+    """
     from megatron.core.packed_seq_params import PackedSeqParams
 
     assert len(token_seqs) >= 2, "THD packing requires at least two sequences"
@@ -451,16 +475,27 @@ def _build_thd_inputs(
     offsets = [0]
     for length in lengths:
         offsets.append(offsets[-1] + length)
-    cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=device)
+    cu_seqlens_cpu = torch.tensor(offsets, dtype=torch.int32)
+    cu_seqlens = cu_seqlens_cpu.to(device=device)
+    seq_idx = (
+        torch.repeat_interleave(
+            torch.arange(len(lengths), dtype=torch.int32),
+            torch.tensor(lengths, dtype=torch.long),
+        )
+        .unsqueeze(0)
+        .to(device=device)
+    )
     packed = PackedSeqParams(
         qkv_format="thd",
         cu_seqlens_q=cu_seqlens,
         cu_seqlens_kv=cu_seqlens,
         max_seqlen_q=max_seqlen,
         max_seqlen_kv=max_seqlen,
-        total_tokens=total_tokens,
+        total_tokens=None,
+        seq_idx=seq_idx,
     )
-    return ids, pos, packed
+    packed.total_tokens = total_tokens
+    return ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu
 
 
 def forward_hidden_packed(
@@ -468,20 +503,31 @@ def forward_hidden_packed(
     token_seqs: Sequence[torch.Tensor],
     *,
     use_mrope: bool = False,
+    single_slot: SingleSlotRoute | None = None,
+    ple_prefetch: PlePrefetcher | None = None,
+    token_seqs_cpu: Sequence[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Runs `GPTModel` backbone with `post_process=False` and THD
     `PackedSeqParams`, returning hidden states of shape `(T, 1, H)` (or
     `(1, T, H)`) in model precision."""
     gpt = gpt_model(chunks)
-    ids, pos, packed = _build_thd_inputs(token_seqs, use_mrope=use_mrope)
+    ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu = _build_thd_inputs(
+        token_seqs, use_mrope=use_mrope
+    )
     gpt.post_process = False
     try:
-        return gpt(
-            input_ids=ids,
-            position_ids=pos,
-            attention_mask=None,
-            packed_seq_params=packed,
-        )
+        with contextlib.ExitStack() as stack:
+            if single_slot is not None:
+                stack.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
+            if ple_prefetch is not None and token_seqs_cpu is not None:
+                tokens_cpu_2d = torch.cat(list(token_seqs_cpu), dim=0).unsqueeze(0)
+                stack.enter_context(ple_prefetch.prefetch(tokens_cpu_2d, cu_seqlens_cpu))
+            return gpt(
+                input_ids=ids,
+                position_ids=pos,
+                attention_mask=None,
+                packed_seq_params=packed,
+            )
     finally:
         gpt.post_process = True
 
@@ -492,17 +538,28 @@ def forward_logits_packed(
     vocab_size: int,
     *,
     use_mrope: bool = False,
+    single_slot: SingleSlotRoute | None = None,
+    ple_prefetch: PlePrefetcher | None = None,
+    token_seqs_cpu: Sequence[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Runs the language model with THD `PackedSeqParams`, returning
     `(T, vocab_size)` concatenated logits across `token_seqs`."""
     gpt = gpt_model(chunks)
-    ids, pos, packed = _build_thd_inputs(token_seqs, use_mrope=use_mrope)
-    logits = gpt(
-        input_ids=ids,
-        position_ids=pos,
-        attention_mask=None,
-        packed_seq_params=packed,
+    ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu = _build_thd_inputs(
+        token_seqs, use_mrope=use_mrope
     )
+    with contextlib.ExitStack() as stack:
+        if single_slot is not None:
+            stack.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
+        if ple_prefetch is not None and token_seqs_cpu is not None:
+            tokens_cpu_2d = torch.cat(list(token_seqs_cpu), dim=0).unsqueeze(0)
+            stack.enter_context(ple_prefetch.prefetch(tokens_cpu_2d, cu_seqlens_cpu))
+        logits = gpt(
+            input_ids=ids,
+            position_ids=pos,
+            attention_mask=None,
+            packed_seq_params=packed,
+        )
     return logits[0, :, :vocab_size]
 
 
@@ -513,16 +570,16 @@ def probe_packed_thd(
     *,
     use_mrope: bool = False,
     check_chunked_head: bool = True,
-    route_slot: Callable[[int], None] | None = None,
+    route_slots: int | None = None,
+    single_slot: SingleSlotRoute | None = None,
+    ple_prefetch: PlePrefetcher | None = None,
 ) -> bool:
     """Returns True when `GPTModel` accepts `PackedSeqParams(qkv_format='thd')`
     across variable-length sequences without cross-document leakage."""
-    seq_a = torch.tensor(
-        [min(i, vocab_size - 1) for i in (0, 1, 2)], dtype=torch.long, device=device
-    )
-    seq_b = torch.tensor(
-        [min(i, vocab_size - 1) for i in (3, 4, 5, 6)], dtype=torch.long, device=device
-    )
+    seq_a_cpu = torch.tensor([min(i, vocab_size - 1) for i in (0, 1, 2)], dtype=torch.long)
+    seq_b_cpu = torch.tensor([min(i, vocab_size - 1) for i in (3, 4, 5, 6)], dtype=torch.long)
+    seq_a = seq_a_cpu.to(device=device)
+    seq_b = seq_b_cpu.to(device=device)
     a_len = int(seq_a.shape[0])
     b_len = int(seq_b.shape[0])
     total_ab = a_len + b_len
@@ -530,26 +587,54 @@ def probe_packed_thd(
     projected_ab: torch.Tensor | None = None
     try:
         with torch.no_grad():
-            if route_slot is not None:
-                route_slot(a_len)
-            ref_a = forward_logits(chunks, seq_a, vocab_size, use_mrope=use_mrope)
-            if route_slot is not None:
-                route_slot(b_len)
-            ref_b = forward_logits(chunks, seq_b, vocab_size, use_mrope=use_mrope)
-            if route_slot is not None:
-                route_slot(2 * a_len)
-            packed_aa = forward_logits_packed(
-                chunks, (seq_a, seq_a), vocab_size, use_mrope=use_mrope
+            _route_probe_slot(chunks, device, route_slots, a_len)
+            ref_a = forward_logits(
+                chunks,
+                seq_a,
+                vocab_size,
+                use_mrope=use_mrope,
+                ple_prefetch=ple_prefetch,
+                tokens_cpu=seq_a_cpu,
             )
-            if route_slot is not None:
-                route_slot(total_ab)
+            _route_probe_slot(chunks, device, route_slots, b_len)
+            ref_b = forward_logits(
+                chunks,
+                seq_b,
+                vocab_size,
+                use_mrope=use_mrope,
+                ple_prefetch=ple_prefetch,
+                tokens_cpu=seq_b_cpu,
+            )
+            _route_probe_slot(chunks, device, route_slots, 2 * a_len)
+            packed_aa = forward_logits_packed(
+                chunks,
+                (seq_a, seq_a),
+                vocab_size,
+                use_mrope=use_mrope,
+                single_slot=single_slot,
+                ple_prefetch=ple_prefetch,
+                token_seqs_cpu=(seq_a_cpu, seq_a_cpu),
+            )
+            _route_probe_slot(chunks, device, route_slots, total_ab)
             packed_ab = forward_logits_packed(
-                chunks, (seq_a, seq_b), vocab_size, use_mrope=use_mrope
+                chunks,
+                (seq_a, seq_b),
+                vocab_size,
+                use_mrope=use_mrope,
+                single_slot=single_slot,
+                ple_prefetch=ple_prefetch,
+                token_seqs_cpu=(seq_a_cpu, seq_b_cpu),
             )
             if check_chunked_head:
-                hidden_ab = forward_hidden_packed(chunks, (seq_a, seq_b), use_mrope=use_mrope)
-                if route_slot is not None:
-                    route_slot(total_ab)
+                hidden_ab = forward_hidden_packed(
+                    chunks,
+                    (seq_a, seq_b),
+                    use_mrope=use_mrope,
+                    single_slot=single_slot,
+                    ple_prefetch=ple_prefetch,
+                    token_seqs_cpu=(seq_a_cpu, seq_b_cpu),
+                )
+                _route_probe_slot(chunks, device, route_slots, total_ab)
                 projected_ab = project_hidden(gpt_model(chunks), hidden_ab, vocab_size)[0]
     except Exception:
         _LOG.warning(
@@ -613,47 +698,31 @@ def probe_packed_thd(
     return True
 
 
-def export_slot_to_peft(
+def export_weights_to_peft(
     base: LoadedBase,
-    slot_idx: int,
+    enabled: Mapping[str, WrappedSlotModule],
+    weights: Mapping[str, Mapping[str, torch.Tensor]],
     rank: int,
     lora_layers: LoraLayers,
 ) -> AdapterWeights:
-    """Exports the active `MultiLoRA` slot as standard HF PEFT `AdapterWeights`,
-    slicing off any `max_lora_rank` padding and restricting to `lora_layers`."""
-    import megatron.bridge.peft.multi_lora_layers as mll
+    """Exports a model's FP32 CPU master weights directly to standard HF PEFT
+    `AdapterWeights` without touching GPU slots or `Megatron-Bridge`.
 
-    expose = cast(AbstractContextManager[None], mll.expose_adapter_slot(base.chunks, slot_idx))
-    with expose:
-        exported = dict(
-            base.bridge.export_adapter_weights(base.chunks, cpu=True, show_progress=False)
-        )
-
+    Exports in `bfloat16` when the base trains in `bfloat16` (matching the
+    precision used on GPU slots and SGLang samplers while halving transfer size),
+    and `float32` otherwise.
+    """
     allowed_paths = _allowed_peft_paths(base.spec, lora_layers)
+    export_dtype = torch.bfloat16 if base.dtype is torch.bfloat16 else torch.float32
     tensors: dict[str, TensorData] = {}
     present_leaves: set[str] = set()
-    for raw_name, tensor in sorted(exported.items()):
-        peft_path, kind = _parse_exported_key(raw_name)
-        if peft_path not in allowed_paths:
-            # Invariant: trainer zeros gradients on `in_proj_b`/`in_proj_a` rows
-            # so dropping them on export is lossless.
-            if (
-                kind == "lora_B"
-                and peft_path.endswith((".linear_attn.in_proj_b", ".linear_attn.in_proj_a"))
-                and float(tensor[:, :rank].abs().max().item()) != 0.0
-            ):
-                raise RuntimeError(
-                    f"Megatron exported non-zero unsupported LoRA rows for {peft_path}"
-                )
-            continue
-        arr = tensor.detach().to(device="cpu", dtype=torch.float32)
-        arr = (
-            arr[..., :rank, :].contiguous() if kind == "lora_A" else arr[..., :, :rank].contiguous()
-        )
-        present_leaves.add(peft_path.rsplit(".", 1)[-1])
-        tensors[f"base_model.model.{peft_path}.{kind}.weight"] = TensorData(
-            arr.numpy().tobytes(), "float32", list(arr.shape)
-        )
+    with torch.no_grad():
+        for mod_name in sorted(enabled):
+            info = enabled[mod_name]
+            pair = weights[mod_name]
+            _export_one_module(
+                base, info, pair["a"], pair["b"], rank, export_dtype, tensors, present_leaves
+            )
 
     expected_keys = {
         f"base_model.model.{path}.{kind}.weight"
@@ -662,14 +731,129 @@ def export_slot_to_peft(
     }
     if tensors.keys() != expected_keys:
         missing = sorted(expected_keys - tensors.keys())[:5]
+        extra = sorted(tensors.keys() - expected_keys)[:5]
         raise RuntimeError(
             f"Megatron exported {len(tensors)}/{len(expected_keys)} adapter tensors "
-            f"(missing e.g. {missing})"
+            f"(missing e.g. {missing}, extra e.g. {extra})"
         )
 
     ordered = (*ATTN_MODULES, *LINEAR_ATTN_MODULES, *MLP_MODULES, *MOE_EXPERT_MODULES, UNEMBEDDING)
     target_modules = list(dict.fromkeys(name for name in ordered if name in present_leaves))
     return AdapterWeights(rank=rank, alpha=ALPHA, target_modules=target_modules, tensors=tensors)
+
+
+def _to_adapter_tensor_data(tensor: torch.Tensor, target_dtype: torch.dtype) -> TensorData:
+    arr = tensor.detach().to(device="cpu", dtype=target_dtype).contiguous()
+    if target_dtype is torch.bfloat16:
+        return TensorData.from_buffer(
+            memoryview(arr.view(torch.int16).numpy()), "bfloat16", list(arr.shape)
+        )
+    if target_dtype is torch.float32:
+        return TensorData.from_buffer(memoryview(arr.numpy()), "float32", list(arr.shape))
+    raise ValueError(f"unsupported adapter export dtype {target_dtype}")
+
+
+def _export_one_module(
+    base: LoadedBase,
+    info: WrappedSlotModule,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    rank: int,
+    export_dtype: torch.dtype,
+    tensors: dict[str, TensorData],
+    present_leaves: set[str],
+) -> None:
+    expected_a = info.a_shape(rank)
+    expected_b = info.b_shape(rank)
+    if list(a.shape) != expected_a or list(b.shape) != expected_b:
+        raise RuntimeError(
+            f"Megatron master weights for {info.name!r} have shapes "
+            f"({list(a.shape)}, {list(b.shape)}), expected ({expected_a}, {expected_b})"
+        )
+
+    def put_pair(peft_path: str, a_td: TensorData, b_slice: torch.Tensor) -> None:
+        present_leaves.add(peft_path.rsplit(".", 1)[-1])
+        tensors[f"base_model.model.{peft_path}.lora_A.weight"] = a_td
+        tensors[f"base_model.model.{peft_path}.lora_B.weight"] = _to_adapter_tensor_data(
+            b_slice, export_dtype
+        )
+
+    a_td = _to_adapter_tensor_data(a, export_dtype)
+    if info.leaf == _UNEMBED_MEGATRON:
+        put_pair(UNEMBEDDING, a_td, b)
+        return
+
+    assert info.layer_index is not None, "transformer layer wrapper must have a layer index"
+    layer = info.layer_index
+    prefix = base.spec.layer_prefix
+    if info.leaf == "linear_proj":
+        put_pair(f"{prefix}.{layer}.self_attn.o_proj", a_td, b)
+        return
+    if info.leaf == "out_proj":
+        put_pair(f"{prefix}.{layer}.linear_attn.out_proj", a_td, b)
+        return
+    if info.leaf == "in_proj":
+        assert (
+            base.gdn_qkv_dim is not None
+            and base.gdn_qkvz_dim is not None
+            and base.gdn_beta_alpha_dim is not None
+        ), "GDN in_proj wrapper requires linear_attn dimensions"
+        # Invariant: trainer zeros gradients on `in_proj_b`/`in_proj_a` rows
+        # so dropping them on export is lossless.
+        if (
+            base.gdn_beta_alpha_dim > 0
+            and float(b[base.gdn_qkvz_dim :, :].abs().max().item()) != 0.0
+        ):
+            raise RuntimeError(
+                f"layer {layer}: non-zero unsupported LoRA rows in linear_attn in_proj_b/in_proj_a"
+            )
+        put_pair(f"{prefix}.{layer}.linear_attn.in_proj_qkv", a_td, b[: base.gdn_qkv_dim, :])
+        put_pair(
+            f"{prefix}.{layer}.linear_attn.in_proj_z",
+            a_td,
+            b[base.gdn_qkv_dim : base.gdn_qkvz_dim, :],
+        )
+        return
+    if info.leaf == "linear_fc2":
+        if info.num_experts > 0:
+            path = f"{prefix}.{layer}.mlp.experts.down_proj"
+        else:
+            mlp = "mlp.shared_expert" if info.shared_expert else "mlp"
+            path = f"{prefix}.{layer}.{mlp}.down_proj"
+        put_pair(path, a_td, b)
+        return
+    if info.leaf == "linear_fc1":
+        if info.num_experts > 0:
+            put_pair(f"{prefix}.{layer}.mlp.experts.gate_up_proj", a_td, b)
+            return
+        mlp = "mlp.shared_expert" if info.shared_expert else "mlp"
+        half = info.output_dims // 2
+        put_pair(f"{prefix}.{layer}.{mlp}.gate_proj", a_td, b[:half, :])
+        put_pair(f"{prefix}.{layer}.{mlp}.up_proj", a_td, b[half:, :])
+        return
+    if info.leaf == "linear_qkv":
+        b_contig = b.detach().to(device="cpu", dtype=export_dtype).contiguous()
+        ng = base.num_key_value_heads
+        q_per_kv = base.num_attention_heads // ng
+        hd = base.head_dim
+        q_chunk = q_per_kv * hd
+        if base.attn_output_gate:
+            grouped = b_contig.view(ng, 2 * q_chunk + 2 * hd, rank)
+            q_g = grouped[:, :q_chunk, :].reshape(base.num_attention_heads, hd, rank)
+            z_g = grouped[:, q_chunk : 2 * q_chunk, :].reshape(base.num_attention_heads, hd, rank)
+            q_b = torch.cat([q_g, z_g], dim=1).reshape(2 * base.num_attention_heads * hd, rank)
+            k_b = grouped[:, 2 * q_chunk : 2 * q_chunk + hd, :].reshape(ng * hd, rank)
+            v_b = grouped[:, 2 * q_chunk + hd :, :].reshape(ng * hd, rank)
+        else:
+            grouped = b_contig.view(ng, q_chunk + 2 * hd, rank)
+            q_b = grouped[:, :q_chunk, :].reshape(base.num_attention_heads * hd, rank)
+            k_b = grouped[:, q_chunk : q_chunk + hd, :].reshape(ng * hd, rank)
+            v_b = grouped[:, q_chunk + hd :, :].reshape(ng * hd, rank)
+        put_pair(f"{prefix}.{layer}.self_attn.q_proj", a_td, q_b)
+        put_pair(f"{prefix}.{layer}.self_attn.k_proj", a_td, k_b)
+        put_pair(f"{prefix}.{layer}.self_attn.v_proj", a_td, v_b)
+        return
+    raise ValueError(f"unsupported Megatron wrapper leaf {info.leaf!r}")
 
 
 def import_peft_to_megatron(
@@ -702,7 +886,9 @@ def import_peft_to_megatron(
     scale = weights.alpha / ALPHA
     loaded: dict[str, dict[str, torch.Tensor]] = {}
     for mod_name, info in enabled.items():
-        a, b = _load_one_module(base, info, raw, rank, scale)
+        a, b = _load_one_module(base, info, raw, rank)
+        if scale != 1.0:
+            b.mul_(scale)
         loaded[mod_name] = {"a": a, "b": b}
     return loaded
 
@@ -712,11 +898,10 @@ def _load_one_module(
     info: WrappedSlotModule,
     raw: Mapping[str, TensorData],
     rank: int,
-    scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if info.leaf == _UNEMBED_MEGATRON:
         a = _read_peft_tensor(raw, UNEMBEDDING, "lora_A", [rank, info.input_dims])
-        b = _read_peft_tensor(raw, UNEMBEDDING, "lora_B", [info.output_dims, rank]) * scale
+        b = _read_peft_tensor(raw, UNEMBEDDING, "lora_B", [info.output_dims, rank])
         return a, b
 
     assert info.layer_index is not None, "transformer layer wrapper must have a layer index"
@@ -725,12 +910,12 @@ def _load_one_module(
     if info.leaf == "linear_proj":
         path = f"{prefix}.{layer}.self_attn.o_proj"
         a = _read_peft_tensor(raw, path, "lora_A", [rank, info.input_dims])
-        b = _read_peft_tensor(raw, path, "lora_B", [info.output_dims, rank]) * scale
+        b = _read_peft_tensor(raw, path, "lora_B", [info.output_dims, rank])
         return a, b
     if info.leaf == "out_proj":
         path = f"{prefix}.{layer}.linear_attn.out_proj"
         a = _read_peft_tensor(raw, path, "lora_A", [rank, info.input_dims])
-        b = _read_peft_tensor(raw, path, "lora_B", [info.output_dims, rank]) * scale
+        b = _read_peft_tensor(raw, path, "lora_B", [info.output_dims, rank])
         return a, b
     if info.leaf == "in_proj":
         assert (
@@ -750,7 +935,7 @@ def _load_one_module(
         qkv_b = _read_peft_tensor(raw, qkv_path, "lora_B", [base.gdn_qkv_dim, rank])
         z_b = _read_peft_tensor(raw, z_path, "lora_B", [base.gdn_qkvz_dim - base.gdn_qkv_dim, rank])
         beta_alpha_zeros = torch.zeros((base.gdn_beta_alpha_dim, rank), dtype=torch.float32)
-        return qkv_a, torch.cat([qkv_b, z_b, beta_alpha_zeros], dim=0).contiguous() * scale
+        return qkv_a, torch.cat([qkv_b, z_b, beta_alpha_zeros], dim=0).contiguous()
     if info.leaf == "linear_fc2":
         if info.num_experts > 0:
             path = f"{prefix}.{layer}.mlp.experts.down_proj"
@@ -758,13 +943,13 @@ def _load_one_module(
             mlp = "mlp.shared_expert" if info.shared_expert else "mlp"
             path = f"{prefix}.{layer}.{mlp}.down_proj"
         a = _read_peft_tensor(raw, path, "lora_A", info.a_shape(rank))
-        b = _read_peft_tensor(raw, path, "lora_B", info.b_shape(rank)) * scale
+        b = _read_peft_tensor(raw, path, "lora_B", info.b_shape(rank))
         return a, b
     if info.leaf == "linear_fc1":
         if info.num_experts > 0:
             path = f"{prefix}.{layer}.mlp.experts.gate_up_proj"
             a = _read_peft_tensor(raw, path, "lora_A", info.a_shape(rank))
-            b = _read_peft_tensor(raw, path, "lora_B", info.b_shape(rank)) * scale
+            b = _read_peft_tensor(raw, path, "lora_B", info.b_shape(rank))
             return a, b
         mlp = "mlp.shared_expert" if info.shared_expert else "mlp"
         gate_path = f"{prefix}.{layer}.{mlp}.gate_proj"
@@ -779,7 +964,7 @@ def _load_one_module(
         half = info.output_dims // 2
         gate_b = _read_peft_tensor(raw, gate_path, "lora_B", [half, rank])
         up_b = _read_peft_tensor(raw, up_path, "lora_B", [half, rank])
-        return gate_a, torch.cat([gate_b, up_b], dim=0).contiguous() * scale
+        return gate_a, torch.cat([gate_b, up_b], dim=0).contiguous()
     if info.leaf == "linear_qkv":
         q_path = f"{prefix}.{layer}.self_attn.q_proj"
         k_path = f"{prefix}.{layer}.self_attn.k_proj"
@@ -820,7 +1005,7 @@ def _load_one_module(
         else:
             q_g = q_b.view(ng, q_per_kv * base.head_dim, rank)
             fused_b = torch.cat([q_g, k_g, v_g], dim=1).reshape(info.output_dims, rank).contiguous()
-        return q_a, fused_b * scale
+        return q_a, fused_b
     raise ValueError(f"unsupported Megatron wrapper leaf {info.leaf!r}")
 
 
@@ -831,13 +1016,22 @@ def _read_peft_tensor(
     tensor = raw.get(key)
     if tensor is None:
         raise ValueError(f"missing adapter tensor {key}")
-    if tensor.dtype != "float32" or tensor.shape != expected_shape:
+    if tensor.shape != expected_shape:
         raise ValueError(
-            f"adapter tensor {key} has ({tensor.dtype}, {tensor.shape}), "
-            f"expected ('float32', {expected_shape})"
+            f"adapter tensor {key} has shape {tensor.shape}, expected {expected_shape}"
         )
-    view = np.frombuffer(tensor.view(), dtype=np.float32).reshape(expected_shape)
-    return torch.from_numpy(view.copy())
+    if tensor.dtype == "bfloat16":
+        buf = torch.empty(expected_shape, dtype=torch.bfloat16)
+        tensor.copy_into(memoryview(buf.view(torch.int16).numpy()))
+        return buf.to(dtype=torch.float32)
+    if tensor.dtype == "float32":
+        out = torch.empty(expected_shape, dtype=torch.float32)
+        tensor.copy_into(memoryview(out.numpy()))
+        return out
+    raise ValueError(
+        f"adapter tensor {key} has unsupported dtype {tensor.dtype}, "
+        "expected 'bfloat16' or 'float32'"
+    )
 
 
 def _allowed_peft_paths(spec: HFModelSpec, lora_layers: LoraLayers) -> set[str]:
@@ -850,12 +1044,3 @@ def _allowed_peft_paths(spec: HFModelSpec, lora_layers: LoraLayers) -> set[str]:
         ):
             allowed.add(path)
     return allowed
-
-
-def _parse_exported_key(name: str) -> tuple[str, str]:
-    stripped = name.removeprefix("base_model.model.")
-    for kind in ("lora_A", "lora_B"):
-        suffix = f".{kind}.weight"
-        if stripped.endswith(suffix):
-            return stripped.removesuffix(suffix), kind
-    raise RuntimeError(f"unexpected exported adapter tensor name {name!r}")

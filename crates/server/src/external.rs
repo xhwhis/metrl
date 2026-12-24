@@ -43,8 +43,9 @@ const UPLOADED: &str = "upload";
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 
 /// Why an upload whose tensors do not fit the base is refused.
-const UNFIT: &str = "adapter_model.safetensors must hold the F32 lora_A and lora_B tensors of \
-                     matching rank and shape for every module the base adapts, and nothing else";
+const UNFIT: &str = "adapter_model.safetensors must hold homogeneous BF16 or F32 lora_A and \
+                     lora_B tensors of matching rank and shape for every module the base adapts, \
+                     and nothing else";
 
 /// Signed URLs by file name, and when they expire.
 pub struct SignedUrls {
@@ -391,9 +392,9 @@ impl Training {
         Ok(())
     }
 
-    /// Checks that the file at `key` is a safetensors file of the float32
-    /// `lora_A` and `lora_B` of rank `rank` for every module of `modules` and
-    /// nothing else, in PEFT layout. Returns its size.
+    /// Checks that the file at `key` is a safetensors file of homogeneous BF16
+    /// or F32 `lora_A` and `lora_B` of rank `rank` for every module of
+    /// `modules` and nothing else, in PEFT layout. Returns its size.
     async fn check_adapter(
         &self, key: &str, rank: u32, modules: &BTreeMap<String, LoraModule>,
     ) -> Result<u64, Report<ServerError>> {
@@ -467,7 +468,8 @@ impl Training {
 }
 
 /// Checks a safetensors header and total file `size` against the expected
-/// float32 `lora_A` and `lora_B` tensors for `modules` at `rank`.
+/// homogeneous BF16 or F32 `lora_A` and `lora_B` tensors for `modules` at
+/// `rank`.
 fn check_header(
     header: &[u8], size: u64, rank: u32, modules: &BTreeMap<String, LoraModule>,
 ) -> Result<(), Report<ServerError>> {
@@ -480,6 +482,7 @@ fn check_header(
         .map_err(|error| not_safetensors().attach(error.to_string()))?;
     let tensors = metadata.tensors();
     let rank = rank as usize;
+    let mut expected_dtype: Option<Dtype> = None;
     for (path, module) in modules {
         let input = module.input_dims as usize;
         let output = module.output_dims as usize;
@@ -491,12 +494,20 @@ fn check_header(
         };
         for (suffix, shape) in [("lora_A", &a_shape[..ndim]), ("lora_B", &b_shape[..ndim])] {
             let name = format!("base_model.model.{path}.{suffix}.weight");
-            let fits = tensors
-                .get(&name)
-                .is_some_and(|info| info.dtype == Dtype::F32 && info.shape == shape);
-            if !fits {
+            let Some(info) = tensors.get(&name) else {
                 return Err(Report::new(ServerError::invalid(UNFIT))
-                    .attach(format!("{name} must be F32 of shape {shape:?}")));
+                    .attach(format!("missing {name} of shape {shape:?}")));
+            };
+            if !matches!(info.dtype, Dtype::BF16 | Dtype::F32) {
+                return Err(Report::new(ServerError::invalid(UNFIT)).attach(format!(
+                    "{name} has dtype {:?}, expected BF16 or F32",
+                    info.dtype
+                )));
+            }
+            let dtype = *expected_dtype.get_or_insert(info.dtype);
+            if info.dtype != dtype || info.shape != shape {
+                return Err(Report::new(ServerError::invalid(UNFIT))
+                    .attach(format!("{name} must be {dtype:?} of shape {shape:?}")));
             }
         }
     }
@@ -515,27 +526,35 @@ fn check_header(
     Ok(())
 }
 
-/// The tensors' size follows from the base and rank, so a file of another
-/// size is refused before anything reads it, or a trainer loads it.
+/// The tensors' size follows from the base and rank (homogeneous BF16 or F32),
+/// so a file of another size is refused before anything reads it, or a trainer
+/// loads it.
 fn check_size(
     size: u64, modules: &BTreeMap<String, LoraModule>, rank: u32,
 ) -> Result<(), Report<ServerError>> {
-    let data: u128 = modules
+    let elems: u128 = modules
         .values()
         .map(|module| {
             let experts = u128::from(module.num_experts.max(1));
-            4 * experts
+            experts
                 * u128::from(rank)
                 * (u128::from(module.input_dims) + u128::from(module.output_dims))
         })
         .sum();
     // The shortest header, `{}`, takes 2 bytes.
-    let header = u128::from(size).checked_sub(8 + data);
-    if header.is_some_and(|header| (2..=u128::from(MAX_HEADER_BYTES)).contains(&header)) {
+    let fits = |elem_bytes: u128| {
+        u128::from(size)
+            .checked_sub(8 + elem_bytes * elems)
+            .is_some_and(|header| (2..=u128::from(MAX_HEADER_BYTES)).contains(&header))
+    };
+    if fits(2) || fits(4) {
         Ok(())
     } else {
-        Err(Report::new(ServerError::invalid(UNFIT))
-            .attach(format!("{size} bytes, {data} bytes of tensors")))
+        Err(Report::new(ServerError::invalid(UNFIT)).attach(format!(
+            "{size} bytes, expected {} (BF16) or {} (F32) bytes of tensors",
+            2 * elems,
+            4 * elems
+        )))
     }
 }
 
@@ -613,7 +632,9 @@ mod tests {
         ])
     }
 
-    fn valid_specs(modules: &BTreeMap<String, LoraModule>, rank: usize) -> Vec<TensorSpec> {
+    fn valid_specs(
+        modules: &BTreeMap<String, LoraModule>, rank: usize, dtype: Dtype,
+    ) -> Vec<TensorSpec> {
         let mut specs = Vec::new();
         for (path, module) in modules {
             let input = module.input_dims as usize;
@@ -626,12 +647,12 @@ mod tests {
             };
             specs.push(TensorSpec {
                 name: format!("base_model.model.{path}.lora_A.weight"),
-                dtype: Dtype::F32,
+                dtype,
                 shape: a_shape,
             });
             specs.push(TensorSpec {
                 name: format!("base_model.model.{path}.lora_B.weight"),
-                dtype: Dtype::F32,
+                dtype,
                 shape: b_shape,
             });
         }
@@ -639,9 +660,10 @@ mod tests {
     }
 
     fn override_shape(
-        modules: &BTreeMap<String, LoraModule>, rank: usize, suffix: &str, shape: Vec<usize>,
+        modules: &BTreeMap<String, LoraModule>, rank: usize, dtype: Dtype, suffix: &str,
+        shape: Vec<usize>,
     ) -> (Vec<u8>, u64) {
-        let mut specs = valid_specs(modules, rank);
+        let mut specs = valid_specs(modules, rank, dtype);
         specs
             .iter_mut()
             .find(|spec| spec.name.ends_with(suffix))
@@ -651,31 +673,37 @@ mod tests {
     }
 
     // Catches 3-D packed MoE upload validation regressions: expert count
-    // sizing in `check_size`, 2-D vs 3-D rank/shape mismatches, same-byte-size
-    // axis transpositions (`[E, in, r]` vs `[E, r, in]`), 3-D tensor on a 2-D
-    // module, wrong dtypes, extra tensors, and trailing-byte length mismatches.
+    // sizing in `check_size`, homogeneous BF16 and F32 acceptance, 2-D vs 3-D
+    // rank/shape mismatches, same-byte-size axis transpositions (`[E, in, r]`
+    // vs `[E, r, in]`), 3-D tensor on a 2-D module, mixed or unsupported
+    // dtypes, extra tensors, and trailing-byte length mismatches.
     #[test]
     fn check_moe_adapter_size_and_header() {
         let modules = moe_modules();
         let rank = 4u32;
 
-        let valid = valid_specs(&modules, rank as usize);
-        let (header, size) = build_safetensors(&valid);
-        assert!(
-            check_size(size, &modules, rank).is_ok(),
-            "valid mixed 2-D + 3-D MoE adapter size must pass"
-        );
-        assert!(
-            check_header(&header, size, rank, &modules).is_ok(),
-            "valid mixed 2-D + 3-D MoE adapter header must pass"
-        );
+        for dtype in [Dtype::BF16, Dtype::F32] {
+            let valid = valid_specs(&modules, rank as usize, dtype);
+            let (header, size) = build_safetensors(&valid);
+            assert!(
+                check_size(size, &modules, rank).is_ok(),
+                "valid mixed 2-D + 3-D MoE {dtype:?} adapter size must pass"
+            );
+            assert!(
+                check_header(&header, size, rank, &modules).is_ok(),
+                "valid mixed 2-D + 3-D MoE {dtype:?} adapter header must pass"
+            );
 
-        // Trailing bytes break file-size parity even with a valid header.
-        assert!(
-            check_header(&header, size + 4, rank, &modules).is_err(),
-            "header check must reject trailing bytes past tensor data"
-        );
+            // Trailing bytes break file-size parity even with a valid header.
+            assert!(
+                check_header(&header, size + 4, rank, &modules).is_err(),
+                "header check must reject trailing bytes past {dtype:?} tensor data"
+            );
+        }
 
+        // On BF16 adapters, under-sized tensors drop below the 2-byte floor in
+        // `check_size`; on larger bases (> 16 MiB tensors), sizes in the gap
+        // between BF16 + MAX_HEADER_BYTES and F32 also fail `check_size`.
         let shape_cases: &[(&str, Vec<usize>, bool, &str)] = &[
             (
                 "gate_up_proj.lora_A.weight",
@@ -691,9 +719,15 @@ mod tests {
             ),
             (
                 "gate_up_proj.lora_B.weight",
-                vec![3, 96, 4],
+                vec![2, 96, 4],
                 false,
-                "fewer experts than base num_experts",
+                "far fewer experts than base num_experts",
+            ),
+            (
+                "gate_up_proj.lora_B.weight",
+                vec![3, 96, 4],
+                true,
+                "one fewer expert than base num_experts (masked by header in check_size)",
             ),
             (
                 "gate_up_proj.lora_B.weight",
@@ -708,44 +742,102 @@ mod tests {
                 "3-D tensor for a 2-D module",
             ),
         ];
-        for (suffix, shape, size_ok, label) in shape_cases {
+        for (suffix, shape, bf16_size_ok, label) in shape_cases {
             let (case_header, case_size) =
-                override_shape(&modules, rank as usize, suffix, shape.clone());
+                override_shape(&modules, rank as usize, Dtype::BF16, suffix, shape.clone());
             assert_eq!(
                 check_size(case_size, &modules, rank).is_ok(),
-                *size_ok,
-                "unexpected check_size outcome for {label}"
+                *bf16_size_ok,
+                "unexpected BF16 check_size outcome for {label}"
             );
             assert!(
                 check_header(&case_header, case_size, rank, &modules).is_err(),
-                "header check must reject {label}"
+                "header check must reject BF16 {label}"
+            );
+            let (f32_header, f32_size) =
+                override_shape(&modules, rank as usize, Dtype::F32, suffix, shape.clone());
+            assert!(
+                check_header(&f32_header, f32_size, rank, &modules).is_err(),
+                "header check must reject F32 {label}"
             );
         }
 
-        // BF16 instead of F32 on a 3-D tensor.
-        let mut wrong_dtype = valid_specs(&modules, rank as usize);
-        wrong_dtype
-            .iter_mut()
-            .find(|s| s.name.ends_with("down_proj.lora_A.weight"))
-            .expect("down_proj.lora_A exists")
-            .dtype = Dtype::BF16;
-        let (d_header, d_size) = build_safetensors(&wrong_dtype);
-        assert!(
-            check_header(&d_header, d_size, rank, &modules).is_err(),
-            "header check must reject non-F32 3-D tensor"
-        );
-
         // Unexpected extra tensor alongside a complete adapter.
-        let mut extra = valid_specs(&modules, rank as usize);
+        let mut extra = valid_specs(&modules, rank as usize, Dtype::BF16);
         extra.push(TensorSpec {
             name: "base_model.model.extra.weight".to_owned(),
-            dtype: Dtype::F32,
+            dtype: Dtype::BF16,
             shape: vec![1],
         });
         let (x_header, x_size) = build_safetensors(&extra);
         assert!(
             check_header(&x_header, x_size, rank, &modules).is_err(),
             "header check must reject unexpected extra tensors"
+        );
+    }
+
+    // Catches dtype and large-file size-window regressions: accepting mixed
+    // BF16+F32 uploads, accepting unsupported F16 uploads, or letting sizes
+    // between the BF16 and F32 windows pass `check_size`.
+    #[test]
+    fn check_adapter_dtype_and_size_bounds() {
+        let modules = moe_modules();
+        let rank = 4u32;
+
+        // Mixed BF16 + F32 adapter must be rejected.
+        let mut mixed_dtype = valid_specs(&modules, rank as usize, Dtype::F32);
+        mixed_dtype
+            .iter_mut()
+            .find(|s| s.name.ends_with("down_proj.lora_A.weight"))
+            .expect("down_proj.lora_A exists")
+            .dtype = Dtype::BF16;
+        let (m_header, m_size) = build_safetensors(&mixed_dtype);
+        assert!(
+            check_header(&m_header, m_size, rank, &modules).is_err(),
+            "header check must reject mixed F32 and BF16 adapter"
+        );
+
+        // Unsupported F16 dtype must be rejected even when homogeneous.
+        let f16_specs = valid_specs(&modules, rank as usize, Dtype::F16);
+        let (f16_header, f16_size) = build_safetensors(&f16_specs);
+        assert!(
+            check_header(&f16_header, f16_size, rank, &modules).is_err(),
+            "header check must reject F16 adapter"
+        );
+
+        // Large-base check_size gap: reject sizes below BF16, between
+        // BF16 + MAX_HEADER_BYTES and F32, and above F32 + MAX_HEADER_BYTES.
+        let large = BTreeMap::from([(
+            "model.layers.0.mlp.experts.gate_up_proj".to_owned(),
+            LoraModule {
+                input_dims: 4096,
+                output_dims: 4096,
+                group: LoraModuleGroup::Mlp,
+                num_experts: 256,
+            },
+        )]);
+        let large_elems = 256_u64 * 16 * (4096 + 4096);
+        let bf16_data = 2 * large_elems;
+        let f32_data = 4 * large_elems;
+        assert!(
+            check_size(bf16_data + 8 + 64, &large, 16).is_ok(),
+            "BF16 size must pass"
+        );
+        assert!(
+            check_size(f32_data + 8 + 64, &large, 16).is_ok(),
+            "F32 size must pass"
+        );
+        assert!(
+            check_size(bf16_data, &large, 16).is_err(),
+            "below BF16 size must fail"
+        );
+        assert!(
+            check_size(bf16_data + 8 + super::MAX_HEADER_BYTES + 1, &large, 16).is_err(),
+            "size in gap between BF16 and F32 windows must fail"
+        );
+        assert!(
+            check_size(f32_data + 8 + super::MAX_HEADER_BYTES + 1, &large, 16).is_err(),
+            "size above F32 window must fail"
         );
     }
 }

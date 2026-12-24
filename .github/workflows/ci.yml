@@ -83,8 +83,11 @@ jobs:
       - name: hawk
         run: cargo +1.100.0 hawk check -D warnings --exclude-crate metrl_proto
 
+      # `time-in-test` is ignored: Rust unit tests already inject `std::time::Instant`
+      # (whose only constructor is `Instant::now()`), and Python tests drive real
+      # multi-process clusters, timeouts, and benchmarks.
       - name: deslop-please
-        run: deslop-please --all-features --allow .deslop-please.allow
+        run: deslop-please --all-features --ignore time-in-test --allow .deslop-please.allow
 
       - name: ruff
         run: |

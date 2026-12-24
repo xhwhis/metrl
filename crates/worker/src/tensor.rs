@@ -29,13 +29,15 @@ pub struct AdapterWeights {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DType {
     Float32,
+    BFloat16,
     Int64,
 }
 
 impl DType {
-    pub(crate) fn size(self) -> usize {
+    pub fn size(self) -> usize {
         match self {
             Self::Float32 => 4,
+            Self::BFloat16 => 2,
             Self::Int64 => 8,
         }
     }

@@ -15,10 +15,10 @@ from typing import Protocol, cast
 import torch
 from huggingface_hub import snapshot_download
 from metrl.engines.megatron.dist import ensure_initialized
+from metrl.engines.megatron.fusions import install_non_gemm_fusions
 from metrl.engines.megatron.model import (
     ALPHA,
     AdapterPair,
-    AutoBridgeProtocol,
     LoadedBase,
     inspect_wrappers,
     probe_chunked_head,
@@ -27,6 +27,7 @@ from metrl.engines.megatron.model import (
 )
 from metrl.engines.megatron.qwen4 import (
     configure_qwen4_exp_config,
+    install_ple_prefetcher,
     offload_frozen_ple_to_cpu,
     register_qwen4_moe,
 )
@@ -300,11 +301,18 @@ def _load_base(
         if settings.tp_size == 1 and settings.ep_size == 1
         else None
     )
-    if single_slot is None:
-        mll.set_tokens_per_adapter_slot(
-            chunks, torch.tensor([2, *([0] * (gpu_slots - 1))], device=device)
-        )
-    supports_chunked_head = probe_chunked_head(chunks, device, spec.vocab_size, use_mrope=use_mrope)
+    install_non_gemm_fusions(
+        chunks,
+        device,
+        permute_fusion_layers=(
+            single_slot.gpu_splits_moe_layers if single_slot is not None else frozenset()
+        ),
+    )
+    ple_prefetch = install_ple_prefetcher(chunks, device)
+    route_slots = None if single_slot is not None else gpu_slots
+    supports_chunked_head = probe_chunked_head(
+        chunks, device, spec.vocab_size, use_mrope=use_mrope, route_slots=route_slots
+    )
     supports_packed_thd = (
         probe_packed_thd(
             chunks,
@@ -312,13 +320,9 @@ def _load_base(
             spec.vocab_size,
             use_mrope=use_mrope,
             check_chunked_head=supports_chunked_head,
-            route_slot=(
-                None
-                if single_slot is not None
-                else lambda n: mll.set_tokens_per_adapter_slot(
-                    chunks, torch.tensor([n, *([0] * (gpu_slots - 1))], device=device)
-                )
-            ),
+            route_slots=route_slots,
+            single_slot=single_slot,
+            ple_prefetch=ple_prefetch,
         )
         if settings.pack_max_tokens > 0
         else False
@@ -326,7 +330,6 @@ def _load_base(
 
     return LoadedBase(
         spec=spec,
-        bridge=cast(AutoBridgeProtocol, bridge),
         chunks=chunks,
         wrappers=wrappers,
         device=device,
@@ -344,6 +347,7 @@ def _load_base(
         gdn_qkvz_dim=gdn_qkvz_dim,
         gdn_beta_alpha_dim=gdn_beta_alpha_dim,
         single_slot=single_slot,
+        ple_prefetch=ple_prefetch,
         pack_max_tokens=settings.pack_max_tokens,
         supports_packed_thd=supports_packed_thd,
     )
@@ -394,9 +398,10 @@ def _configure_common(
             config.max_context_length or spec.base.max_context_length
         )
     if getattr(cfg, "num_moe_experts", None):
-        # `MultiLoRAGroupedExpertLinear` requires unfused permutation so it can
-        # replay the alltoall token gather; disabling aux loss keeps frozen-router
-        # training aligned with Tinker's exact `loss_fn` gradients.
+        # `MultiLoRAGroupedExpertLinear.__init__` rejects `moe_permute_fusion=True`
+        # at wrap time; `fusions.py` enables it post-wrap on single-slot `tp=ep=1`
+        # layers once `single_slot.py` bypasses upstream MoE slot routing. Disabling
+        # aux loss keeps frozen-router training aligned with Tinker's exact `loss_fn`.
         target.moe_permute_fusion = False
         target.moe_router_load_balancing_type = "none"
         target.moe_aux_loss_coeff = 0.0

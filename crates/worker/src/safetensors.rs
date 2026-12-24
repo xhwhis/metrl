@@ -15,6 +15,7 @@ impl View for TensorRef<'_> {
     fn dtype(&self) -> Dtype {
         match self.0.dtype() {
             DType::Float32 => Dtype::F32,
+            DType::BFloat16 => Dtype::BF16,
             DType::Int64 => Dtype::I64,
         }
     }
@@ -55,6 +56,7 @@ pub(crate) fn decode(file: &Bytes) -> Result<BTreeMap<String, Tensor>, Report<Wo
         .map(|(name, view)| {
             let dtype = match view.dtype() {
                 Dtype::F32 => DType::Float32,
+                Dtype::BF16 => DType::BFloat16,
                 Dtype::I64 => DType::Int64,
                 other => {
                     return Err(Report::new(WorkerError::failed())
@@ -81,19 +83,23 @@ mod tests {
     /// unaligned data section would load the wrong weights or none.
     #[test]
     fn safetensors_reader_finds_every_tensor() {
-        let tensor = |byte: u8, dtype, shape: Vec<usize>| {
-            let len = shape.iter().product::<usize>() * 8;
+        let tensor = |byte: u8, dtype: DType, shape: Vec<usize>| {
+            let len = shape.iter().product::<usize>() * dtype.size();
             let data = Bytes::from(vec![byte; len]);
-            Tensor::new(data, dtype, shape).expect("eight bytes per element fill the shape")
+            Tensor::new(data, dtype, shape).expect("element size times shape fills the tensor")
         };
         let tensors = BTreeMap::from([
+            (
+                "c.lora_A.weight".to_owned(),
+                tensor(3, DType::BFloat16, vec![3, 5]),
+            ),
             (
                 "b.lora_B.weight".to_owned(),
                 tensor(1, DType::Int64, vec![3, 2]),
             ),
             (
                 "a.lora_A.weight".to_owned(),
-                tensor(2, DType::Int64, vec![2, 1]),
+                tensor(2, DType::Float32, vec![2, 1]),
             ),
         ]);
         let file = encode(&tensors);
@@ -121,7 +127,12 @@ mod tests {
                 Some(tensor.data().as_ref()),
                 "{name} must point at its own bytes"
             );
-            assert_eq!(entry["dtype"], "I64", "{name} must keep its dtype");
+            let expected_dtype = match tensor.dtype() {
+                DType::Float32 => "F32",
+                DType::BFloat16 => "BF16",
+                DType::Int64 => "I64",
+            };
+            assert_eq!(entry["dtype"], expected_dtype, "{name} must keep its dtype");
             assert_eq!(
                 entry["shape"],
                 json!(tensor.shape()),

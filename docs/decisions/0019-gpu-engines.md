@@ -52,40 +52,88 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     wheel-only deployments without APEX).
   - Keep each tenant model's FP32 master LoRA weights (`a`, `b`), FP32 AdamW moments,
     and pending gradients in host memory — updating weights and moments in place via
-    single-pass fused CPU AdamW (`torch._fused_adamw_`), recycling one contiguous flat
+    single-pass fused CPU AdamW (`torch._fused_adamw_`) on a dedicated single-thread
+    optimizer executor (`metrl-optim`) and running multi-GiB CPU weight initialization,
+    adapter export, and checkpoint serialization/deserialization (`create_model` init,
+    `save_weights_for_sampler`, `save_state`, `load_state`, `load_adapter`) on a
+    separate single-thread CPU I/O executor (`metrl-io`), both decoupled from GPU
+    `ComputeThread` and guarded by per-`model_id` serialization (event-loop and
+    thread-level for cancellation safety) plus a leaf metadata lock over `_models`,
+    `_model_locks`, `_grad_pool`, `_pin_cap`, `pending`, and `dirty_slot`, so another
+    tenant's GPU forward/backward overlaps both host AdamW updates and checkpoint/export
+    work on shared GPUs without oversubscribing OpenMP threads, pinned RAM, or transient
+    serialization memory; recycling one contiguous flat
     host gradient slab (`FlatGradBuffer` in `transfer.py`) per base so `grad_clip_norm`
-    runs a single flat `.dot()`, copying GPU gradients via one pinned D2H DMA up to
+    runs a single flat `.dot()`, copying GPU gradients via paced 32 MiB `inflight = 1`
+    async pinned D2H slices on a dedicated CUDA stream and `metrl-d2h` thread
+    (`d2h_stream`, letting the GPU's DtoH Copy Engine drain between slices so another
+    tenant's small MoE/THD DtoH copies never stall behind a monolithic multi-GiB DMA;
+    capped to at most one in-flight GPU gradient slab per base via `_wait_prev_d2h` and
+    guarded by `FlatGradBuffer.ready_future` so `optim_step` and host accumulation
+    overlap the next tenant's forward pass) up to
     4 GiB FP32 (falling back to a 64 MiB double-buffered pinned staging pool into a
     pageable slab for larger ranks and multi-`forward_backward` accumulation so pinned
     host RAM stays bounded), and swapping active tenants onto GPU `MultiLoRA` slots with
-    an LRU pool through the same 64 MiB double-buffered pinned staging pool so PCIe H2D
-    DMA overlaps CPU FP32→BF16 conversion, zeroing padded rank slices
+    an LRU pool through 64 MiB double-buffered pinned staging pools so PCIe H2D DMA
+    overlaps CPU FP32→BF16 conversion (prefetching updated weights asynchronously from
+    `metrl-optim` on a dedicated `h2d_stream` into already-bound slots whenever
+    `gpu_slots >= 2` and `single_slot` isolates slot reads, synchronized with GPU
+    compute via per-slot CUDA events and eviction pinning), zeroing padded rank slices
     (`rank < max_lora_rank`) and disabling unselected `LoraLayers` groups via zero
     `alpha`.
-  - Run a single-backbone chunked unembedding VJP when a sequence exceeds
+  - Run a sync-free single-backbone chunked unembedding VJP when a sequence exceeds
     `score_chunk_size` and load-time parity confirms `post_process=False` plus
-    `output_layer` matches full `forward_logits` (combining scoring and VJP in a single
-    `output_layer` pass for token-additive losses via fused `-F.cross_entropy`, while
-    keeping the two-pass path for sequence-coupled `gspo`), accumulating microbatch
-    gradients into one contiguous FP32 GPU slab before copying once to host memory.
+    `output_layer` matches full `forward_logits` (checking chunk activity from host
+    `Example.active_tokens`, accumulating scalar losses on GPU in FP64, combining
+    scoring and VJP in a single `output_layer` pass for token-additive losses via fused
+    `-F.cross_entropy`, keeping the two-pass path with a single batched chunk-activity
+    transfer for sequence-coupled `gspo`, and reading scalars and concatenated logprobs
+    back to CPU once before enqueueing async gradient D2H so the small pageable readback
+    never queues behind the multi-GiB pinned gradient DMA on the Copy Engine),
+    accumulating microbatch gradients into one contiguous FP32 GPU slab before copying
+    once to host memory.
   - Install a per-base single-active-slot `MultiLoRA` fast path (`single_slot.py`) on
     single-GPU (`tp_size == ep_size == 1`) workers that bypasses inactive-slot
     `torch.stack`, per-layer `repeat_interleave` stream syncs, and MoE `(slot, expert)`
     re-sorting, slices active ranks (8-aligned for SM90 BF16 grouped GEMMs) so
-    `max_lora_rank = 64` fits 256-expert MoE checkpoints without OOM, packs frozen
+    `max_lora_rank = 64` fits 256-expert MoE checkpoints without OOM, applies LoRA
+    `alpha / rank` scaling on the rank-`r` intermediate before `lora_B` instead of the
+    full `[M, out_dim]` output, packs frozen
     bias-free `TEGroupedLinear` expert weights (`weight0..weight{E-1}`) layer-by-layer
     into contiguous `(E, out, in)` BF16 buffers (zero net VRAM delta), and dispatches
     MoE grouped GEMMs with bit-exact parity: `TE grouped_tensor` (`cuBLASLt`, zero
     `Fp8Padding`, pure GPU offsets) for low-rank MoE LoRA (`A`/`B`) and small-token
     frozen base (`<= 64` tokens/expert), `torch._grouped_mm` for larger frozen-base
-    microbatches sharing the same packed buffer, and a per-instance
-    `MoEAlltoAllTokenDispatcher` bypass that skips the redundant identity `[0..E-1]`
-    `sort_chunks_by_idxs` split+cat round trip when `ep_size == tp_size == 1` while
-    preserving the dispatcher's DtoH synchronization points.
+    microbatches sharing the same packed buffer, a per-instance
+    `MoEAlltoAllTokenDispatcher` + `TEGroupedMLP` bypass that skips both the redundant
+    identity `[0..E-1]` `sort_chunks_by_idxs` split+cat round trip and the GPU→CPU→GPU
+    `tokens_per_expert` DtoH/H2D round trip when `ep_size == tp_size == 1`,
+    `moe_expert_capacity_factor` is unset, and both `linear_fc1` and `linear_fc2` use
+    packed GPU offsets, per-instance sync-free GDN `_resolve_cu_seqlens` checks backed
+    by host-validated `SingleSlotRoute.thd_context`, a `QwenSparseSelfAttention`
+    `_can_skip_indexer` THD check bounded by host `packed_seq_params.max_seqlen_q` so
+    packed short documents skip redundant `QSAIndexer` runs and stream syncs, and async
+    `metrl-ple` host n-gram lookup + pinned H2D prefetch (`PlePrefetcher` in `qwen4.py`)
+    overlapping Layer 0 on Qwen4 PLE bases.
+  - Install post-wrap non-GEMM operator fusions (`fusions.py`) on CUDA bases: enable
+    Megatron-Core and Transformer Engine built-in `bias_activation_fusion` (Triton
+    SwiGLU on dense `MLP`, `SharedExpertMLP`, and `TEGroupedMLP`), `moe_router_fusion`
+    (TE fused top-k routing on `TopKRouter`), and post-wrap `moe_permute_fusion` (TE
+    fused permute/unpermute on every `BaseMoELayer` whose `MoEAlltoAllTokenDispatcher`
+    and `MultiLoRAGroupedExpertLinear` wrappers were taken over by `single_slot.py` with
+    GPU-resident `tokens_per_expert`, pre-warming TE's `hidden_size`-keyed Triton
+    permutation autotuner at `T=4096` before startup probes) across all per-layer config
+    objects, and install per-instance `@torch.compile` kernels with token-dim-only
+    `torch._dynamo.mark_dynamic(t, 0)` (pre-warmed at startup at large sequence hints
+    so Inductor picks SM90 vectorized Triton block sizes without variable-shape
+    recompilations or cold compile delays on the first live RPC) for Qwen4
+    HyperConnection `_inject`, HyperConnection `mix_residual_streams`, and
+    `Qwen4ExpGatedDeltaNet._apply_gated_norm` fused RMSNorm+sigmoid.
   - Support optional variable-length THD microbatch packing (`pack_max_tokens`, default
     `0` disabled): greedy first-fit-decreasing bin packing by token length builds
-    `PackedSeqParams(qkv_format="thd")` packs (with per-doc reset M-RoPE/RoPE positions
-    and chunked unembedding across mixed 1-D/2-D targets and per-example `gspo`),
+    `PackedSeqParams(qkv_format="thd")` packs (with host-precomputed `seq_idx` avoiding
+    CUDA `repeat_interleave` syncs, per-doc reset M-RoPE/RoPE positions, and chunked
+    unembedding across mixed 1-D/2-D targets and per-example `gspo`),
     verified at load time by `probe_packed_thd`. Whenever deterministic algorithms are
     enabled (MoE models and `pack_max_tokens > 0`), set
     `torch.utils.deterministic.fill_uninitialized_memory = False` so deterministic CUDA
@@ -101,16 +149,27 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     before CPU transfer and AdamW (keeping those weight rows exact
     zero so exported adapters target only `in_proj_qkv` and `in_proj_z` with shared
     `lora_A`).
-  - Export PEFT `AdapterWeights` through `expose_adapter_slot` +
-    `bridge.export_adapter_weights`, slicing off `max_lora_rank` padding and
-    restricting to `lora_layers`. Import PEFT adapters back into fused `linear_qkv`
-    (interleaved per KV head group), `linear_fc1`, and `linear_attn.in_proj` (zero-padding
-    `in_proj_b`/`in_proj_a`), rejecting adapters whose fused `lora_A` matrices differ
-    rather than silently dropping weights.
+  - Export PEFT `AdapterWeights` directly from each model's FP32 CPU master weights
+    (`export_weights_to_peft`, splitting fused `linear_qkv` per KV head group,
+    `linear_fc1`, and `linear_attn.in_proj` while asserting trailing `in_proj_b`/
+    `in_proj_a` rows stay zero) on `metrl-io` in `bfloat16` (matching GPU slot and
+    SGLang sampler execution precision while halving object-store and IPC payload size;
+    `save_state`/`load_state` stay FP32 for master weights and AdamW moments), avoiding
+    GPU slot binding/eviction and `ComputeThread` stalls. Multi-GiB CPU tensor
+    copies across the Rust/Python boundary use `TensorData.from_buffer` and
+    `TensorData.copy_into`, which release the Python GIL (`py.detach`) around the
+    C-contiguous buffer copy so `save_weights_for_sampler`, `save_state`, `load_state`,
+    and `load_adapter` do not stall GPU kernel dispatch on `ComputeThread`. Import PEFT adapters
+    (accepting both `bfloat16` and `float32`) back into FP32 master weights for fused
+    `linear_qkv` (interleaved per KV head group), `linear_fc1`, and `linear_attn.in_proj`
+    (zero-padding `in_proj_b`/`in_proj_a`), rejecting adapters whose fused `lora_A`
+    matrices differ rather than silently dropping weights.
   - Support packed 3-D routed MoE models (including `Qwen/Qwen4-35B-A3B` via thin
     `qwen4_moe` -> `qwen4_exp` config/bridge aliases in `qwen4.py`, host-RAM offload of
     the frozen 38 GiB PLE n-gram table before weight streaming, `moe_permute_fusion =
-    false` with aux loss disabled and deterministic `index_add_` unpermute, 3-D
+    false` at `MultiLoRA` wrap time (enabled post-wrap on single-slot `tp = ep = 1`
+    layers by `fusions.py`) with aux loss disabled and deterministic `index_add_`
+    unpermute fallback, 3-D
     `MultiLoRAGroupedExpertLinear` tensors `[num_experts, r, in]` /
     `[num_experts, out, r]`, capping default `gpu_slots` (and explicit `gpu_slots` when
     `tp_size > 1` or `ep_size > 1`) to `gpu_slots * local_experts <= 1023` to stay
@@ -124,7 +183,9 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
 - In `engines/sglang`:
   - Run `SglangSampler.sample` directly on the worker's `uvloop` event loop (not on
     `ComputeThread`) so SGLang continuously batches across orgs while Rust's worker
-    `Gate` enforces deficit round-robin fairness; offload adapter tensor conversion
+    `Gate` enforces deficit round-robin fairness; offload adapter tensor loading
+    (accepting both `bfloat16` and `float32` via GIL-free `TensorData.copy_into`,
+    streaming directly into target-dtype CPU tensors without an intermediate FP32 dict)
     and serialization to `ComputeThread` so `uvloop` stays responsive. On hybrid Gated
     DeltaNet checkpoints, fuse matching HF `linear_attn.in_proj_qkv` and
     `linear_attn.in_proj_z` LoRA tensors (which must share `lora_A` and compatible 2D

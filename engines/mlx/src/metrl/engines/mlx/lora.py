@@ -236,6 +236,9 @@ def from_weights(
 
 
 def _array(tensor: TensorData) -> mx.array:
-    if tensor.dtype != "float32":
-        raise ValueError(f"adapter tensors must be float32, not {tensor.dtype}")
-    return mx.array(np.frombuffer(tensor.view(), dtype=np.float32).reshape(tensor.shape))
+    if tensor.dtype == "float32":
+        return mx.array(np.frombuffer(tensor.view(), dtype=np.float32).reshape(tensor.shape))
+    if tensor.dtype == "bfloat16":
+        raw = np.frombuffer(tensor.view(), dtype=np.uint16).reshape(tensor.shape)
+        return mx.array(raw).view(mx.bfloat16).astype(mx.float32)
+    raise ValueError(f"adapter tensors must be bfloat16 or float32, not {tensor.dtype}")

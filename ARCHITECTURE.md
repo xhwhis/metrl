@@ -236,22 +236,35 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
     frozen base — dense, hybrid Gated DeltaNet + gated-attention VLMs (such as
     Qwen3.8-27B with nested `text_config`, M-RoPE, and `mtp_num_layers = None`), and
     packed 3-D MoE models (such as Qwen4-35B-A3B `qwen4_moe` via `qwen4_exp` bridge
-    aliases, host-RAM offload of the frozen 38 GiB PLE n-gram table, and
-    `MultiLoRAGroupedExpertLinear` with `moe_permute_fusion = false` and aux loss
-    disabled) — with `MultiLoRA` (including `output_layer` when `unembed_lora = true`),
+    aliases, host-RAM offload of the frozen 38 GiB PLE n-gram table with async
+    `metrl-ple` pinned H2D prefetch overlapping Layer 0, and
+    `MultiLoRAGroupedExpertLinear` with `moe_permute_fusion = false` at wrap time and aux
+    loss disabled) — with `MultiLoRA` (including `output_layer` when `unembed_lora = true`),
     keeps FP32 master LoRA weights and AdamW moments per tenant in host memory swapped
     into an LRU pool of GPU slots (with double-buffered 64 MiB pinned H2D weight
-    staging, flat GPU gradient slabs, single-DMA pinned D2H up to 4 GiB / staged D2H
-    above 4 GiB, and flat global grad-norm clipping in `transfer.py`), accelerates
-    single-GPU (`tp=ep=1`) MoE layers via `single_slot.py` (single-active-slot
-    `MultiLoRA`, `TE grouped_tensor` MoE LoRA, hybrid `TE grouped_tensor` /
-    `torch._grouped_mm` packed frozen base, and `EP=1` identity `sort_chunks_by_idxs`
-    dispatcher bypass), disables PyTorch's uninitialized-buffer NaN fill while keeping
-    deterministic CUDA kernels, supports all six built-in losses, `lora_layers`, optional
-    variable-length THD microbatch packing (`pack_max_tokens`), and single-backbone
-    chunked unembedding backward with GPU microbatch gradient accumulation above
-    `score_chunk_size`, masks `linear_attn` `in_proj_b`/`in_proj_a` rows to zero before
-    CPU transfer, and exports/imports PEFT `AdapterWeights` with
+    staging, background H2D weight prefetch on a dedicated CUDA stream from
+    `metrl-optim` when `gpu_slots >= 2` and single-active-slot routing isolates slot
+    reads, flat GPU gradient slabs, paced 32 MiB `inflight = 1` async pinned D2H on a
+    dedicated CUDA stream and `metrl-d2h` thread up to 4 GiB / staged D2H above 4 GiB,
+    and flat global grad-norm clipping in `transfer.py`), accelerates
+    single-GPU (`tp=ep=1`) layers via `single_slot.py` (single-active-slot
+    `MultiLoRA` scaling on the rank-`r` intermediate, `TE grouped_tensor` MoE LoRA,
+    hybrid `TE grouped_tensor` / `torch._grouped_mm` packed frozen base, `EP=1` identity
+    `sort_chunks_by_idxs` dispatcher bypass with GPU-resident `tokens_per_expert`,
+    sync-free GDN THD `_resolve_cu_seqlens`, and `QSAIndexer` THD `max_seqlen_q` skip)
+    and post-wrap non-GEMM operator fusions via `fusions.py` (built-in Megatron/TE
+    `bias_activation_fusion`, `moe_router_fusion`, and single-slot post-wrap
+    `moe_permute_fusion` across per-layer configs, plus per-instance `@torch.compile`
+    with token-dim-only `mark_dynamic(0)` for Qwen4 HyperConnection `_inject`/stream mix
+    and GDN fused RMSNorm+sigmoid), disables PyTorch's
+    uninitialized-buffer NaN fill while keeping deterministic CUDA kernels, supports all
+    six built-in losses, `lora_layers`, optional variable-length THD microbatch packing
+    (`pack_max_tokens`, with host-precomputed `PackedSeqParams.seq_idx`), and sync-free
+    single-backbone chunked unembedding backward (host-side active-token masks, GPU FP64
+    loss accumulation, and batched scalar/logprobs readback) with GPU microbatch gradient
+    accumulation above `score_chunk_size`, masks `linear_attn` `in_proj_b`/`in_proj_a`
+    rows to zero before CPU transfer, and exports PEFT `AdapterWeights` in `bfloat16`
+    (accepting both `bfloat16` and `float32` on import) with
     GQA QKV interleaving (including `provider.attention_output_gate`), packed 3-D MoE
     expert tensors (`[num_experts, r, in]` / `[num_experts, out, r]`), and contiguous
     `linear_attn` fusion (Phase 1 is single-GPU `tp=pp=ep=1`).
@@ -358,7 +371,7 @@ worker → PyO3 → async Python engine → protobuf or JSON future result.
   against the subset of `lora_modules` selected by the upload's layer flags that the
   trainer serving its base reports at registration, each module's path, layer group, and
   input and output sizes, and answers 503, which the SDK retries, while no trainer serves
-  it. A file whose size cannot hold those modules' F32 `lora_A` and `lora_B` at the
+  it. A file whose size cannot hold those modules' homogeneous BF16 or F32 `lora_A` and `lora_B` at the
   upload's rank plus an 8-byte length prefix and a 2-byte to 16 MiB safetensors header
   is 400 before anything reads it, and the storage limit is checked again against
   existing live checkpoints. Finish then copies the file under the model
@@ -744,8 +757,12 @@ sampler's adapter cache, and returns the loaded `Base` for each configured base 
 plus `save_state` and `load_state` for training state in engine-specific tensors,
 `load_adapter`, which loads a saved or uploaded adapter as a model's weights, and
 `delete_model`, which drops a model's state once its session ends. They carry
-`model_id` and run blocking compute on the compute thread with
-`await compute.run(fn)`, one call at a time. Engines return tensors and adapter
+`model_id` and run blocking device compute on the compute thread with
+`await compute.run(fn)`, one call at a time; async samplers (SGLang) drive continuous
+batching on the event loop, and `MegatronTrainer` offloads CPU-only `optim_step` and
+CPU weight initialization, PEFT export, and checkpoint serialization onto dedicated
+single-thread executors so another tenant's GPU pass overlaps host work. Engines return
+tensors and adapter
 metadata only; the worker's Rust runtime encodes and stores them. Each call takes a
 `Context` first, whose `with ctx.span(name):` marks a phase of the call, such as loading
 an adapter or computing, as a span in the call's trace.

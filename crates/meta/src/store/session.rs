@@ -326,7 +326,7 @@ impl Store {
             .iter()
             .map(session_summary)
             .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = store::trim_page(&mut sessions, query.limit, |last| {
+        let next_cursor = store::trim_page(&mut sessions, query.limit).map(|last| {
             SessionCursor {
                 created_at: last.created_at,
                 session_id: last.session_id,

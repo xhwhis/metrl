@@ -1,6 +1,6 @@
 import math
 import struct
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
@@ -267,12 +267,9 @@ class Trainer:
         total = 0.0
         gspo_log_ratio_sum = 0.0
         gspo_clipped = 0
-        step = mx.value_and_grad(_objective)
         for example in examples:
             if backward:
-                value, logprobs, log_ratio, gradients = _backward_example(
-                    model, example, spec, step
-                )
+                value, logprobs, log_ratio, gradients = _backward_example(model, example, spec)
                 pending = gradients if pending is None else tree_map(mx.add, pending, gradients)
                 mx.eval(value, logprobs, log_ratio, pending)
             else:
@@ -376,6 +373,9 @@ def _objective(
     return value, logprobs, log_ratio
 
 
+_OBJECTIVE_AND_GRAD = mx.value_and_grad(_objective)
+
+
 def _forward_example(
     model: _Model, example: loss.Example, spec: loss.Loss
 ) -> tuple[mx.array, mx.array, mx.array]:
@@ -396,10 +396,6 @@ def _backward_example(
     model: _Model,
     example: loss.Example,
     spec: loss.Loss,
-    step: Callable[
-        [Weights, _Model, loss.Example, loss.Loss],
-        tuple[tuple[mx.array, mx.array, mx.array], Weights],
-    ],
 ) -> tuple[mx.array, mx.array, mx.array, Weights]:
     """Computes loss, target logprobs, GSPO log-ratio, and exact LoRA gradients
     with layer activation checkpointing; sequences longer than
@@ -409,7 +405,10 @@ def _backward_example(
     backbone = base.backbone
     if backbone is None or example.tokens.size <= SCORE_CHUNK_SIZE:
         with checkpointing(base.checkpointed):
-            (value, logprobs, log_ratio), gradients = step(model.weights, model, example, spec)
+            (value, logprobs, log_ratio), gradients = cast(
+                tuple[tuple[mx.array, mx.array, mx.array], Weights],
+                _OBJECTIVE_AND_GRAD(model.weights, model, example, spec),
+            )
             return value, logprobs, log_ratio, gradients
     return _backward_chunked(model, backbone, example, spec)
 

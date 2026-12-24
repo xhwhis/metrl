@@ -288,7 +288,7 @@ def _state_of(weights: AdapterWeights, rank: int, modules: tuple[str, ...]) -> b
     `weights`.
 
     Adapters saved by `_adapter` round-trip their exact 16-byte state; any
-    other valid float32 PEFT adapter of the right shapes derives a
+    other valid float32 or bfloat16 PEFT adapter of the right shapes derives a
     deterministic state from its tensors and alpha.
     """
     # The binding builds a new dict on every read.
@@ -301,18 +301,26 @@ def _state_of(weights: AdapterWeights, rank: int, modules: tuple[str, ...]) -> b
         raise ValueError("the adapter does not match the mock base, rank, and target layers")
     for name, shape in expected.items():
         tensor = tensors[name]
-        if tensor.dtype != "float32" or tensor.shape != shape:
+        if tensor.dtype not in ("float32", "bfloat16") or tensor.shape != shape:
             raise ValueError("the adapter does not match the mock base, rank, and target layers")
-    first = tensors[f"base_model.model.{modules[0]}.lora_A.weight"]
-    values = first.view().cast("f").tolist()[:16]
     state: bytes | None = None
-    if all(v.is_integer() and 0 <= v < 256 for v in values):
-        candidate = bytes(int(v) for v in values)
-        saved = _adapter(_Model(base_model="", rank=rank, modules=modules, state=candidate)).tensors
-        if all(bytes(tensors[name].view()) == bytes(saved[name].view()) for name in expected):
-            state = candidate
+    if all(tensors[name].dtype == "float32" for name in expected):
+        first = tensors[f"base_model.model.{modules[0]}.lora_A.weight"]
+        values = first.view().cast("f").tolist()[:16]
+        if all(v.is_integer() and 0 <= v < 256 for v in values):
+            candidate = bytes(int(v) for v in values)
+            saved = _adapter(
+                _Model(base_model="", rank=rank, modules=modules, state=candidate)
+            ).tensors
+            if all(bytes(tensors[name].view()) == bytes(saved[name].view()) for name in expected):
+                state = candidate
     if state is None:
-        state = _digest(*(bytes(tensors[name].view()) for name in sorted(expected)))
+        state = _digest(
+            *(
+                f"{name}:{tensors[name].dtype}".encode() + bytes(tensors[name].view())
+                for name in sorted(expected)
+            )
+        )
     # A real engine scales the update by alpha / rank, so the same tensors
     # under another alpha are other weights.
     if weights.alpha != _ALPHA:

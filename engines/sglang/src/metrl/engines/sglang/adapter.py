@@ -15,9 +15,8 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from typing import Protocol
 
-import numpy as np
 import torch
-from metrl.worker import Adapter, AdapterWeights, ComputeThread
+from metrl.worker import Adapter, AdapterWeights, ComputeThread, TensorData
 
 _LOG = logging.getLogger(__name__)
 
@@ -206,6 +205,18 @@ def _consume_task_exception(task: asyncio.Task[None]) -> None:
         task.exception()
 
 
+def _read_adapter_tensor(name: str, tensor: TensorData) -> torch.Tensor:
+    if tensor.dtype == "bfloat16":
+        out = torch.empty(tensor.shape, dtype=torch.bfloat16)
+        tensor.copy_into(memoryview(out.view(torch.int16).numpy()))
+        return out
+    if tensor.dtype == "float32":
+        out = torch.empty(tensor.shape, dtype=torch.float32)
+        tensor.copy_into(memoryview(out.numpy()))
+        return out
+    raise ValueError(f"adapter tensor {name} must be bfloat16 or float32, not {tensor.dtype}")
+
+
 def _serialize_for_sglang(
     engine: SglangLoraBackend,
     weights: AdapterWeights,
@@ -214,16 +225,9 @@ def _serialize_for_sglang(
     """Converts Metrl `AdapterWeights` into owned PyTorch CPU tensors and
     serializes them for SGLang's IPC loader on `ComputeThread`."""
     raw_tensors = weights.tensors
-    fp32: dict[str, torch.Tensor] = {}
-    for name, tensor in raw_tensors.items():
-        if tensor.dtype != "float32":
-            raise ValueError(f"adapter tensor {name} must be float32, not {tensor.dtype}")
-        view = np.frombuffer(tensor.view(), dtype=np.float32).reshape(tensor.shape)
-        fp32[name] = torch.from_numpy(view.copy())
-
     tensors: dict[str, torch.Tensor] = {}
     consumed: set[str] = set()
-    for name, tensor in fp32.items():
+    for name, raw_tensor in raw_tensors.items():
         if name in consumed:
             continue
         if ".linear_attn.in_proj_qkv.lora_" in name:
@@ -232,13 +236,15 @@ def _serialize_for_sglang(
             qkv_b_k = f"{prefix}.linear_attn.in_proj_qkv.lora_B.weight"
             z_a_k = f"{prefix}.linear_attn.in_proj_z.lora_A.weight"
             z_b_k = f"{prefix}.linear_attn.in_proj_z.lora_B.weight"
-            if not all(k in fp32 for k in (qkv_a_k, qkv_b_k, z_a_k, z_b_k)):
+            if not all(k in raw_tensors for k in (qkv_a_k, qkv_b_k, z_a_k, z_b_k)):
                 raise ValueError(
                     f"{prefix}.linear_attn requires both in_proj_qkv and in_proj_z "
                     "LoRA tensors for SGLang"
                 )
-            qkv_a, qkv_b = fp32[qkv_a_k], fp32[qkv_b_k]
-            z_a, z_b = fp32[z_a_k], fp32[z_b_k]
+            qkv_a = _read_adapter_tensor(qkv_a_k, raw_tensors[qkv_a_k])
+            qkv_b = _read_adapter_tensor(qkv_b_k, raw_tensors[qkv_b_k])
+            z_a = _read_adapter_tensor(z_a_k, raw_tensors[z_a_k])
+            z_b = _read_adapter_tensor(z_b_k, raw_tensors[z_b_k])
             if qkv_a.shape != z_a.shape:
                 raise ValueError(
                     f"{prefix}.linear_attn: in_proj_qkv lora_A shape {tuple(qkv_a.shape)} "
@@ -249,7 +255,10 @@ def _serialize_for_sglang(
                     f"{prefix}.linear_attn: in_proj_qkv lora_B shape {tuple(qkv_b.shape)} "
                     f"and in_proj_z lora_B shape {tuple(z_b.shape)} must be 2D with matching rank"
                 )
-            if not torch.allclose(qkv_a, z_a, atol=1e-5, rtol=1e-4):
+            same_a = (qkv_a.dtype is z_a.dtype and torch.equal(qkv_a, z_a)) or torch.allclose(
+                qkv_a.to(torch.float32), z_a.to(torch.float32), atol=1e-5, rtol=1e-4
+            )
+            if not same_a:
                 raise ValueError(
                     f"{prefix}.linear_attn: in_proj_qkv and in_proj_z have distinct lora_A "
                     "matrices, which cannot fuse into SGLang in_proj_qkvz"
@@ -262,13 +271,12 @@ def _serialize_for_sglang(
             continue
         if ".linear_attn.in_proj_z.lora_" in name:
             prefix = name.split(".linear_attn.in_proj_z.lora_", 1)[0]
-            if f"{prefix}.linear_attn.in_proj_qkv.lora_A.weight" not in fp32:
+            if f"{prefix}.linear_attn.in_proj_qkv.lora_A.weight" not in raw_tensors:
                 raise ValueError(
                     f"{prefix}.linear_attn: in_proj_z without matching in_proj_qkv is unsupported"
                 )
             continue
-        tensors[name] = tensor.to(dtype=dtype)
-    del fp32
+        tensors[name] = _read_adapter_tensor(name, raw_tensor).to(dtype=dtype)
 
     target_modules: list[str] = []
     for mod in weights.target_modules:

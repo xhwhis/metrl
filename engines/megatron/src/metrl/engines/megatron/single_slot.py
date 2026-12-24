@@ -24,15 +24,23 @@ kernel launches per step with bit-exact parity:
 
 Finally, MCore's `MoEAlltoAllTokenDispatcher` gates `sort_chunks_by_idxs` only
 on `num_local_experts > 1`, running an identity `[0..E-1]` split+cat round trip
-in forward and backward even when `ep_size == tp_size == 1`. Binding per-instance
-pass-through `dispatch_postprocess`/`combine_preprocess` methods when all
-identity invariants hold removes that redundant copy while preserving the DtoH
-synchronization points expected by downstream `TEGroupedMLP`.
+in forward and backward even when `ep_size == tp_size == 1`, and copies
+`tokens_per_expert` GPU→CPU only for `TEGroupedMLP` and our hook to copy it
+back. When `ep_size == tp_size == 1`, `moe_expert_capacity_factor` is unset,
+and both `linear_fc1` and `linear_fc2` are packed bias-free GPU-offset experts,
+we also keep `tokens_per_expert` resident on GPU (skipping `_maybe_dtoh_and_synchronize`
+and `TEGroupedMLP.forward`'s `.tolist()`). For THD packs, we further install
+per-instance sync-free GDN `_resolve_cu_seqlens` checks (backed by host-validated
+`SingleSlotRoute.thd_context`) and a `QwenSparseSelfAttention._can_skip_indexer`
+check bounded by host `packed_seq_params.max_seqlen_q` so packed short documents
+never waste `QSAIndexer` runs or per-layer stream syncs.
 """
 
+import contextlib
+import inspect
 import logging
 import types
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -332,6 +340,36 @@ class _ExpertsModule(Protocol):
     ) -> _RemovableHandle: ...
 
 
+class _TEGroupedMLP(Protocol):
+    config: object
+    linear_fc1: object
+    linear_fc2: object
+    forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
+
+    def _unfused_forward(
+        self,
+        permuted_local_hidden_states: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        permuted_probs: torch.Tensor | None,
+    ) -> torch.Tensor: ...
+
+
+class _GdnModule(Protocol):
+    _resolve_cu_seqlens: Callable[..., torch.Tensor]
+
+
+class _QsaIndexer(Protocol):
+    block_topk: int
+    compress_ratio: int
+
+
+class _QsaAttention(Protocol):
+    config: object
+    indexer: _QsaIndexer
+    _can_skip_indexer: Callable[[torch.Tensor], bool]
+    forward: Callable[..., object]
+
+
 class _IdentityDispatcher(Protocol):
     ep_size: int
     tp_size: int
@@ -348,10 +386,7 @@ class _IdentityDispatcher(Protocol):
         tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
     ]
     combine_preprocess: Callable[[torch.Tensor], torch.Tensor]
-
-    def _maybe_dtoh_and_synchronize(
-        self, point: str, tokens_per_expert: torch.Tensor | None = None
-    ) -> torch.Tensor: ...
+    _maybe_dtoh_and_synchronize: Callable[[str, torch.Tensor | None], torch.Tensor | None]
 
 
 @dataclass(slots=True)
@@ -364,6 +399,9 @@ class SingleSlotRoute:
     aligned_rank: int = 0
     scale: float = 0.0
     enabled: frozenset[str] = frozenset()
+    thd_cu_seqlens: torch.Tensor | None = None
+    thd_total_tokens: int | None = None
+    gpu_splits_moe_layers: frozenset[int] = frozenset()
 
     def set_active(
         self,
@@ -386,6 +424,23 @@ class SingleSlotRoute:
     def clear(self) -> None:
         self.active = False
         self.enabled = frozenset()
+
+    @contextlib.contextmanager
+    def thd_context(
+        self, cu_seqlens: torch.Tensor, total_tokens: int
+    ) -> Generator[None, None, None]:
+        """Publishes host-validated THD `(cu_seqlens, total_tokens)` for the
+        duration of one packed `GPTModel` call so GDN `_resolve_cu_seqlens`
+        skips per-layer GPU `.item()` syncs without weakening validation."""
+        prev_cu = self.thd_cu_seqlens
+        prev_total = self.thd_total_tokens
+        self.thd_cu_seqlens = cu_seqlens
+        self.thd_total_tokens = total_tokens
+        try:
+            yield
+        finally:
+            self.thd_cu_seqlens = prev_cu
+            self.thd_total_tokens = prev_total
 
 
 @dataclass(slots=True)
@@ -410,8 +465,21 @@ def install_single_slot_fast_path(
         MultiLoRAGroupedExpertLinear,
         MultiLoRALinear,
     )
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
     from megatron.core.transformer.moe.moe_layer import BaseMoELayer
     from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+
+    gdn_base_cls: type[object] | None = None
+    with contextlib.suppress(ImportError):
+        from megatron.core.ssm.gated_delta_net.common import _GDNBase
+
+        gdn_base_cls = _GDNBase
+
+    qsa_attn_cls: type[object] | None = None
+    with contextlib.suppress(ImportError):
+        from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import QwenSparseSelfAttention
+
+        qsa_attn_cls = QwenSparseSelfAttention
 
     route = SingleSlotRoute()
     te_ops = _load_te_grouped_ops(device)
@@ -425,14 +493,28 @@ def install_single_slot_fast_path(
     packed_bases: dict[int, torch.Tensor] = {}
     grouped_bases: dict[int, object] = {}
     bypassed_dispatchers = 0
+    gpu_splits_layers = 0
+    gpu_splits_moe_ids: set[int] = set()
+    bypassed_gdn = 0
+    patched_qsa = 0
     for chunk in chunks:
         for module in chunk.modules():
+            if gdn_base_cls is not None and isinstance(module, gdn_base_cls):
+                if _maybe_bypass_gdn_cu_seqlens(module, route):
+                    bypassed_gdn += 1
+                continue
+            if qsa_attn_cls is not None and isinstance(module, qsa_attn_cls):
+                if _maybe_patch_qsa_thd_skip(module):
+                    patched_qsa += 1
+                continue
             if not isinstance(module, BaseMoELayer):
                 continue
-            if _maybe_bypass_identity_dispatcher(module, MoEAlltoAllTokenDispatcher):
-                bypassed_dispatchers += 1
             experts_obj = getattr(module, "experts", None)
             if not isinstance(experts_obj, torch.nn.Module):
+                if _maybe_bypass_identity_dispatcher(
+                    module, MoEAlltoAllTokenDispatcher, gpu_tokens_per_expert=False
+                )[0]:
+                    bypassed_dispatchers += 1
                 continue
             expert_layers = [
                 m
@@ -440,6 +522,10 @@ def install_single_slot_fast_path(
                 if isinstance(m, MultiLoRAGroupedExpertLinear) and id(m) in module_names
             ]
             if not expert_layers:
+                if _maybe_bypass_identity_dispatcher(
+                    module, MoEAlltoAllTokenDispatcher, gpu_tokens_per_expert=False
+                )[0]:
+                    bypassed_dispatchers += 1
                 continue
             experts = cast(_ExpertsModule, experts_obj)
             old_handle = getattr(experts_obj, "_multi_lora_slot_routing_handle", None)
@@ -448,11 +534,13 @@ def install_single_slot_fast_path(
             layer_state = _MoELayerState()
             layer_names = frozenset(module_names[id(layer)] for layer in expert_layers)
             has_packed_base = False
+            packed_layer_ids: set[int] = set()
             for layer in expert_layers:
                 moe_states[id(layer)] = layer_state
                 packed = _pack_frozen_grouped_base(layer)
                 if packed is not None:
                     packed_bases[id(layer)] = packed
+                    packed_layer_ids.add(id(layer))
                     if te_ops is not None:
                         grouped_bases[id(layer)] = _make_grouped_weight(te_ops, packed)
                     has_packed_base = True
@@ -464,6 +552,20 @@ def install_single_slot_fast_path(
                     always_compute_offsets=has_packed_base,
                 )
             )
+            can_gpu_splits = _can_use_gpu_splits_experts(
+                experts_obj, TEGroupedMLP, packed_layer_ids
+            )
+            bypassed, gpu_splits = _maybe_bypass_identity_dispatcher(
+                module,
+                MoEAlltoAllTokenDispatcher,
+                gpu_tokens_per_expert=can_gpu_splits,
+            )
+            if bypassed:
+                bypassed_dispatchers += 1
+            if gpu_splits:
+                _patch_gpu_splits_experts(cast(_TEGroupedMLP, experts_obj))
+                gpu_splits_layers += 1
+                gpu_splits_moe_ids.add(id(module))
 
     if packed_bases:
         _LOG.info(
@@ -474,9 +576,15 @@ def install_single_slot_fast_path(
         torch.cuda.empty_cache()
     if bypassed_dispatchers:
         _LOG.info(
-            "bypassed identity sort_chunks_by_idxs on %d EP=1 MoE dispatchers",
+            "bypassed identity sort_chunks_by_idxs on %d EP=1 MoE dispatchers "
+            "(gpu_tokens_per_expert=%d)",
             bypassed_dispatchers,
+            gpu_splits_layers,
         )
+    if bypassed_gdn:
+        _LOG.info("installed sync-free THD cu_seqlens check on %d GDN layer(s)", bypassed_gdn)
+    if patched_qsa:
+        _LOG.info("installed THD max_seqlen_q indexer skip on %d QSA layer(s)", patched_qsa)
 
     for name, info in wrappers.items():
         wrapper = getattr(info, "module", None)
@@ -502,19 +610,181 @@ def install_single_slot_fast_path(
                 _make_dense_forward(name, route), wrapper
             )
 
+    route.gpu_splits_moe_layers = frozenset(gpu_splits_moe_ids)
     return route
+
+
+def _maybe_bypass_gdn_cu_seqlens(module: torch.nn.Module, route: SingleSlotRoute) -> bool:
+    """Replaces `_GDNBase._resolve_cu_seqlens` per instance to skip GPU `.item()`
+    and modulo syncs when `cp_size == 1` and `route.thd_context` already
+    validated the exact `cu_seqlens` tensor and total token count on host."""
+    if not hasattr(module, "_resolve_cu_seqlens"):
+        return False
+    gdn = cast(_GdnModule, module)
+    orig_resolve = gdn._resolve_cu_seqlens
+
+    def _resolve_cu_seqlens(
+        _self: object,
+        cu_seqlens_padded: torch.Tensor | None,
+        cu_seqlens_actual: torch.Tensor | None,
+        total_seq_len: int,
+        name: str,
+        cp_size: int = 1,
+    ) -> torch.Tensor:
+        cu_seqlens = cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens_actual
+        if (
+            cp_size == 1
+            and cu_seqlens is not None
+            and route.thd_cu_seqlens is cu_seqlens
+            and route.thd_total_tokens == total_seq_len
+        ):
+            return cu_seqlens
+        return orig_resolve(
+            cu_seqlens_padded, cu_seqlens_actual, total_seq_len, name, cp_size=cp_size
+        )
+
+    gdn._resolve_cu_seqlens = types.MethodType(_resolve_cu_seqlens, gdn)
+    return True
+
+
+def _maybe_patch_qsa_thd_skip(module: torch.nn.Module) -> bool:
+    """Teaches `QwenSparseSelfAttention._can_skip_indexer` to bound each THD
+    document by host `packed_seq_params.max_seqlen_q` instead of the packed
+    total `hidden_states.shape[0]`, avoiding wasted `QSAIndexer` runs and
+    per-layer GPU syncs when every packed document fits in `block_topk`."""
+    if not (
+        hasattr(module, "_can_skip_indexer")
+        and hasattr(module, "indexer")
+        and hasattr(module, "config")
+    ):
+        return False
+    qsa = cast(_QsaAttention, module)
+    if bool(getattr(qsa.config, "qsa_force_sparse", False)) or bool(
+        getattr(qsa.config, "sequence_parallel", False)
+    ):
+        return False
+    indexer = qsa.indexer
+    if not (
+        isinstance(getattr(indexer, "block_topk", None), int)
+        and isinstance(getattr(indexer, "compress_ratio", None), int)
+    ):
+        return False
+    orig_can_skip = qsa._can_skip_indexer
+    orig_forward = qsa.forward
+    active_thd_max: list[int | None] = [None]
+    packed_idx: int | None = None
+    with contextlib.suppress(TypeError, ValueError):
+        for idx, param in enumerate(inspect.signature(orig_forward).parameters.values()):
+            if param.name == "packed_seq_params":
+                if param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    packed_idx = idx
+                break
+
+    def _can_skip_indexer(_self: object, hidden_states: torch.Tensor) -> bool:
+        max_doc = active_thd_max[0]
+        if (
+            max_doc is not None
+            and not bool(getattr(qsa.config, "qsa_force_sparse", False))
+            and not bool(getattr(qsa.config, "sequence_parallel", False))
+        ):
+            limit = indexer.block_topk * indexer.compress_ratio + indexer.compress_ratio - 1
+            return 0 < max_doc <= limit
+        return orig_can_skip(hidden_states)
+
+    def _forward(_self: object, *args: object, **kwargs: object) -> object:
+        packed = kwargs.get("packed_seq_params")
+        if packed is None and packed_idx is not None and len(args) > packed_idx:
+            packed = args[packed_idx]
+        max_seqlen = getattr(packed, "max_seqlen_q", None) if packed is not None else None
+        if (
+            packed is not None
+            and getattr(packed, "qkv_format", None) == "thd"
+            and isinstance(max_seqlen, int)
+            and getattr(packed, "cu_seqlens_q_padded", None) is None
+        ):
+            active_thd_max[0] = max_seqlen
+        else:
+            active_thd_max[0] = None
+        try:
+            return orig_forward(*args, **kwargs)
+        finally:
+            active_thd_max[0] = None
+
+    qsa._can_skip_indexer = types.MethodType(_can_skip_indexer, qsa)
+    qsa.forward = types.MethodType(_forward, qsa)
+    return True
+
+
+def _can_use_gpu_splits_experts(
+    experts_obj: torch.nn.Module,
+    te_grouped_mlp_cls: type[object],
+    packed_layer_ids: set[int],
+) -> bool:
+    """Returns True when `experts_obj` is a bias-free unfused `TEGroupedMLP`
+    whose `linear_fc1` and `linear_fc2` both use packed GPU-offset execution
+    and never read host `tokens_per_expert`."""
+    if not isinstance(experts_obj, te_grouped_mlp_cls):
+        return False
+    fc1 = getattr(experts_obj, "linear_fc1", None)
+    fc2 = getattr(experts_obj, "linear_fc2", None)
+    if id(fc1) not in packed_layer_ids or id(fc2) not in packed_layer_ids:
+        return False
+    cfg = getattr(experts_obj, "config", None)
+    return (
+        cfg is not None
+        and not bool(getattr(experts_obj, "_with_fused_impl", False))
+        and not bool(getattr(experts_obj, "_use_grouped_tensor", False))
+        and not bool(getattr(cfg, "fp8", None))
+        and not bool(getattr(cfg, "fp4", None))
+        and not bool(getattr(cfg, "moe_paged_stash", False))
+        and hasattr(experts_obj, "_unfused_forward")
+    )
+
+
+def _patch_gpu_splits_experts(experts: _TEGroupedMLP) -> None:
+    """Bypasses `TEGroupedMLP.forward`'s host `tokens_per_expert.tolist()` sync
+    when both `linear_fc1` and `linear_fc2` consume GPU offsets directly."""
+
+    def forward(
+        self: _TEGroupedMLP,
+        permuted_local_hidden_states: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        permuted_probs: torch.Tensor | None,
+        output_buffer: torch.Tensor | None = None,
+        grad_input_buffer: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert output_buffer is None and grad_input_buffer is None, (
+            "output_buffer/grad_input_buffer require the TE op-fuser (fused) path"
+        )
+        probs = None if permuted_probs is None else permuted_probs.unsqueeze(-1)
+        output = self._unfused_forward(permuted_local_hidden_states, tokens_per_expert, probs)
+        return output, None
+
+    experts.forward = types.MethodType(forward, experts)
 
 
 def _maybe_bypass_identity_dispatcher(
     moe_layer: torch.nn.Module,
     dispatcher_cls: type[object],
-) -> bool:
+    *,
+    gpu_tokens_per_expert: bool,
+) -> tuple[bool, bool]:
     """Replaces `dispatch_postprocess` and `combine_preprocess` on a single
     `MoEAlltoAllTokenDispatcher` instance when `ep_size == tp_size == 1` makes
-    both `sort_chunks_by_idxs` calls exact identity permutations."""
+    both `sort_chunks_by_idxs` calls exact identity permutations.
+
+    When `gpu_tokens_per_expert` is True and `moe_expert_capacity_factor` is
+    unset (so `num_out_tokens` stays a Python `int`), also makes
+    `_maybe_dtoh_and_synchronize` a pass-through so `tokens_per_expert` stays
+    on GPU with zero `s100` DtoH copies or `d2h_event.synchronize()` stalls.
+    Returns `(bypassed_identity, kept_tokens_per_expert_on_gpu)`.
+    """
     disp_obj = getattr(moe_layer, "token_dispatcher", None)
     if not isinstance(disp_obj, dispatcher_cls):
-        return False
+        return False, False
     disp = cast(_IdentityDispatcher, disp_obj)
     if (
         disp.ep_size != 1
@@ -526,7 +796,7 @@ def _maybe_bypass_identity_dispatcher(
         or bool(getattr(disp.config, "moe_router_padding_for_quantization", False))
         or not hasattr(disp_obj, "_maybe_dtoh_and_synchronize")
     ):
-        return False
+        return False, False
     identity = torch.arange(disp.num_experts)
     sort_idx = getattr(disp_obj, "sort_input_by_local_experts", None)
     restore_idx = getattr(disp_obj, "restore_output_by_local_experts", None)
@@ -536,28 +806,61 @@ def _maybe_bypass_identity_dispatcher(
         or not torch.equal(sort_idx.cpu(), identity)
         or not torch.equal(restore_idx.cpu(), identity)
     ):
-        return False
+        return False, False
 
-    def dispatch_postprocess(
-        self: _IdentityDispatcher,
-        global_input_tokens: torch.Tensor,
-        global_probs: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        self.tokens_per_expert = self._maybe_dtoh_and_synchronize(
-            "before_permutation_2", self.tokens_per_expert
-        )
-        tokens_per_expert = self._maybe_dtoh_and_synchronize(
-            "before_finish", self.tokens_per_expert
-        )
-        self.tokens_per_expert = None
-        return global_input_tokens, tokens_per_expert, global_probs
+    keep_on_gpu = (
+        gpu_tokens_per_expert and getattr(disp.config, "moe_expert_capacity_factor", None) is None
+    )
+
+    if keep_on_gpu:
+
+        def _noop_dtoh(
+            _self: _IdentityDispatcher,
+            _point: str,
+            tokens_per_expert: torch.Tensor | None = None,
+        ) -> torch.Tensor | None:
+            return tokens_per_expert
+
+        def dispatch_postprocess_gpu(
+            self: _IdentityDispatcher,
+            global_input_tokens: torch.Tensor,
+            global_probs: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            tokens_per_expert = self.tokens_per_expert
+            self.tokens_per_expert = None
+            assert tokens_per_expert is not None, (
+                "dispatch_preprocess must populate tokens_per_expert before dispatch_postprocess"
+            )
+            return global_input_tokens, tokens_per_expert, global_probs
+
+        disp._maybe_dtoh_and_synchronize = types.MethodType(_noop_dtoh, disp)
+        disp.dispatch_postprocess = types.MethodType(dispatch_postprocess_gpu, disp)
+    else:
+
+        def dispatch_postprocess(
+            self: _IdentityDispatcher,
+            global_input_tokens: torch.Tensor,
+            global_probs: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            self.tokens_per_expert = self._maybe_dtoh_and_synchronize(
+                "before_permutation_2", self.tokens_per_expert
+            )
+            tokens_per_expert = self._maybe_dtoh_and_synchronize(
+                "before_finish", self.tokens_per_expert
+            )
+            self.tokens_per_expert = None
+            assert tokens_per_expert is not None, (
+                "dispatch_preprocess must populate tokens_per_expert before dispatch_postprocess"
+            )
+            return global_input_tokens, tokens_per_expert, global_probs
+
+        disp.dispatch_postprocess = types.MethodType(dispatch_postprocess, disp)
 
     def combine_preprocess(self: _IdentityDispatcher, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states
 
-    disp.dispatch_postprocess = types.MethodType(dispatch_postprocess, disp)
     disp.combine_preprocess = types.MethodType(combine_preprocess, disp)
-    return True
+    return True, keep_on_gpu
 
 
 def _pack_frozen_grouped_base(wrapper: torch.nn.Module) -> torch.Tensor | None:
@@ -643,7 +946,13 @@ def _make_moe_pre_hook(
         hidden_states = cast(torch.Tensor, args[0])
         tokens_per_expert = args[1]
         if isinstance(tokens_per_expert, torch.Tensor):
-            split_sizes = tokens_per_expert.to(device=hidden_states.device, dtype=torch.int64)
+            if (
+                tokens_per_expert.device == hidden_states.device
+                and tokens_per_expert.dtype is torch.int64
+            ):
+                split_sizes = tokens_per_expert
+            else:
+                split_sizes = tokens_per_expert.to(device=hidden_states.device, dtype=torch.int64)
         else:
             split_sizes = torch.tensor(
                 list(cast(Sequence[int], tokens_per_expert)),
@@ -680,8 +989,10 @@ def _make_dense_forward(
         if x_flat.dtype is not a_w.dtype:
             x_flat = x_flat.to(dtype=a_w.dtype)
         mid = F.linear(x_flat, a_w)
+        if route.scale != 1.0:
+            mid = mid * route.scale
         out = F.linear(mid, b_w)
-        return linear_output + (out * route.scale).reshape(linear_output.shape), bias
+        return linear_output + out.reshape(linear_output.shape), bias
 
     return forward
 
@@ -801,13 +1112,17 @@ def _make_moe_forward(
                 torch.Tensor,
                 _TrainableTEGroupedMM.apply(x_flat, a_w, split_sizes, in_offs, r_offs, te_ops),
             )
+            if route.scale != 1.0:
+                mid = mid * route.scale
             out = cast(
                 torch.Tensor,
                 _TrainableTEGroupedMM.apply(mid, b_w, split_sizes, r_offs, out_offs, te_ops),
             )
         else:
             mid = torch._grouped_mm(x_flat, a_w.transpose(-2, -1), offs=offsets_i32)
+            if route.scale != 1.0:
+                mid = mid * route.scale
             out = torch._grouped_mm(mid, b_w.transpose(-2, -1), offs=offsets_i32)
-        return linear_output + (out * route.scale).reshape(linear_output.shape), bias
+        return linear_output + out.reshape(linear_output.shape), bias
 
     return forward

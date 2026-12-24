@@ -283,19 +283,14 @@ pub(super) async fn read_snapshot(
         .change_context(MetaError::QUERY)
 }
 
-/// Trims a `limit + 1` keyset query result down to `limit` items and produces
-/// the next-page cursor when more rows exist.
-pub(super) fn trim_page<T, C>(
-    rows: &mut Vec<T>, limit: u32, cursor: impl FnOnce(&T) -> C,
-) -> Option<C> {
+/// Trims a `limit + 1` keyset query result down to `limit` items and returns
+/// the last item of the trimmed page when more rows exist.
+pub(super) fn trim_page<T>(rows: &mut Vec<T>, limit: u32) -> Option<&T> {
     if rows.len() <= limit as usize {
         return None;
     }
     rows.truncate(limit as usize);
-    let last = rows
-        .last()
-        .expect("rows exceeded limit so truncated page is non-empty");
-    Some(cursor(last))
+    rows.last()
 }
 
 #[cfg(test)]

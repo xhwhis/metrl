@@ -1,6 +1,11 @@
 # Hawk links against compiler internals and only runs on this exact toolchain.
 hawk_toolchain := "1.100.0"
 
+# `time-in-test` is ignored: Rust unit tests already inject `std::time::Instant`
+# (whose only constructor is `Instant::now()`), and Python tests drive real
+# multi-process clusters, timeouts, and benchmarks.
+deslop_flags := "--all-features --ignore time-in-test --allow .deslop-please.allow"
+
 default:
     @just --list
 
@@ -58,7 +63,7 @@ lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo +{{hawk_toolchain}} hawk check -D warnings --exclude-crate metrl_proto
-    deslop-please --all-features --allow .deslop-please.allow
+    deslop-please {{deslop_flags}}
     uv run --no-sync ruff check .
     uv run --no-sync ruff format --check .
     uv run --no-sync ty check

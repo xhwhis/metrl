@@ -318,7 +318,7 @@ pub(crate) fn encode(output: ForwardBackwardOutput) -> Result<Bytes, Report<Work
         .loss_fn_outputs
         .chunk_by(|left, right| same_layout(&names, left, right))
         .map(|chunk| array_record(&names, chunk))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let encoded = tinker_public::ForwardBackwardOutput {
         loss_fn_output_type: OUTPUT_TYPE.to_owned(),
         loss_fn_outputs: records,
@@ -342,7 +342,7 @@ fn same_layout(
 
 fn array_record(
     names: &[String], chunk: &[BTreeMap<String, Tensor>],
-) -> tinker_public::ArrayRecord {
+) -> Result<tinker_public::ArrayRecord, Report<WorkerError>> {
     let fields = names
         .iter()
         .map(|name| {
@@ -353,6 +353,15 @@ fn array_record(
                 *offset += tensor.data().len() as i64;
                 Some(*offset)
             });
+            let dtype = match first.dtype() {
+                DType::Float32 => tinker_public::DType::DtypeFloat32,
+                DType::Int64 => tinker_public::DType::DtypeInt64,
+                DType::BFloat16 => {
+                    return Err(Report::new(WorkerError::failed()).attach(format!(
+                        "engine output cannot batch: field {name} uses unsupported dtype bfloat16"
+                    )));
+                }
+            };
             let batched = tinker_public::BatchedTensor {
                 data: tensors
                     .iter()
@@ -363,20 +372,17 @@ fn array_record(
                     .chain(offsets)
                     .flat_map(i64::to_le_bytes)
                     .collect(),
-                dtype: match first.dtype() {
-                    DType::Float32 => tinker_public::DType::DtypeFloat32,
-                    DType::Int64 => tinker_public::DType::DtypeInt64,
-                } as i32,
+                dtype: dtype as i32,
                 trailing_shape: trailing.iter().map(|dim| *dim as i64).collect(),
             };
-            (name.clone(), batched)
+            Ok((name.clone(), batched))
         })
-        .collect();
-    tinker_public::ArrayRecord {
+        .collect::<Result<_, _>>()?;
+    Ok(tinker_public::ArrayRecord {
         type_tag: OUTPUT_TYPE.to_owned(),
         fields,
         num_datums: chunk.len() as i64,
-    }
+    })
 }
 
 #[cfg(test)]

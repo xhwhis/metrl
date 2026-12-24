@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 import tinker
 from conftest import (
@@ -28,6 +29,7 @@ from conftest import (
     start_upload,
     wait_for,
 )
+from metrl.worker import TensorData
 from tinker.types import external_weights_upload as upload_types
 from training import ADAM, create, datum, forward_backward, outcome, result, run, submit
 
@@ -843,23 +845,27 @@ def renamed(file: bytes, old: str, new: str) -> bytes:
 
 
 def mock_adapter(
-    rank: int, modules: tuple[str, ...] = ("mock_attn", "mock_mlp", "mock_unembed")
+    rank: int,
+    modules: tuple[str, ...] = ("mock_attn", "mock_mlp", "mock_unembed"),
+    *,
+    dtype: str = "F32",
 ) -> bytes:
     """A safetensors file of zero tensors laid out as a mock base adapter of
     `rank` for `modules`: `lora_A` of shape (rank, 16) and `lora_B` of shape
     (16, rank) per module."""
-    size = 4 * 16 * rank
+    elem_bytes = {"F32": 4, "BF16": 2, "F16": 2}[dtype]
+    size = elem_bytes * 16 * rank
     header: dict[str, dict[str, object]] = {}
     offset = 0
     for mod in modules:
         header[f"base_model.model.{mod}.lora_A.weight"] = {
-            "dtype": "F32",
+            "dtype": dtype,
             "shape": [rank, 16],
             "data_offsets": [offset, offset + size],
         }
         offset += size
         header[f"base_model.model.{mod}.lora_B.weight"] = {
-            "dtype": "F32",
+            "dtype": dtype,
             "shape": [16, rank],
             "data_offsets": [offset, offset + size],
         }
@@ -944,6 +950,35 @@ def test_external_weights_export_download_and_upload(cluster: Cluster, tmp_path:
         with pytest.raises(tinker.BadRequestError):
             await alpha.create_training_client_from_state_with_optimizer(exported.path)
 
+        # Homogeneous BF16 adapters upload and load into a trainer cleanly.
+        bf16_bytes = mock_adapter(8, dtype="BF16")
+        bf16_resp = (await asyncio.to_thread(upload, client, bf16_bytes)).raise_for_status()
+        uploaded_bf16 = upload_types.ExternalWeightsUploadFinishResponse.model_validate(
+            bf16_resp.json()
+        ).tinker_path
+        bf16_loaded = await alpha.create_training_client_from_state(uploaded_bf16)
+        bf16_scores = await scored(bf16_loaded)
+        assert bf16_scores != expected, "BF16 zero adapter must differ from trained adapter"
+        bf16_again = await alpha.create_training_client_from_state(uploaded_bf16)
+        assert await scored(bf16_again) == bf16_scores, "BF16 load must be deterministic"
+
+        # Mixed F32 + BF16 adapter must be rejected even though every tensor is
+        # an allowed dtype individually.
+        mixed_header: dict[str, dict[str, object]] = {}
+        mixed_offset = 0
+        for idx, mod in enumerate(("mock_attn", "mock_mlp", "mock_unembed")):
+            dt = "BF16" if idx == 0 else "F32"
+            sz = (2 if dt == "BF16" else 4) * 16 * 8
+            for suffix, shape in (("lora_A", [8, 16]), ("lora_B", [16, 8])):
+                mixed_header[f"base_model.model.{mod}.{suffix}.weight"] = {
+                    "dtype": dt,
+                    "shape": shape,
+                    "data_offsets": [mixed_offset, mixed_offset + sz],
+                }
+                mixed_offset += sz
+        mixed_raw = json.dumps(mixed_header).encode()
+        mixed_adapter = len(mixed_raw).to_bytes(8, "little") + mixed_raw + bytes(mixed_offset)
+
         for invalid, rank in (
             (None, 8),
             # A header length of 0, which the object store cannot read a range of.
@@ -952,6 +987,8 @@ def test_external_weights_export_download_and_upload(cluster: Cluster, tmp_path:
             (adapter, 4),
             # As large as the base's adapter, but of other modules.
             (renamed(adapter, ".mock_attn.", ".other."), 8),
+            (mock_adapter(8, dtype="F16"), 8),
+            (mixed_adapter, 8),
         ):
             response = await asyncio.to_thread(upload, client, invalid, rank)
             assert response.status_code == 400, response.text
@@ -1736,3 +1773,89 @@ def test_finish_upload_aborts_when_staging_outlasts_freshness_window(
         assert await scored(loaded) == expected
 
     asyncio.run(flow())
+
+
+def test_tensor_data_buffer_ffi_roundtrip_and_errors() -> None:
+    """`TensorData.from_buffer` and `copy_into` round-trip F32/BF16/I64,
+    empty, and scalar tensors cleanly, reject invalid buffers, and release
+    every `Py_buffer` export on both success and failure paths."""
+    f32 = np.array([[1.25, -2.5], [0.0, 42.0]], dtype=np.float32)
+    t_f32 = TensorData.from_buffer(memoryview(f32), "float32", list(f32.shape))
+    assert t_f32.dtype == "float32", "float32 dtype must round-trip"
+    assert t_f32.shape == [2, 2], "float32 shape must round-trip"
+    out_f32 = np.zeros_like(f32)
+    t_f32.copy_into(memoryview(out_f32))
+    assert np.array_equal(out_f32, f32), "float32 bytes must copy identically"
+
+    # Mutating the source after `from_buffer` must not affect the owned copy.
+    f32[0, 0] = -999.0
+    assert np.frombuffer(t_f32.view(), dtype=np.float32).reshape(2, 2)[0, 0] == 1.25, (
+        "from_buffer must own an independent byte copy"
+    )
+
+    bf16 = np.array([[0x3F80, 0xC020], [0x0000, 0x4228]], dtype=np.uint16)
+    t_bf16 = TensorData.from_buffer(memoryview(bf16), "bfloat16", list(bf16.shape))
+    assert t_bf16.dtype == "bfloat16", "bfloat16 dtype must round-trip"
+    out_bf16 = np.zeros_like(bf16)
+    t_bf16.copy_into(memoryview(out_bf16))
+    assert np.array_equal(out_bf16, bf16), "bfloat16 raw uint16 bits must copy identically"
+
+    i64 = np.array([-7, 0, 1234567890123], dtype=np.int64)
+    t_i64 = TensorData.from_buffer(memoryview(i64), "int64", list(i64.shape))
+    assert t_i64.dtype == "int64", "int64 dtype must round-trip"
+    out_i64 = np.zeros_like(i64)
+    t_i64.copy_into(memoryview(out_i64))
+    assert np.array_equal(out_i64, i64), "int64 bytes must copy identically"
+
+    empty = np.empty((0, 4), dtype=np.float32)
+    t_empty = TensorData.from_buffer(memoryview(empty), "float32", [0, 4])
+    assert t_empty.shape == [0, 4], "empty tensor shape must round-trip"
+    out_empty = np.empty((0, 4), dtype=np.float32)
+    t_empty.copy_into(memoryview(out_empty))
+    assert bytes(t_empty.view()) == b"", "empty tensor must hold zero bytes"
+
+    scalar = np.array(3.5, dtype=np.float32)
+    t_scalar = TensorData.from_buffer(memoryview(scalar), "float32", [])
+    assert t_scalar.shape == [], "0-D scalar shape must round-trip"
+    out_scalar = np.array(0.0, dtype=np.float32)
+    t_scalar.copy_into(memoryview(out_scalar))
+    assert float(out_scalar) == 3.5, "0-D scalar bytes must copy identically"
+
+    src = bytearray(16)
+    view = memoryview(src)
+    tensor = TensorData.from_buffer(view, "float32", [4])
+    tensor.copy_into(view)
+    view.release()
+    src.extend(b"\x00" * 4)
+
+    with pytest.raises(ValueError, match="released"):
+        TensorData.from_buffer(view, "float32", [4])
+    with pytest.raises(ValueError, match="released"):
+        tensor.copy_into(view)
+
+    mat = np.arange(16, dtype=np.float32).reshape(4, 4)
+    for bad in (mat[:, ::2], np.asfortranarray(mat)):
+        with pytest.raises(BufferError):
+            TensorData.from_buffer(memoryview(bad), "float32", list(bad.shape))
+        sized = TensorData.from_buffer(
+            memoryview(np.ascontiguousarray(bad)), "float32", list(bad.shape)
+        )
+        with pytest.raises(BufferError):
+            sized.copy_into(memoryview(bad))
+
+    with pytest.raises(BufferError):
+        tensor.copy_into(memoryview(bytes(16)))
+
+    buf = bytearray(16)
+    buf_view = memoryview(buf)
+    with pytest.raises(ValueError, match="do not fill"):
+        TensorData.from_buffer(buf_view, "float32", [5])
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        TensorData.from_buffer(buf_view, "float16", [8])
+    with pytest.raises(ValueError, match="do not fill"):
+        TensorData.from_buffer(buf_view, "float32", [sys.maxsize, 4])
+    with pytest.raises(ValueError, match="destination buffer"):
+        TensorData.from_buffer(memoryview(bytes(8)), "float32", [2]).copy_into(buf_view)
+    buf_view.release()
+    buf.extend(b"\x01")
+    assert len(buf) == 17, "buffer export must be released after every error path"

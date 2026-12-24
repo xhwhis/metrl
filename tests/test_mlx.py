@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 import tinker
 from conftest import (
@@ -250,10 +251,55 @@ def test_saved_state_resumes_training(cluster: Cluster, tmp_path: Path) -> None:
         urls = (await rest.get_external_weights_urls(exported.path)).urls
         async with httpx.AsyncClient() as storage:
             response = await storage.get(urls["adapter_model.safetensors"])
-        uploaded = await asyncio.to_thread(upload, response.raise_for_status().content)
+        exported_bytes = response.raise_for_status().content
+        uploaded = await asyncio.to_thread(upload, exported_bytes)
         from_upload = await client.create_training_client_from_state(uploaded)
         assert await losses(from_upload, 3) == pytest.approx(restarted, rel=0, abs=1e-5), (
             "a model created from an uploaded export must train as one loaded without the optimizer"
+        )
+
+        # Convert the exported F32 adapter to BF16 and verify external upload,
+        # trainer load, sampler export, and sampler scoring all work end to end.
+        hdr_len = int.from_bytes(exported_bytes[:8], "little")
+        f32_header = json.loads(exported_bytes[8 : 8 + hdr_len])
+        f32_body = exported_bytes[8 + hdr_len :]
+        bf16_header: dict[str, object] = {}
+        bf16_chunks: list[bytes] = []
+        bf16_off = 0
+        for name, info in f32_header.items():
+            if name == "__metadata__":
+                bf16_header[name] = info
+                continue
+            start, end = info["data_offsets"]
+            u32 = np.frombuffer(f32_body[start:end], dtype=np.uint32)
+            # Round-to-nearest-even FP32 -> BF16.
+            rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+            bf16 = ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+            raw = bf16.tobytes()
+            bf16_header[name] = {
+                "dtype": "BF16",
+                "shape": info["shape"],
+                "data_offsets": [bf16_off, bf16_off + len(raw)],
+            }
+            bf16_off += len(raw)
+            bf16_chunks.append(raw)
+        bf16_hdr_raw = json.dumps(bf16_header).encode()
+        bf16_file = len(bf16_hdr_raw).to_bytes(8, "little") + bf16_hdr_raw + b"".join(bf16_chunks)
+        uploaded_bf16 = await asyncio.to_thread(upload, bf16_file)
+        from_bf16 = await client.create_training_client_from_state(uploaded_bf16)
+        # Save for sampling before `losses()` runs `optim_step` on `from_bf16`.
+        bf16_adapter = await from_bf16.save_weights_for_sampler("bf16_stepped")
+        assert (await losses(from_bf16, 1))[0] == pytest.approx(restarted[0], rel=0, abs=5e-3), (
+            "a BF16 uploaded adapter must load into MLX within BF16 rounding tolerance"
+        )
+        prompt = tinker.ModelInput.from_ints(PROMPT)
+        f32_sampler = await client.create_sampling_client(model_path=adapter.path)
+        bf16_sampler = await client.create_sampling_client(model_path=bf16_adapter.path)
+        f32_scored = await f32_sampler.compute_logprobs(prompt)
+        bf16_scored = await bf16_sampler.compute_logprobs(prompt)
+        assert bf16_scored[0] is None, "prompt logprobs must leave the first token unscored"
+        assert bf16_scored[1:] == pytest.approx(f32_scored[1:], rel=0, abs=5e-3), (
+            "a BF16 uploaded adapter must score on the MLX sampler within BF16 rounding tolerance"
         )
 
     asyncio.run(run())

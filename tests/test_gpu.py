@@ -68,6 +68,7 @@ class GpuCluster:
     server_env: dict[str, str]
     trainer_metrics_url: str
     sampler_metrics_url: str
+    object_dir: Path
     is_moe: bool
 
     def key(self, org: str) -> str:
@@ -279,17 +280,22 @@ def _logprob_diffs(
     return diffs
 
 
-def _assert_trained_parity(
+def _assert_parity(
     diffs: list[float],
     *,
     is_moe: bool,
     label: str,
+    dense_max: float,
+    dense_mean: float,
+    moe_max: float,
+    moe_non_outlier_max: float,
+    moe_mean: float,
 ) -> None:
-    """Checks Megatron vs SGLang trained logprob parity. Dense models enforce a
-    tight uniform bound (`max < 0.20`, `mean < 0.06`). On 40-layer x 256-expert
-    MoE models, a single token can cross a top-k router boundary between BF16
-    backends (~0.45-0.50 jump), so MoE bounds mean (`< 0.10`), every non-outlier
-    position (`second_max < 0.35`), and the single outlier (`max < 0.65`)."""
+    """Checks Megatron vs SGLang logprob parity. Dense models enforce a tight
+    uniform bound (`dense_max`, `dense_mean`). On 40-layer x 256-expert MoE
+    models, a single token can cross a top-k router boundary between BF16
+    backends (~0.40-0.50 jump), so MoE bounds mean (`moe_mean`), every
+    non-outlier position (`moe_non_outlier_max`), and the outlier (`moe_max`)."""
     mean_diff = sum(diffs) / len(diffs)
     max_diff = max(diffs)
     if is_moe:
@@ -298,15 +304,34 @@ def _assert_trained_parity(
         non_outlier_max = (
             ordered[-(allowed_outliers + 1)] if len(ordered) > allowed_outliers else 0.0
         )
-        assert max_diff < 0.65, f"{label} max diff {max_diff} (diffs={diffs})"
-        assert non_outlier_max < 0.35, (
+        assert max_diff < moe_max, f"{label} max diff {max_diff} (diffs={diffs})"
+        assert non_outlier_max < moe_non_outlier_max, (
             f"{label} non-outlier max diff {non_outlier_max} "
             f"(allowed_outliers={allowed_outliers}, diffs={diffs})"
         )
-        assert mean_diff < 0.10, f"{label} mean diff {mean_diff} (diffs={diffs})"
+        assert mean_diff < moe_mean, f"{label} mean diff {mean_diff} (diffs={diffs})"
     else:
-        assert max_diff < 0.20, f"{label} max diff {max_diff} (diffs={diffs})"
-        assert mean_diff < 0.06, f"{label} mean diff {mean_diff} (diffs={diffs})"
+        assert max_diff < dense_max, f"{label} max diff {max_diff} (diffs={diffs})"
+        assert mean_diff < dense_mean, f"{label} mean diff {mean_diff} (diffs={diffs})"
+
+
+def _assert_trained_parity(
+    diffs: list[float],
+    *,
+    is_moe: bool,
+    label: str,
+) -> None:
+    """Checks Megatron vs SGLang trained logprob parity."""
+    _assert_parity(
+        diffs,
+        is_moe=is_moe,
+        label=label,
+        dense_max=0.20,
+        dense_mean=0.06,
+        moe_max=0.65,
+        moe_non_outlier_max=0.35,
+        moe_mean=0.10,
+    )
 
 
 def _assert_pack_parity(
@@ -482,6 +507,7 @@ def gpu_cluster(
             server_env=server_env,
             trainer_metrics_url=trainer_metrics_url,
             sampler_metrics_url=sampler_metrics_url,
+            object_dir=object_dir,
             is_moe=is_moe,
         )
 
@@ -504,13 +530,21 @@ def test_gpu_disaggregated_rl_losses_and_lm_head_parity(gpu_cluster: GpuCluster)
         base_fwd = await trainer.forward([_datum()], "cross_entropy")
         base_megatron_lps = base_fwd.loss_fn_outputs[0]["logprobs"].data
         # Position i of forward predicts PROMPT[i + 1], matching SGLang prompt_logprobs[i + 1].
-        # Deep top-k MoE checkpoints (e.g. 40x256 experts) accumulate slightly more
-        # BF16 kernel reduction drift between Megatron and SGLang than dense models.
-        base_max_tol = 0.28 if gpu_cluster.is_moe else 0.15
-        base_mean_tol = 0.08 if gpu_cluster.is_moe else 0.05
+        # Deep top-k MoE checkpoints (e.g. 40x256 experts) can flip one top-k router
+        # boundary between BF16 backends (even under Megatron's built-in SwiGLU fusion),
+        # so base MoE uses the same single-outlier structure as `_assert_trained_parity`
+        # with tighter thresholds.
         base_diffs = _logprob_diffs(base_megatron_lps[:-1], base_sglang_lps[1:])
-        assert max(base_diffs) < base_max_tol, f"base Megatron vs SGLang max diff {max(base_diffs)}"
-        assert sum(base_diffs) / len(base_diffs) < base_mean_tol
+        _assert_parity(
+            base_diffs,
+            is_moe=gpu_cluster.is_moe,
+            label="base Megatron vs SGLang",
+            dense_max=0.15,
+            dense_mean=0.05,
+            moe_max=0.55,
+            moe_non_outlier_max=0.25,
+            moe_mean=0.08,
+        )
 
         # Exercise forward_backward on 2-D top-K CE and all 5 RL losses using a
         # dedicated probe trainer so main SFT weights stay untouched.
@@ -574,8 +608,19 @@ def test_gpu_disaggregated_rl_losses_and_lm_head_parity(gpu_cluster: GpuCluster)
         trained_fwd = await trainer.forward([_datum()], "cross_entropy")
         assert trained_fwd.metrics["loss:sum"] < loss_before, "AdamW steps must reduce loss"
 
-        # Save adapter for SGLang and verify trained lm_head LoRA logprob parity.
+        # Save adapter for SGLang and verify BF16 export + trained lm_head LoRA logprob parity.
         saved = await trainer.save_weights_for_sampler("step-3")
+        adapter_files = list(
+            gpu_cluster.object_dir.glob(
+                f"orgs/*/models/{trainer.model_id}/sampler_weights/*/*/adapter_model.safetensors"
+            )
+        )
+        assert len(adapter_files) == 1, f"expected 1 saved adapter file, got {adapter_files}"
+        with adapter_files[0].open("rb") as fh:
+            hdr_len = int.from_bytes(fh.read(8), "little")
+            hdr = json.loads(fh.read(hdr_len))
+        dtypes = {info["dtype"] for k, info in hdr.items() if k != "__metadata__"}
+        assert dtypes == {"BF16"}, f"expected BF16 adapter_model.safetensors, got {dtypes}"
         trained_sampler = await client.create_sampling_client(model_path=saved.path)
         trained_sglang_lps = await trained_sampler.compute_logprobs(prompt)
         trained_megatron_lps = trained_fwd.loss_fn_outputs[0]["logprobs"].data
@@ -917,9 +962,9 @@ def test_gpu_sampling_options_concurrency_cancel_and_long_context(
             )
 
         # Concurrent multi-org sampling across 3 distinct adapters (> cached_adapters=2):
-        # train each adapter on a distinct target token so greedy margins stay clear
-        # of BF16 ties even under batched MoE execution, and verify zero cross-adapter
-        # leakage while triggering LRU eviction/reloads.
+        # train each adapter across the full 8-token continuation (`PROMPT + target*7`)
+        # so every greedy decode step stays well clear of BF16 ties under batched MoE
+        # execution, and verify zero cross-adapter leakage while triggering LRU evictions.
         adapters = []
         expected_greedy: list[list[int]] = []
         distinct_targets = (16, 17, 18)
@@ -927,8 +972,12 @@ def test_gpu_sampling_options_concurrency_cancel_and_long_context(
             zip((alpha, beta, alpha), distinct_targets, strict=True)
         ):
             tr = await svc.create_lora_training_client(base_model=BASE, rank=8, seed=100 + idx)
-            d = _datum(PROMPT, [*PROMPT[1:6], *([target_tok] * (len(TARGETS) - 5))], WEIGHTS)
-            for _ in range(3):
+            d = _datum(
+                [*PROMPT, *([target_tok] * 7)],
+                [*PROMPT[1:], *([target_tok] * 8)],
+                [0.0] * (len(PROMPT) - 1) + [1.0] * 8,
+            )
+            for _ in range(5):
                 await tr.forward_backward([d], "cross_entropy")
                 await tr.optim_step(types.AdamParams(learning_rate=5e-4))
             saved = await tr.save_weights_for_sampler(f"conc-{idx}")
