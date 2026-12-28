@@ -94,6 +94,8 @@ def check_example(base: Loaded, spec: Loss, loss_fn: str, datum: Datum, index: i
     tokens = datum.tokens
     if not tokens:
         raise ValueError(f"data[{index}]: model_input is empty")
+    if datum.routed_experts is not None:
+        raise ValueError(f"data[{index}]: routing replay is not supported by the mlx engine")
     base.check(tokens, f"data[{index}].model_input")
     length = len(tokens)
     # The binding builds a new dict on every read.

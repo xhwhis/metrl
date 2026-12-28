@@ -13,8 +13,7 @@ use metrl_meta::{
     SaveRecord, Store, Task, TaskRecord, View,
 };
 use metrl_proto::worker::{
-    self, BindRequest, CheckpointRequest, ExecuteRequest, bind_request, execute_request,
-    execute_response,
+    self, BindRequest, ExecuteRequest, bind_request, execute_request, execute_response,
 };
 use metrl_telemetry::metric;
 use metrl_types::{
@@ -26,6 +25,7 @@ use tonic::{Code, Status};
 use uuid::Uuid;
 
 use crate::Workers;
+use crate::model::checkpoint::{self, StageInput, StageOutcome, StagedCheckpoint};
 use crate::registry::{Live, TrainerClaim};
 
 /// Optimizer steps between auto checkpoints, so recovery replays about this
@@ -103,11 +103,39 @@ impl Binding {
             steps,
         }
     }
+
+    /// Credits the optimizer steps covered by a completed background auto
+    /// checkpoint.
+    pub(super) fn checkpoint_saved(&mut self, steps: usize) {
+        self.steps = self.steps.saturating_sub(steps);
+    }
+
+    fn stage_input<'a>(&self, owner: &'a Owner, task: &'a Task) -> Option<StageInput<'a>> {
+        let worker = self
+            .worker
+            .as_ref()
+            .filter(|_| self.bound)
+            .map(TrainerClaim::worker)?;
+        Some(StageInput {
+            lease: &owner.lease,
+            workers: &owner.workers,
+            org: &task.org,
+            seq: task.seq,
+            worker,
+            epoch: self.epoch,
+            steps: self.steps,
+            tenant: tenant(owner),
+        })
+    }
 }
 
 pub(super) enum Finished {
     /// The task's outcome is recorded and `applied` advanced to it.
-    Executed { seq: Seq, binding: Binding },
+    Executed {
+        seq: Seq,
+        binding: Binding,
+        checkpoint: Option<StagedCheckpoint>,
+    },
     /// The missing seq is recorded as failed and `applied` advanced to it.
     MissingFailed { seq: Seq },
     /// The missing seq had already entered the log and is now in the view.
@@ -152,7 +180,9 @@ enum Sent {
 }
 
 /// Runs the task on the model's trainer until its outcome is recorded.
-pub(super) async fn execute(owner: Owner, task: Task, mut binding: Binding) -> Finished {
+pub(super) async fn execute(
+    owner: Owner, task: Task, mut binding: Binding, checkpoint_in_flight: bool,
+) -> Finished {
     let queued = task.created_at.elapsed();
     let dispatched = Instant::now();
     let mut sent = Sent::Unresolved;
@@ -225,23 +255,32 @@ pub(super) async fn execute(owner: Owner, task: Task, mut binding: Binding) -> F
         metrics::histogram!(metric::TASK_DURATION_SECONDS, "kind" => kind, "status" => status)
             .record(dispatched.elapsed());
     }
+    let mut checkpoint = None;
     if matches!(outcome, Outcome::OptimStep { .. }) {
         binding.steps += 1;
-        // The next task waits, so the state is still the one after this step.
-        if binding.steps >= CHECKPOINT_EVERY {
-            let keep = tokio::select! {
+        // Snapshot synchronously while the next task waits so the state still
+        // reflects this step; encoding, object-store upload, and DB recording
+        // then run asynchronously on the actor without stalling later tasks.
+        if binding.steps >= CHECKPOINT_EVERY
+            && !checkpoint_in_flight
+            && let Some(input) = binding.stage_input(&owner, &task)
+        {
+            match tokio::select! {
                 biased;
                 () = owner.ended.cancelled() => return end_dispatch(&owner, binding).await,
-                keep = save_checkpoint(&owner, &task, &mut binding) => keep,
-            };
-            if !keep {
-                return Finished::Fenced;
+                staged = checkpoint::stage(input) => staged,
+            } {
+                StageOutcome::Staged(staged) => checkpoint = Some(staged),
+                StageOutcome::Unbound => binding.bound = false,
+                StageOutcome::Skipped => {}
+                StageOutcome::Fenced => return Finished::Fenced,
             }
         }
     }
     Finished::Executed {
         seq: task.seq,
         binding,
+        checkpoint,
     }
 }
 
@@ -279,90 +318,6 @@ async fn end_dispatch(owner: &Owner, binding: Binding) -> Finished {
         Finished::Ended
     } else {
         Finished::Fenced
-    }
-}
-
-/// Saves the trainer's state after the task as the model's newest auto
-/// checkpoint. Retries transient call failures, including a save that outlasts
-/// the worker call timeout, and database errors while the trainer stays
-/// registered and this generation still owns the model. False once a newer
-/// generation owns the model.
-async fn save_checkpoint(owner: &Owner, task: &Task, binding: &mut Binding) -> bool {
-    let lease = &owner.lease;
-    let Some(worker) = binding
-        .worker
-        .as_ref()
-        .filter(|_| binding.bound)
-        .map(TrainerClaim::worker)
-    else {
-        return true;
-    };
-    let prefix = metrl_object::auto_checkpoint(&task.org, lease.model, task.seq, lease.generation);
-    let request = CheckpointRequest {
-        worker_id: worker.0.to_string(),
-        model_id: lease.model.to_string(),
-        generation: lease.generation.0,
-        worker_epoch: binding.epoch,
-        seq: task.seq.0,
-        prefix: prefix.clone(),
-        tenant: Some(tenant(owner)),
-    };
-    loop {
-        let Some(mut live) = owner.workers.get(worker) else {
-            return true;
-        };
-        match live.client.checkpoint(request.clone()).await {
-            Ok(_) => break,
-            Err(status) if status.code() == Code::Aborted => return false,
-            Err(status)
-                if matches!(
-                    status.code(),
-                    Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
-                ) =>
-            {
-                tracing::warn!(%status, "retrying auto checkpoint");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(status) => {
-                if status.code() == Code::FailedPrecondition {
-                    binding.bound = false;
-                }
-                tracing::warn!(%status, "cannot save an auto checkpoint");
-                metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed")
-                    .increment(1);
-                return true;
-            }
-        }
-    }
-    let uploaded = Instant::now();
-    let checkpoint = AutoCheckpoint {
-        seq: task.seq,
-        prefix,
-    };
-    loop {
-        // Give up once the uploaded files approach `sweep.grace` rather than
-        // recording a prefix a sweep may have deleted; the next step tries
-        // again.
-        if uploaded.elapsed() >= metrl_config::UPLOAD_FRESH {
-            tracing::warn!(
-                seq = task.seq.0,
-                "giving up on recording auto checkpoint past upload freshness window"
-            );
-            metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "failed").increment(1);
-            return true;
-        }
-        match owner.store.record_auto_checkpoint(lease, &checkpoint).await {
-            Ok(true) => {
-                binding.steps = 0;
-                metrics::counter!(metric::AUTO_CHECKPOINTS_TOTAL, "status" => "saved").increment(1);
-                return true;
-            }
-            Ok(false) => return false,
-            Err(report) => {
-                tracing::warn!(error = ?report, "cannot record an auto checkpoint");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
     }
 }
 
@@ -806,7 +761,7 @@ async fn attempt(owner: &Owner, task: &Task, sent: &mut Sent, binding: &mut Bind
 
 /// The model's org at its current weight, which the trainer shares its
 /// engine by.
-fn tenant(owner: &Owner) -> worker::Tenant {
+pub(super) fn tenant(owner: &Owner) -> worker::Tenant {
     let org = owner.lease.org();
     worker::Tenant {
         org_id: org.0.clone(),

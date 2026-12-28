@@ -69,13 +69,12 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     async pinned D2H slices on a dedicated CUDA stream and `metrl-d2h` thread
     (`d2h_stream`, letting the GPU's DtoH Copy Engine drain between slices so another
     tenant's small MoE/THD DtoH copies never stall behind a monolithic multi-GiB DMA;
-    capped to at most one in-flight GPU gradient slab per base via `_wait_prev_d2h` and
-    guarded by `FlatGradBuffer.ready_future` so `optim_step` and host accumulation
-    overlap the next tenant's forward pass) up to
+    capped to at most one in-flight GPU gradient slab per base via `_wait_prev_d2h`
+    so `optim_step` and host accumulation overlap the next tenant's forward pass) up to
     4 GiB FP32 (falling back to a 64 MiB double-buffered pinned staging pool into a
     pageable slab for larger ranks and multi-`forward_backward` accumulation so pinned
     host RAM stays bounded), and swapping active tenants onto GPU `MultiLoRA` slots with
-    an LRU pool through 64 MiB double-buffered pinned staging pools so PCIe H2D DMA
+    an LRU pool through 64 MiB double-buffered pinned staging pools so host-to-device DMA
     overlaps CPU FP32→BF16 conversion (prefetching updated weights asynchronously from
     `metrl-optim` on a dedicated `h2d_stream` into already-bound slots whenever
     `gpu_slots >= 2` and `single_slot` isolates slot reads, synchronized with GPU
@@ -94,18 +93,22 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     accumulating microbatch gradients into one contiguous FP32 GPU slab before copying
     once to host memory.
   - Install a per-base single-active-slot `MultiLoRA` fast path (`single_slot.py`) on
-    single-GPU (`tp_size == ep_size == 1`) workers that bypasses inactive-slot
+    all `tp_size == ep_size == 1` workers (both 1-GPU and multi-GPU SPMD) that bypasses
+    inactive-slot
     `torch.stack`, per-layer `repeat_interleave` stream syncs, and MoE `(slot, expert)`
-    re-sorting, slices active ranks (8-aligned for SM90 BF16 grouped GEMMs) so
+    re-sorting, slices active ranks (8-aligned for BF16 grouped GEMMs) so
     `max_lora_rank = 64` fits 256-expert MoE checkpoints without OOM, applies LoRA
     `alpha / rank` scaling on the rank-`r` intermediate before `lora_B` instead of the
     full `[M, out_dim]` output, packs frozen
     bias-free `TEGroupedLinear` expert weights (`weight0..weight{E-1}`) layer-by-layer
     into contiguous `(E, out, in)` BF16 buffers (zero net VRAM delta), and dispatches
     MoE grouped GEMMs with bit-exact parity: `TE grouped_tensor` (`cuBLASLt`, zero
-    `Fp8Padding`, pure GPU offsets) for low-rank MoE LoRA (`A`/`B`) and small-token
-    frozen base (`<= 64` tokens/expert), `torch._grouped_mm` for larger frozen-base
-    microbatches sharing the same packed buffer, a per-instance
+    `Fp8Padding`, pure GPU offsets) for low-rank MoE LoRA (`A`/`B`, accumulating `lora_B`
+    directly into the freshly allocated frozen `base_out` via `accumulate=True` to avoid
+    separate 400+ MiB temporaries and BF16 add kernels; dense `MultiLoRALinear` uses
+    `torch.addmm` similarly) and frozen base up to `_TE_BASE_MAX_TOKENS_PER_EXPERT = 1024`
+    tokens/expert, `torch._grouped_mm` above that threshold sharing the same packed
+    buffer, a per-instance
     `MoEAlltoAllTokenDispatcher` + `TEGroupedMLP` bypass that skips both the redundant
     identity `[0..E-1]` `sort_chunks_by_idxs` split+cat round trip and the GPU→CPU→GPU
     `tokens_per_expert` DtoH/H2D round trip when `ep_size == tp_size == 1`,
@@ -116,6 +119,42 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     packed short documents skip redundant `QSAIndexer` runs and stream syncs, and async
     `metrl-ple` host n-gram lookup + pinned H2D prefetch (`PlePrefetcher` in `qwen4.py`)
     overlapping Layer 0 on Qwen4 PLE bases.
+  - Keep at most one active FP32 gradient slab resident in VRAM per base across
+    back-to-back `forward_backward` RPCs for the same model, eliminating redundant
+    multi-GiB GPU→CPU copies and host `.add_()` passes during multi-RPC gradient
+    accumulation. On `optim_step` (from `metrl-optim`), `forward()`, or when another
+    tenant runs on the same base, detach the GPU slab atomically and flush it
+    asynchronously on `metrl-d2h` (`d2h_stream`, paced 32 MiB slices, masking
+    unsupported GDN rows on GPU before transfer) so multi-tenant D2H/compute/AdamW/H2D
+    overlap stays intact while VRAM never stacks two slabs.
+  - Install per-pack adaptive selective activation checkpointing on every Megatron
+    base after wrapping (`install_adaptive_recompute` / `AdaptiveRecompute`
+    in `recompute.py`) with reentrant `torch.utils.checkpoint` (replacing Megatron
+    Core's static full-layer uniform recompute, working uniformly on Qwen4 whose
+    `Qwen4ExpModelConfig` rejects built-in recompute, on split-layer hybrids like
+    Qwen3.8, on dense models, and on sharded-base SPMD where checkpointing stays
+    inside `FrozenBaseSharder`). Before each backward pack, `AdaptiveRecompute.choose`
+    reads live CUDA memory (`mem_get_info` + free allocator cache) and assigns per-layer
+    modes (`"full"`, `"mlp"`, `"none"`) from HF config dims and each layer's actual
+    submodules (accounting for full-layer boundary tensors, MoE MLP vs linear-attention
+    activation asymmetry, sparse attention layers, and split MLP/attention/GDN layers):
+    sparse-attention MoE layers (Qwen4 QSA) upgrade `"full" -> "mlp"` (keeping QSA +
+    indexer uncheckpointed) and `"mlp" -> "none"` first, split-layer hybrids upgrade
+    high-compute-per-byte MLP layers then full-attention layers before linear-attention
+    layers, and uniform stacks upgrade trailing layers `"full" -> "none"`, so shorter
+    packs avoid unnecessary recompute while long packs fit within VRAM; on all
+    `tp = ep = 1` CUDA workers, `offload.py` streams leading checkpoint boundaries to
+    reusable host-RAM slabs (`BoundaryOffloadPool`) when boundaries exceed live VRAM and
+    chunks long MoE MLP passes (`install_chunked_moe_mlp`, `chunk_tokens = 32768`,
+    trigger `> 65536`), with `docker/megatron.Dockerfile` setting
+    `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; on single-GPU
+    workers an unexpected `OutOfMemoryError` widens the activation slope (`×1.5`), forces
+    full `K = L` recomputation (expanding boundary offload within host RAM when
+    available), spills any resident GPU gradient slab to CPU, clears
+    transient caches (`transient.py`) and slot `.grad`, and retries once. Keep
+    `SingleSlotRoute.thd_context` active across `backward()` so checkpointed GDN layers
+    stay sync-free during recomputation, and release sequence-length transient buffers
+    after every pack and after the startup probes.
   - Install post-wrap non-GEMM operator fusions (`fusions.py`) on CUDA bases: enable
     Megatron-Core and Transformer Engine built-in `bias_activation_fusion` (Triton
     SwiGLU on dense `MLP`, `SharedExpertMLP`, and `TEGroupedMLP`), `moe_router_fusion`
@@ -124,12 +163,37 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     and `MultiLoRAGroupedExpertLinear` wrappers were taken over by `single_slot.py` with
     GPU-resident `tokens_per_expert`, pre-warming TE's `hidden_size`-keyed Triton
     permutation autotuner at `T=4096` before startup probes) across all per-layer config
-    objects, and install per-instance `@torch.compile` kernels with token-dim-only
+    objects, install direct 64-bit Triton kernels for Qwen4 HyperConnection `_inject`
+    and grouped RMSNorm (avoiding `int32` indexing overflows on 1M-token sequences), and
+    install per-instance `@torch.compile` kernels with token-dim-only
     `torch._dynamo.mark_dynamic(t, 0)` (pre-warmed at startup at large sequence hints
-    so Inductor picks SM90 vectorized Triton block sizes without variable-shape
+    so Inductor picks vectorized Triton block sizes without variable-shape
     recompilations or cold compile delays on the first live RPC) for Qwen4
-    HyperConnection `_inject`, HyperConnection `mix_residual_streams`, and
-    `Qwen4ExpGatedDeltaNet._apply_gated_norm` fused RMSNorm+sigmoid.
+    HyperConnection `mix_residual_streams` and
+    `Qwen4ExpGatedDeltaNet._apply_gated_norm` fused RMSNorm+sigmoid. After startup
+    probes, run a bounded startup training warmup (`warmup_training` in `warmup.py`:
+    2 distinct single-sequence lengths, 2 distinct multi-sequence THD packs scaled above
+    64 tok/expert to warm MoE grouped GEMMs and Triton permute/unpermute kernels when
+    applicable, sparse-attention indexer passes above `block_topk * compress_ratio` when
+    within `max_context_length` exercising `"mlp"` checkpointing on single-GPU workers so
+    MLP-only reentrant checkpoint graphs compile before `/ready`,
+    and tiny `all_gather_into_tensor`/`reduce_scatter_tensor` collectives on `dp_group`)
+    so backward Triton autotuning, Dynamo dynamic-shape compilation, and NCCL
+    communicators finish in parallel across all ranks before `/ready` rather than
+    stalling the first live training steps.
+  - Install a deterministic `O(L * budget)` Triton block-sparse attention fast path for
+    Qwen4 QSA layers (`install_qsa_fast_path` in `qsa.py`) on CUDA bases when
+    `sequence_parallel` is off: replaces upstream `QSAIndexer`'s host syncs (using
+    `packed_seq_params.cu_seqlens_q_cpu` on THD packs and GPU-resident MRoPE offsets) and
+    replaces `QSACoreAttention`'s `O(L^2)` `FlexAttention` + `128x128` `BlockMask`
+    path with compact GPU `int32` block indices (plus one disjoint causal tail slot),
+    FP32 post-dot scaling, and deterministic grouped Triton kernels exploiting real
+    adjacent-query and adjacent-KV block overlap: `QG = 4` grouped-query forward and
+    `dQ` (32 real query rows per block across 8 GQA heads via deterministic union lists
+    and `_qsa_scatter_heads_kernel`) and `KVG = 4` grouped-KV inverted-CSR split-Q
+    `dK`/`dV` (16 real KV tokens per block, sorted via `torch.sort(..., stable=True)` +
+    `torch.searchsorted`, zero atomics, zero stream syncs, CUDA-Graph-capturable at
+    `seq_len > indexer_budget`).
   - Support optional variable-length THD microbatch packing (`pack_max_tokens`, default
     `0` disabled): greedy first-fit-decreasing bin packing by token length builds
     `PackedSeqParams(qkv_format="thd")` packs (with host-precomputed `seq_idx` avoiding
@@ -174,13 +238,62 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     `MultiLoRAGroupedExpertLinear` tensors `[num_experts, r, in]` /
     `[num_experts, out, r]`, capping default `gpu_slots` (and explicit `gpu_slots` when
     `tp_size > 1` or `ep_size > 1`) to `gpu_slots * local_experts <= 1023` to stay
-    within PyTorch CUDA `torch._grouped_mm`'s group limit while exempting single-GPU
-    `tp = ep = 1` runs whose single-active-slot fast path runs `local_experts` groups
+    within PyTorch CUDA `torch._grouped_mm`'s group limit while exempting `tp = ep = 1`
+    runs (1-GPU and SPMD) whose single-active-slot fast path runs `local_experts` groups
     per grouped GEMM regardless of `gpu_slots`).
-  - Phase 1 runs dense, hybrid-linear-attention, and packed-MoE models in `bfloat16` on
-    one single-GPU trainer process per GPU (`tp_size = pp_size = ep_size = 1`) with
-    single-rank NCCL; multi-GPU SPMD (`tp_size > 1` / `pp_size > 1` / `ep_size > 1`) is
-    deferred to Phase 2.
+  - Multi-GPU SPMD training (`WORLD_SIZE > 1` via
+    `torchrun --standalone --nproc_per_node=N -m metrl.worker`) runs with zero Rust
+    control-plane or protobuf changes:
+    - `metrl.worker.Engine` exposes optional `follower` and `close` hooks; only rank 0
+      runs `_core.serve` and broadcasts shutdown on drain, while follower ranks run
+      `SpmdTrainer.run_follower` on `ComputeThread` (preserving thread-local CUDA device
+      binding) over an authenticated TCP `SpmdBus` (avoiding NCCL/Gloo idle timeouts).
+    - `share_frozen_ple_across_local_ranks` (`qwen4.py`) deduplicates frozen 38 GiB
+      host-RAM PLE tables across local ranks on the same host via Linux `memfd_create` +
+      read-only `MAP_SHARED` (for both DP and CP waves).
+    - `FrozenBaseSharder` (`spmd/base_shard.py`) shards frozen decoder-layer `base.dtype` CUDA
+      parameters and `single_slot.py`'s `PackedWeightHolder` MoE buffers into 1024-byte-
+      aligned `1/W` slices (`shard_base = true`, default) with 1-layer overlapped
+      `all_gather_into_tensor` prefetch on `comm_stream` (bounded by deferred CUDA-event
+      backpressure), wrapping outside generalized `AdaptiveRecompute` (`recompute.py`) so
+      checkpointed backward keeps 1 forward + 1 backward `AllGather` per layer and skips
+      frozen prefix layers when `lora_layers` freezes early blocks.
+    - ZeRO-2 GPU-sharded LoRA AdamW (`spmd/gpu_optim.py`) stores `1/W` of each model's FP32
+      master weights and moments in a 256-float-aligned 1-D GPU slab (`init_sharded_weights`
+      matches 1-GPU RNG order bit-for-bit). `optim_step` runs one `reduce_scatter_tensor(SUM)`,
+      overflow-safe global FP64 norm clipping, single-tensor GPU `torch._fused_adamw_`,
+      and one BF16 `all_gather_into_tensor` copied directly into the active GPU slot
+      (`~19–28 ms` across 4 GPUs). `save_state`/`load_state` gather/scatter chunks via
+      `all_gather_into_tensor` and `reduce_scatter_tensor(SUM)` (never lazy NCCL P2P
+      channels) into rank 0 CPU slabs, keeping `TrainingState` checkpoints 100% portable
+      between 1-GPU and N-GPU workers.
+    - `SpmdTrainer` (`spmd/trainer.py`, with TCP `SpmdBus` in `spmd/bus.py` and DP wave
+      planner in `spmd/plan.py`) runs cost-aware LPT rank assignment (`quad_cost_coeff`),
+      per-rank FFD packing, descending-cost wave alignment (`plan_dp_waves`), 2-token
+      zero-grad dummy waves when a batch has fewer packs than ranks, lockstep backward
+      guards for zero-active-token CE/RL and zero-active-chunk GSPO, and LRU GPU slot +
+      optimizer shard CPU offload for multi-tenant isolation.
+    - Dynamic contiguous Context Parallelism (`spmd/cp.py`, enabled when
+      `cp_min_tokens > 0`, default `65536`) switches individual sequences longer than
+      `cp_min_tokens` onto `CP = WORLD_SIZE` across the existing `dp_group` and
+      `FrozenBaseSharder` layout on supported mRoPE QSA + GDN + PLE models (such as
+      Qwen4 up to `1,048,576` tokens on 4 GPUs) while shorter datums stay on DP waves:
+      GDN layers run FLA's native contiguous `FLACPContext`, PLE layers exchange a
+      differentiable halo for fused `F.conv1d`, and QSA layers all-gather compressed
+      indexer keys and differentiable K/V with balanced causal query pairing and cached
+      selection reuse across backward recomputation.
+    - Model parallelism (`tp_size > 1`, `pp_size > 1`, `ep_size > 1`) and CP on non-QSA
+      models remain deferred to later phases.
+  - Support Rollout Routing Replay (R3) for MoE models (`routing.py`): attach
+    Megatron-Core `RouterReplay` hooks to every non-MTP `TopKRouter` on loaded MoE bases
+    (indexed by global decoder layer position so dense+MoE hybrids stay aligned with
+    SGLang's `[T, num_hidden_layers, topk]` layout) and execute replayed microbatches
+    under `REPLAY_FORWARD` (preserving target expert indices across `AdaptiveRecompute`
+    backward recomputation) while temporarily disabling `moe_router_fusion` inside `try:`
+    (which otherwise runs TE's fused top-k kernel and bypasses `router_replay`) and
+    restoring all state in `finally:`. Keep replayed and plain datums in separate THD
+    packs (`packs.py` and `spmd/plan.py`) so mixed batches never drop or corrupt replay
+    indices, and reject `routed_experts` on non-MoE bases.
 - In `engines/sglang`:
   - Run `SglangSampler.sample` directly on the worker's `uvloop` event loop (not on
     `ComputeThread`) so SGLang continuously batches across orgs while Rust's worker
@@ -221,13 +334,27 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     prefill-only request that caches the prompt for them as SGLang's `n > 1` does.
   - Token-id `stop` lists keep the model's end-of-sequence tokens as stops, unlike
     MLX: SGLang 1.0's `ignore_eos` also disables `stop_token_ids`.
-  - Synthesize a `CUDA_HOME` shim from pip-installed `nvidia-cu13` packages when the
-    host lacks system `nvcc`, so SGLang's JIT LoRA/attention kernels compile cleanly.
+  - Synthesize a `CUDA_HOME` shim from pip-installed `nvidia-cu13` / `nvidia-cu12`
+    packages when the host lacks system `nvcc`, so SGLang's JIT LoRA/attention kernels
+    compile cleanly.
   - Support `prompt_logprobs`, `prompt_logprobs_last_n`, `topk_prompt_logprobs`,
     `topk_sample_logprobs`, and `target_prompt_logprobs` (up to 256 unique target
     tokens per request via SGLang 1.0's flat `token_ids_logprob`). Reject
     `prompt_alt_tokens_k > 0` as a user error (`ValueError`) until upstream SGLang
     exposes prompt-position alternative token sampling.
+  - Support opt-in MoE Rollout Routing Replay (`routing_replay = true`, default `false`):
+    on MoE checkpoints, enable `enable_return_routed_experts = true` on `sglang.Engine`
+    and pass `return_routed_experts = true` per generation (covering both `num_samples = 1`
+    and `num_samples > 1` RadixCache prefix hits), decoding base64 `int32` indices into
+    `int16` `[max(0, P + G - 1), num_layers, topk]` `TensorData` on `SampledSequence`.
+    Rust `metrl-worker` persists each sequence in the compact `MRR1` binary layout under
+    tenant-scoped `orgs/{org_id}/routing/{sequence_id}.bin` (outside the worker gate and
+    automatically reclaimed by the server sweeper after `sweep.grace`) and resolves
+    Tinker `PromptProvenanceSpan` / `SampledProvenanceSpan` references with bounded
+    concurrency before trainer gate admission, writing the resolved `MRB1` batch snapshot
+    beside `input.pb` (`routing.bin`, retained with `retained.tasks`) so crash replay
+    survives expiration of `orgs/{org_id}/routing/`. On non-MoE bases, `routing_replay =
+    true` is ignored harmlessly.
 
 ## Alternatives
 
@@ -244,5 +371,7 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
 - Operators run disaggregated GPU workers (`config/worker-megatron.toml` and
   `config/worker-sglang.toml`) in separate venvs or containers; CPU CI and macOS MLX
   builds remain completely unaffected.
-- `tests/test_gpu.py` (invoked by `just test-gpu`) exercises the full disaggregated
-  trainer + sampler stack against `metrl-server` on real NVIDIA GPUs.
+- `tests/gpu/` (`test_disaggregated.py` and `test_spmd.py`, invoked by `just test-gpu`)
+  exercises both disaggregated 1-GPU trainer + sampler flows and multi-GPU `torchrun`
+  SPMD data-parallel parity, portability, and multi-tenant offload against `metrl-server`
+  on real NVIDIA GPUs.

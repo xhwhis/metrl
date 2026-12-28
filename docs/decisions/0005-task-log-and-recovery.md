@@ -69,28 +69,35 @@ continue without losing or repeating steps, and SDK retries must not double-appl
   resumes where it stopped. A replayed task that fails, or a task that fails a worker
   check after the engine ran it (such as a non-finite metric or mismatched outputs),
   drops the trainer's state so the next task's Bind rebuilds from the log instead of
-  diverging. Recovery is semantically equivalent, not bit-exact; the mock engine is
-  bit-exact.
+  diverging. When a forward-backward task consumes MoE R3 provenance spans, the worker
+  persists its resolved batch routing snapshot (`routing.bin`) beside `input.pb` so
+  crash replay reproduces the same expert routing even after ephemeral per-sequence
+  routing objects expire. Recovery is semantically equivalent, not bit-exact; the mock
+  engine is bit-exact.
 - Binding reads the newest auto checkpoint from Postgres each time rather than the one
   the owner last recorded: a recording whose answer was lost may have committed, and
   sweeps delete the tasks the newest one covers once their results expire. A seq at or
   below `applied` whose task was deleted is never appended again; its retry gets 400.
 - Auto checkpoints every 20 optimizer steps; keep the latest 2. A checkpoint is the
-  trainer's weights and optimizer state, without gradients pending a step. The owner
-  takes one after the step's outcome commits and before the next task runs, through a
-  `Checkpoint` call outside the log, and records it in `auto_checkpoints`, fenced by
-  generation. The worker keeps the saved checkpoint until the next task runs, and the
-  owner retries transient call failures (including a save that outlasts the 30s call
-  timeout) and database errors while the trainer stays registered, so a slow save
-  writes any remaining files and records instead of running the engine again. If upload
-  retries age past `UPLOAD_FRESH`, the worker restarts from the first file; if database
-  retries for `record_auto_checkpoint` age past `UPLOAD_FRESH`, the owner gives up on
-  that auto checkpoint rather than committing a prefix a sweep may have deleted. A
-  non-retryable failure is tried again after the next step. If replay ever finds tasks
-  after `at` already swept once the view has caught up, it checks Postgres and rebinds
-  from the newer auto checkpoint. Workers do not save on SIGTERM: a save at shutdown
-  would race the process's exit, and replay from the last interval checkpoint covers a
-  worker that leaves for any reason.
+  trainer's weights and optimizer state, without gradients pending a step. After the
+  step's outcome commits and before the next task runs, the owner takes an in-memory
+  snapshot on the worker (`StageCheckpoint`, outside the log) when no background auto
+  checkpoint is already in flight, then runs encoding, object-store upload
+  (`FlushCheckpoint`), and database recording (`auto_checkpoints`, fenced by generation)
+  asynchronously on the actor while subsequent tasks execute. Workers store the staged
+  snapshot in an independent per-model slot outside the execution lock (cancelling it on
+  rebuild, release, or newer-generation bind), and the owner retries transient call
+  failures (including a slow upload that outlasts `worker_rpc_timeout`) and database
+  errors while the trainer stays registered so a slow upload writes any remaining files
+  and records without repeating engine work. If upload retries age past `UPLOAD_FRESH`,
+  the worker restarts from the first file; if database retries for
+  `record_auto_checkpoint` age past `UPLOAD_FRESH`, the owner gives up on that auto
+  checkpoint rather than committing a prefix a sweep may have deleted. A non-retryable
+  failure is tried again after the next step. If replay ever finds tasks after `at`
+  already swept once the view has caught up, it checks Postgres and rebinds from the
+  newer auto checkpoint. Workers do not save on SIGTERM: a save at shutdown would race
+  the process's exit, and replay from the last interval checkpoint covers a worker that
+  leaves for any reason.
 
 ## Alternatives
 

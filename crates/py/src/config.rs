@@ -52,6 +52,12 @@ impl Config {
     fn bases(&self) -> Vec<BaseConfig> {
         self.0.bases.iter().cloned().map(BaseConfig).collect()
     }
+
+    /// Configured server gRPC endpoints (`servers` in `worker.toml`).
+    #[getter]
+    fn servers(&self) -> Vec<String> {
+        self.0.servers.clone()
+    }
 }
 
 /// A `[[bases]]` entry of `worker.toml`.

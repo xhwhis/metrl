@@ -3,6 +3,11 @@ grpc_addr = "127.0.0.1:7581"
 system_addr = "0.0.0.0:7582"
 database_url = "postgres://metrl@127.0.0.1:5432/metrl"
 
+# Seconds to wait for one worker gRPC call. Minimum 30, so it stays above the
+# worker's 25s slot wait. Upload freshness adds 340s, and the total must stay
+# below `sweep.grace`, so the largest value is `sweep.grace - 341`.
+worker_rpc_timeout = 30
+
 # The secret key comes from METRL_OBJECT__SECRET_ACCESS_KEY.
 [object]
 url = "s3://metrl"

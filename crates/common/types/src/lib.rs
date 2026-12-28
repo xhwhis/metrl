@@ -10,7 +10,9 @@ mod task;
 
 pub use base::{Base, LoraLayers, LoraModule, LoraModuleGroup, Role};
 pub use checkpoint::CheckpointKind;
-pub use ids::{ModelId, OrgId, RequestId, SamplerId, ServerId, SessionId, UploadId, WorkerId};
+pub use ids::{
+    ClusterId, ModelId, OrgId, RequestId, SamplerId, ServerId, SessionId, UploadId, WorkerId,
+};
 pub use key::KeyHash;
 pub use model::{Model, Restore, Source};
 pub use session::FinishReason;

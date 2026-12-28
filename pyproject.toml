@@ -90,4 +90,4 @@ exclude = ["engines/megatron", "engines/sglang"]
 testpaths = ["tests"]
 # Hardware-specific E2E suites run through `just test-mlx` and `just test-gpu`;
 # naming a file still runs it.
-addopts = ["--ignore=tests/test_mlx.py", "--ignore=tests/test_gpu.py"]
+addopts = ["--ignore=tests/test_mlx.py", "--ignore=tests/gpu"]

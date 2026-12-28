@@ -9,12 +9,10 @@ master-weight syncs into GPU `MultiLoRA` slots through a 64 MiB pinned staging
 pair so PCIe DMA overlaps CPU dtype conversion.
 """
 
-import concurrent.futures
 import contextlib
 import logging
 import math
-from collections.abc import Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import cast
 
@@ -46,27 +44,11 @@ _NORM_CHUNK_FLOATS = 4 * 1024 * 1024
 
 @dataclass(slots=True)
 class FlatGradBuffer:
-    """One contiguous 1-D FP32 gradient slab with named per-module views.
-
-    When populated by an async CUDA D2H transfer, `ready_future` tracks DMA
-    completion; callers must invoke `wait_ready()` before reading, mutating,
-    recycling, or dropping `flat`.
-    """
+    """One contiguous 1-D FP32 gradient slab with named per-module views."""
 
     flat: torch.Tensor
     views: Weights
     pinned: bool
-    ready_future: Future[None] | None = None
-
-    def wait_ready(self, *, check: bool = True) -> None:
-        """Waits for any in-flight async D2H transfer writing into `self.flat`."""
-        fut = self.ready_future
-        if fut is not None:
-            if check:
-                fut.result()
-            else:
-                concurrent.futures.wait((fut,))
-            self.ready_future = None
 
 
 class StagingPool:
@@ -226,12 +208,18 @@ def accumulate_slot_grads_gpu(
     device: torch.device,
     slot: int,
     acc: FlatGradBuffer | None,
+    *,
+    allocator: Callable[[], FlatGradBuffer] | None = None,
 ) -> FlatGradBuffer:
     """Accumulates the active slot's BF16 gradients into one contiguous FP32
     GPU slab and clears `.grad` on the slot before the next pack runs."""
     with torch.no_grad():
         if acc is None:
-            acc = allocate_flat_gpu_grads(enabled, rank, device)
+            acc = (
+                allocator()
+                if allocator is not None
+                else allocate_flat_gpu_grads(enabled, rank, device)
+            )
             for name, info in enabled.items():
                 adapter = cast(AdapterPair, info.module.adapters[slot])
                 in_w = cast(torch.Tensor, adapter.linear_in.weight)
@@ -263,7 +251,7 @@ def accumulate_slot_grads_gpu(
         return acc
 
 
-def _mask_gdn_grads_gpu(
+def mask_gdn_grads_gpu(
     enabled: Mapping[str, WrappedSlotModule],
     gpu_grads: FlatGradBuffer,
     gdn_qkvz_dim: int | None,
@@ -284,138 +272,130 @@ def _stream_d2h_staged(
     device: torch.device,
     *,
     accumulate: bool,
+    stream: torch.cuda.Stream | None = None,
 ) -> None:
     n = int(src_flat.numel())
     if n == 0:
         return
-    stream = torch.cuda.current_stream(device)
+    s = torch.cuda.current_stream(device) if stream is None else stream
     spans = [(lo, min(lo + _STAGING_HALF_FLOATS, n)) for lo in range(0, n, _STAGING_HALF_FLOATS)]
     lo0, hi0 = spans[0]
-    buf0 = staging.acquire(0, torch.float32)
-    buf0[: hi0 - lo0].copy_(src_flat[lo0:hi0], non_blocking=True)
-    staging.mark_in_use(0, stream)
-    active_bufs: list[torch.Tensor | None] = [buf0, None]
+    with torch.cuda.device(device), torch.cuda.stream(s):
+        buf0 = staging.acquire(0, torch.float32)
+        buf0[: hi0 - lo0].copy_(src_flat[lo0:hi0], non_blocking=True)
+        staging.mark_in_use(0, s)
+        active_bufs: list[torch.Tensor | None] = [buf0, None]
 
-    for idx, (lo, hi) in enumerate(spans):
-        cur = idx & 1
-        if idx + 1 < len(spans):
-            nxt = cur ^ 1
-            nlo, nhi = spans[idx + 1]
-            nxt_buf = staging.acquire(nxt, torch.float32)
-            nxt_buf[: nhi - nlo].copy_(src_flat[nlo:nhi], non_blocking=True)
-            staging.mark_in_use(nxt, stream)
-            active_bufs[nxt] = nxt_buf
-        staging.wait(cur)
-        cur_buf = active_bufs[cur]
-        assert cur_buf is not None, "current staging buffer was acquired before wait"
-        chunk = cur_buf[: hi - lo]
-        if accumulate:
-            dst_flat[lo:hi].add_(chunk)
-        else:
-            dst_flat[lo:hi].copy_(chunk)
-
-
-def _copy_flat_d2h_paced(
-    src_holder: list[torch.Tensor],
-    dst_flat: torch.Tensor,
-    device: torch.device,
-    d2h_stream: torch.cuda.Stream,
-    compute_done: torch.cuda.Event,
-) -> None:
-    """Streams `src_holder[0]` into pinned `dst_flat` in 32 MiB slices with
-    `inflight = 1` (`synchronize()` after each slice) so the GPU's DtoH Copy
-    Engine drains between slices instead of head-of-line blocking another
-    tenant's small MoE/THD DtoH copies. Drops the GPU tensor reference before
-    returning so callers waiting on the `Future` immediately see freed VRAM."""
-    src_flat: torch.Tensor | None = None
-    try:
-        src_flat = src_holder.pop()
-        n = int(src_flat.numel())
-        with torch.no_grad(), torch.cuda.device(device):
-            d2h_stream.wait_event(compute_done)
-            with torch.cuda.stream(d2h_stream):
-                for lo in range(0, n, _STAGING_HALF_FLOATS):
-                    hi = min(lo + _STAGING_HALF_FLOATS, n)
-                    dst_flat[lo:hi].copy_(src_flat[lo:hi], non_blocking=True)
-                    d2h_stream.synchronize()
-    except Exception:
-        with contextlib.suppress(Exception), torch.cuda.device(device):
-            d2h_stream.synchronize()
-        raise
-    finally:
-        del src_flat
-        src_holder.clear()
+        for idx, (lo, hi) in enumerate(spans):
+            cur = idx & 1
+            if idx + 1 < len(spans):
+                nxt = cur ^ 1
+                nlo, nhi = spans[idx + 1]
+                nxt_buf = staging.acquire(nxt, torch.float32)
+                nxt_buf[: nhi - nlo].copy_(src_flat[nlo:nhi], non_blocking=True)
+                staging.mark_in_use(nxt, s)
+                active_bufs[nxt] = nxt_buf
+            staging.wait(cur)
+            cur_buf = active_bufs[cur]
+            assert cur_buf is not None, "current staging buffer was acquired before wait"
+            chunk = cur_buf[: hi - lo]
+            if accumulate:
+                dst_flat[lo:hi].add_(chunk)
+            else:
+                dst_flat[lo:hi].copy_(chunk)
 
 
-def copy_grads_to_cpu(
+def flush_gpu_grads_to_cpu(
     enabled: Mapping[str, WrappedSlotModule],
     rank: int,
     base: LoadedBase,
-    gpu_grads: FlatGradBuffer,
+    gpu_grads_holder: list[FlatGradBuffer],
+    compute_done: torch.cuda.Event | None,
+    prev_pending: FlatGradBuffer | None,
     reuse: FlatGradBuffer | None,
     staging: StagingPool,
     *,
     allow_pin: bool = True,
     d2h_stream: torch.cuda.Stream | None = None,
-    d2h_executor: ThreadPoolExecutor | None = None,
 ) -> FlatGradBuffer:
-    """Masks unsupported GDN rows on GPU and copies the flat FP32 gradient slab
-    to host memory via pinned DMA (`D2`, asynchronously paced in 32 MiB slices
-    on `d2h_stream` / `d2h_executor` when provided) or double-buffered staging
-    (`D3`)."""
-    with torch.no_grad():
-        _mask_gdn_grads_gpu(enabled, gpu_grads, base.gdn_qkvz_dim)
-        dst = (
-            allocate_flat_cpu_grads(enabled, rank, base.device, allow_pin=allow_pin)
-            if reuse is None
-            else reuse
-        )
-        dst.wait_ready(check=False)
-        if dst.flat.numel() == 0:
-            return dst
-        if (
-            base.device.type == "cuda"
-            and dst.pinned
-            and d2h_stream is not None
-            and d2h_executor is not None
-        ):
-            with torch.cuda.device(base.device):
-                compute_done = torch.cuda.Event()
-                compute_done.record(torch.cuda.current_stream(base.device))
-            src_holder = [gpu_grads.flat]
-            dst.ready_future = d2h_executor.submit(
-                _copy_flat_d2h_paced,
-                src_holder,
-                dst.flat,
-                base.device,
-                d2h_stream,
-                compute_done,
-            )
-        elif base.device.type != "cuda" or dst.pinned:
-            dst.flat.copy_(gpu_grads.flat, non_blocking=False)
-        else:
-            _stream_d2h_staged(gpu_grads.flat, dst.flat, staging, base.device, accumulate=False)
-        return dst
+    """Masks unsupported GDN rows on GPU and flushes `gpu_grads_holder[0]` into
+    a host `FlatGradBuffer` (accumulating into `prev_pending` when present).
 
+    Always runs on the caller's dedicated `metrl-d2h` thread with paced 32 MiB
+    slices on `d2h_stream` so the GPU's DtoH Copy Engine drains between slices
+    without blocking `ComputeThread`, and drops the GPU tensor reference before
+    returning so VRAM is freed as soon as the `Future` completes.
+    """
+    gpu_grads: FlatGradBuffer | None = None
+    try:
+        gpu_grads = gpu_grads_holder.pop()
+        if base.device.type == "cuda" and d2h_stream is not None:
+            try:
+                with torch.no_grad(), torch.cuda.device(base.device):
+                    if compute_done is not None:
+                        d2h_stream.wait_event(compute_done)
+                    gpu_grads.flat.record_stream(d2h_stream)
+                    with torch.cuda.stream(d2h_stream):
+                        mask_gdn_grads_gpu(enabled, gpu_grads, base.gdn_qkvz_dim)
+                        n = int(gpu_grads.flat.numel())
+                        if prev_pending is None:
+                            dst = (
+                                allocate_flat_cpu_grads(
+                                    enabled, rank, base.device, allow_pin=allow_pin
+                                )
+                                if reuse is None
+                                else reuse
+                            )
+                            if n == 0:
+                                return dst
+                            if dst.pinned:
+                                for lo in range(0, n, _STAGING_HALF_FLOATS):
+                                    hi = min(lo + _STAGING_HALF_FLOATS, n)
+                                    dst.flat[lo:hi].copy_(gpu_grads.flat[lo:hi], non_blocking=True)
+                                    d2h_stream.synchronize()
+                            else:
+                                _stream_d2h_staged(
+                                    gpu_grads.flat,
+                                    dst.flat,
+                                    staging,
+                                    base.device,
+                                    accumulate=False,
+                                    stream=d2h_stream,
+                                )
+                            return dst
+                        if n > 0:
+                            _stream_d2h_staged(
+                                gpu_grads.flat,
+                                prev_pending.flat,
+                                staging,
+                                base.device,
+                                accumulate=True,
+                                stream=d2h_stream,
+                            )
+                        return prev_pending
+            except Exception:
+                with contextlib.suppress(Exception), torch.cuda.device(base.device):
+                    d2h_stream.synchronize()
+                raise
 
-def accumulate_grads_to_cpu(
-    enabled: Mapping[str, WrappedSlotModule],
-    base: LoadedBase,
-    gpu_grads: FlatGradBuffer,
-    pending: FlatGradBuffer,
-    staging: StagingPool,
-) -> None:
-    """Masks unsupported GDN rows on GPU and accumulates the flat FP32 slab into
-    an existing host `pending` buffer without allocating a second adapter copy."""
-    with torch.no_grad():
-        _mask_gdn_grads_gpu(enabled, gpu_grads, base.gdn_qkvz_dim)
-        if gpu_grads.flat.numel() == 0:
-            return
-        pending.wait_ready()
-        if base.device.type != "cuda":
-            pending.flat.add_(gpu_grads.flat.to(device="cpu", dtype=torch.float32))
-            return
-        _stream_d2h_staged(gpu_grads.flat, pending.flat, staging, base.device, accumulate=True)
+        with torch.no_grad():
+            mask_gdn_grads_gpu(enabled, gpu_grads, base.gdn_qkvz_dim)
+            n = int(gpu_grads.flat.numel())
+            if prev_pending is None:
+                dst = (
+                    allocate_flat_cpu_grads(enabled, rank, base.device, allow_pin=allow_pin)
+                    if reuse is None
+                    else reuse
+                )
+                if n > 0:
+                    dst.flat.copy_(gpu_grads.flat, non_blocking=False)
+                return dst
+            if n > 0:
+                prev_pending.flat.add_(gpu_grads.flat.to(device="cpu", dtype=torch.float32))
+            return prev_pending
+    finally:
+        del gpu_grads
+        gpu_grads_holder.clear()
 
 
 def _split_for_staging(

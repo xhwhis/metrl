@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
-use metrl_types::{ModelId, OrgId, Outcome, RequestId, Seq};
+use metrl_types::{ClusterId, ModelId, OrgId, Outcome, RequestId, Seq};
 use tokio_postgres::types::Json;
 
 use crate::view::{self, Columns};
@@ -38,13 +38,31 @@ pub struct RetainedTask {
 }
 
 impl Store {
+    /// Returns this database's cluster id, atomically recording `candidate` on
+    /// first call so every server replica converges on the same id.
+    pub async fn cluster_id(&self, candidate: ClusterId) -> Result<ClusterId, Report<MetaError>> {
+        crate::store::bounded(async {
+            let row = self
+                .client()
+                .await?
+                .query_one(
+                    include_str!("../../sql/ensure_cluster_id.sql"),
+                    &[&candidate.0],
+                )
+                .await
+                .change_context(MetaError::QUERY)?;
+            Ok(ClusterId(Columns::get(&row, "id")?))
+        })
+        .await
+    }
+
     /// The sweep lock, or `None` while another server holds it.
     pub async fn try_sweep(&self) -> Result<Option<Sweep>, Report<MetaError>> {
         // Out of the pool, so the session that holds the lock ends with the
         // sweep, even one that fails partway, and its raised statement timeout
         // never returns to the pool.
         let client = deadpool_postgres::Object::take(self.client().await?);
-        let locked = bounded(async {
+        let locked = bounded_sweep(async {
             let row = client
                 .query_one(include_str!("../../sql/try_sweep_lock.sql"), &[])
                 .await
@@ -56,7 +74,7 @@ impl Store {
             return Ok(None);
         }
         let timeout = format!("{}ms", STATEMENT_TIMEOUT.as_millis());
-        bounded(async {
+        bounded_sweep(async {
             client
                 .execute(
                     include_str!("../../sql/set_statement_timeout.sql"),
@@ -75,7 +93,7 @@ impl Sweep {
     /// Deletes auto checkpoints of models that ended and whose trainer dropped
     /// their state. Returns how many it deleted.
     pub async fn delete_ended_auto_checkpoints(&self) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_ended_auto_checkpoints.sql"),
@@ -90,7 +108,7 @@ impl Sweep {
     /// Deletes the tasks whose result expired `ttl` after it was recorded and
     /// that no trainer can replay. Returns how many it deleted.
     pub async fn delete_expired_tasks(&self, ttl: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_expired_tasks.sql"),
@@ -105,7 +123,7 @@ impl Sweep {
     /// Deletes the rows of servers that stopped `after` past their last
     /// renewal without deleting their own. Returns how many it deleted.
     pub async fn delete_dead_servers(&self, after: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_dead_servers.sql"),
@@ -120,7 +138,7 @@ impl Sweep {
     /// Deletes the rows of workers that stopped `after` past their last
     /// registration without unregistering. Returns how many it deleted.
     pub async fn delete_dead_workers(&self, after: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_dead_workers.sql"),
@@ -135,7 +153,7 @@ impl Sweep {
     /// Deletes the sessions that ended at least `after` ago, and their
     /// sampling sessions with them. Returns how many sessions it deleted.
     pub async fn delete_expired_sessions(&self, after: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_expired_sessions.sql"),
@@ -151,7 +169,7 @@ impl Sweep {
     /// checkpoints and finished uploads that have outlived `grace`. Returns
     /// how many it deleted.
     pub async fn delete_retired_prefixes(&self, grace: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_retired_prefixes.sql"),
@@ -166,7 +184,7 @@ impl Sweep {
     /// Deletes the checkpoints past their expiry. Returns how many it
     /// deleted.
     pub async fn delete_expired_checkpoints(&self) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             let row = self
                 .0
                 .query_one(
@@ -183,7 +201,7 @@ impl Sweep {
     /// Deletes client counters whose sampling session and checkpoint are both
     /// gone. Returns how many it deleted.
     pub async fn delete_expired_sampler_clones(&self) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_expired_sampler_clones.sql"),
@@ -198,7 +216,7 @@ impl Sweep {
     /// Deletes the uploads whose signed URLs expired. Returns how many it
     /// deleted.
     pub async fn delete_expired_uploads(&self) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             let row = self
                 .0
                 .query_one(include_str!("../../sql/delete_expired_uploads.sql"), &[])
@@ -214,7 +232,7 @@ impl Sweep {
     /// checkpoints, or checkpoints still reference. Returns how many it
     /// deleted.
     pub async fn delete_ended_models(&self, ttl: Duration) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_ended_models.sql"),
@@ -231,7 +249,7 @@ impl Sweep {
     pub async fn delete_expired_weight_copies(
         &self, ttl: Duration,
     ) -> Result<u64, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             self.0
                 .execute(
                     include_str!("../../sql/delete_expired_weight_copies.sql"),
@@ -246,7 +264,7 @@ impl Sweep {
     /// What every row still names, read in one snapshot, given results that
     /// expire `ttl` after they are recorded.
     pub async fn retained(&mut self, ttl: Duration) -> Result<Retained, Report<MetaError>> {
-        bounded(async {
+        bounded_sweep(async {
             let transaction = self
                 .0
                 .build_transaction()
@@ -299,7 +317,7 @@ fn retained_task(row: &impl Columns) -> Result<RetainedTask, Report<MetaError>> 
     })
 }
 
-async fn bounded<T>(
+async fn bounded_sweep<T>(
     statement: impl Future<Output = Result<T, Report<MetaError>>>,
 ) -> Result<T, Report<MetaError>> {
     tokio::time::timeout(STATEMENT_TIMEOUT, statement)

@@ -6,10 +6,12 @@ across orgs while Rust's worker `Gate` controls fair admission.
 """
 
 import asyncio
+import base64
 import contextlib
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from metrl.engines.sglang.adapter import SglangAdapterCache, SglangLoraBackend
 from metrl.worker import (
@@ -20,6 +22,7 @@ from metrl.worker import (
     SampleOptions,
     SampleResponse,
     SamplingParams,
+    TensorData,
     TopkLogprobs,
     uuid7,
 )
@@ -33,6 +36,15 @@ _MAX_UNIQUE_TARGET_TOKENS = 256
 
 
 @dataclass(frozen=True, slots=True)
+class RoutingConfig:
+    """MoE routing geometry recorded when `routing_replay = true`."""
+
+    num_layers: int
+    topk: int
+    num_experts: int
+
+
+@dataclass(frozen=True, slots=True)
 class LoadedBase:
     """One loaded SGLang base engine and its LoRA adapter cache."""
 
@@ -40,6 +52,7 @@ class LoadedBase:
     engine: SglangLoraBackend
     adapters: SglangAdapterCache
     dtype: torch.dtype
+    routing_replay: RoutingConfig | None = None
 
 
 class SglangSampler:
@@ -100,6 +113,7 @@ class SglangSampler:
                     prompt_top_k=prompt_top_k,
                     sample_top_k=sample_top_k,
                     token_ids_logprob=unique_targets or None,
+                    return_routed_experts=base.routing_replay is not None,
                 )
 
         if outputs is None or ctx.is_cancelled():
@@ -111,6 +125,7 @@ class SglangSampler:
             logprob_start_len=logprob_start_len,
             temperature=sampling_params.temperature,
             options=options,
+            routing_replay=base.routing_replay,
         )
 
 
@@ -205,6 +220,7 @@ async def _run_generate(
     prompt_top_k: int,
     sample_top_k: int,
     token_ids_logprob: list[int] | None,
+    return_routed_experts: bool = False,
 ) -> list[dict[str, object]] | None:
     rid = uuid7()
     # SGLang's own `n > 1` gives each sample a random request id that no abort
@@ -246,6 +262,7 @@ async def _run_generate(
                 logprob_start_len=logprob_start_len,
                 top_logprobs_num=prompt_top_k or None,
                 token_ids_logprob=token_ids_logprob,
+                return_routed_experts=return_routed_experts,
                 lora_path=lora_name,
                 rid=rids[0],
             )
@@ -270,6 +287,7 @@ async def _run_generate(
                 logprob_start_len=lp_starts,
                 top_logprobs_num=top_ks,
                 token_ids_logprob=target_ids,
+                return_routed_experts=return_routed_experts,
                 lora_path=lora_name,
                 rid=rids,
             )
@@ -325,6 +343,7 @@ def _build_response(
     logprob_start_len: int,
     temperature: float,
     options: SampleOptions,
+    routing_replay: RoutingConfig | None = None,
 ) -> SampleResponse:
     sequences: list[SampledSequence] = []
     for seq_idx, entry in enumerate(outputs):
@@ -366,12 +385,21 @@ def _build_response(
             seq_topk = _pack_topk(
                 top_rows[: len(tokens)], len(tokens), options.topk_sample_logprobs
             )
+        routed_experts = (
+            _extract_routed_experts(
+                meta_dict, routing_replay, max(0, prompt_len + len(tokens) - 1), seq_idx
+            )
+            if routing_replay is not None
+            else None
+        )
         sequences.append(
             SampledSequence(
                 tokens=tokens,
                 logprobs=logprobs,
                 stop_reason=stop_reason,
                 topk_logprobs=seq_topk,
+                routed_experts=routed_experts,
+                num_experts=routing_replay.num_experts if routed_experts is not None else None,
             )
         )
 
@@ -492,6 +520,46 @@ def _pack_topk(rows: list[object], length: int, k: int) -> TopkLogprobs:
             token_ids.extend([0] * pad)
             logprobs.extend([_MASK_LOGPROB] * pad)
     return TopkLogprobs(token_ids=token_ids, logprobs=logprobs, k=k, length=length)
+
+
+def _extract_routed_experts(
+    meta: dict[str, object],
+    cfg: RoutingConfig,
+    expected_rows: int,
+    seq_idx: int,
+) -> TensorData | None:
+    if expected_rows == 0:
+        return None
+    raw = meta.get("routed_experts")
+    if not isinstance(raw, str) or not raw:
+        raise RuntimeError(
+            f"SGLang omitted routed_experts for sequence {seq_idx} with routing_replay enabled"
+        )
+    try:
+        decoded = np.frombuffer(base64.b64decode(raw.encode("ascii")), dtype=np.int32)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"SGLang returned corrupt routed_experts for sequence {seq_idx}: {exc}"
+        ) from exc
+    stride = cfg.num_layers * cfg.topk
+    if decoded.size == 0 or decoded.size % stride != 0:
+        raise RuntimeError(
+            f"SGLang returned {decoded.size} routed_experts entries for sequence {seq_idx}, "
+            f"not a positive multiple of {cfg.num_layers}x{cfg.topk}"
+        )
+    total_tokens = decoded.size // stride
+    if total_tokens != expected_rows:
+        raise RuntimeError(
+            f"SGLang returned {total_tokens} routed_experts rows for sequence {seq_idx}, "
+            f"expected {expected_rows}"
+        )
+    if int(decoded.min()) < 0 or int(decoded.max()) >= cfg.num_experts:
+        raise RuntimeError(
+            f"SGLang returned out-of-range routed_experts id in sequence {seq_idx} "
+            f"(expected [0, {cfg.num_experts}))"
+        )
+    arr = np.ascontiguousarray(decoded.reshape(total_tokens, cfg.num_layers, cfg.topk), np.int16)
+    return TensorData.from_buffer(memoryview(arr), "int16", list(arr.shape))
 
 
 def _first_logprob(entry: object, context: str) -> float:

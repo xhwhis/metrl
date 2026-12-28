@@ -2,6 +2,7 @@
 //! in one actor.
 
 mod actor;
+mod checkpoint;
 mod dispatch;
 mod end;
 mod lease;

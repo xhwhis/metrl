@@ -57,10 +57,11 @@ and the macOS job, which `just test-mlx` runs.
   enforces this. Before adding a dependency, check crates.io or PyPI for the latest
   version and recent maintenance. Use caret ranges and commit lockfiles.
 - Multi-tenancy: every tenant row carries `org_id`, every tenant query filters by it,
-  cross-org access returns 404, and object keys start with `orgs/{org_id}/`. Shared
-  cluster rows (`workers`, `servers`) have no `org_id`. Cluster-wide work no tenant
-  reaches, such as the change stream and its scan, lease renewal, sweeps, and
-  `metrl-server` operator commands, may read and write across orgs.
+  cross-org access returns 404, and tenant object keys start with `orgs/{org_id}/`
+  (beside the root `cluster` marker). Shared cluster rows (`workers`, `servers`,
+  `cluster`) have no `org_id`. Cluster-wide work no tenant reaches, such as the change
+  stream and its scan, lease renewal, sweeps, and `metrl-server` operator commands, may
+  read and write across orgs.
 - Lint and type-check levels live only in the root config: `[workspace.lints]` in
   `Cargo.toml` and `clippy.toml`, `[tool.ruff]` / `[tool.ty]` in `pyproject.toml`, and
   `.deslop-please.allow`. Do not add suppressions to source code: no `#[allow]`,

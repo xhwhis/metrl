@@ -11,13 +11,20 @@ installed packages, and stays a no-op once upstream registers `qwen4_moe`.
 
 import concurrent.futures
 import contextlib
+import gc
 import logging
+import mmap
+import os
+import socket
+import warnings
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar, Self, cast
 
 import torch
+import torch.distributed
 import torch.nn.functional as F
 
 _LOG = logging.getLogger(__name__)
@@ -115,8 +122,9 @@ def register_qwen4_moe() -> None:
 def configure_qwen4_exp_config(model_config: object) -> bool:
     """Applies Qwen4-Exp-specific flags (`ple_freeze_ngram_embeddings = True`,
     `transformer.perform_initialization = False`) and returns True when
-    `model_config` is a `Qwen4ExpModelConfig` (which forbids activation
-    recomputation and CUDA graphs)."""
+    `model_config` is a `Qwen4ExpModelConfig`. That config rejects Megatron
+    Core's built-in `recompute_granularity`, so Metrl checkpoints each layer
+    after wrapping instead (`install_adaptive_recompute`)."""
     try:
         from megatron.bridge.models.qwen.modeling_qwen4_exp.model_config import (
             Qwen4ExpModelConfig,
@@ -141,9 +149,10 @@ def offload_frozen_ple_to_cpu(
     """Moves frozen Qwen4 PLE n-gram embedding tables (~38 GiB BF16) from GPU
     VRAM into host RAM.
 
-    `Qwen4ExpModelConfig` forbids activation recomputation; keeping the frozen
-    hashed n-gram lookup table in host RAM frees ~38 GiB of VRAM on a single
-    GPU while adding under a millisecond per step for `F.embedding` gathers.
+    Keeping the frozen hashed n-gram lookup table in host RAM frees ~38 GiB of
+    VRAM on a single GPU while adding under a millisecond per step for
+    `F.embedding` gathers. The decoder layers are checkpointed by
+    `install_adaptive_recompute` instead of Megatron Core's built-in recompute.
     When `copy_weights=False` (called before `load_hf_weights`), the host table
     is allocated uninitialized so shards stream straight into CPU RAM without
     a second 38 GiB GPU allocation.
@@ -180,6 +189,154 @@ def offload_frozen_ple_to_cpu(
     return offloaded
 
 
+def share_frozen_ple_across_local_ranks(
+    chunks: Sequence[torch.nn.Module],
+    group: torch.distributed.ProcessGroup | None,
+    *,
+    rank: int,
+    world_size: int,
+) -> int:
+    """Deduplicates host-RAM `_CpuNGramEmbedding` tables across SPMD ranks on
+    the same host via Linux `memfd_create` + `MAP_SHARED`, saving
+    `(local_world_size - 1) * 38 GiB` of host RAM on Qwen4 without relying on
+    `/dev/shm` mount size limits or leaving files behind on crash."""
+    if world_size <= 1 or group is None:
+        return 0
+    group_size = group.size()
+    if group_size <= 1:
+        return 0
+    group_rank = torch.distributed.get_rank(group)
+    memfd_create = getattr(os, "memfd_create", None)
+    if not callable(memfd_create):
+        return 0
+
+    tables: list[_CpuNGramEmbedding] = [
+        module
+        for chunk in chunks
+        for module in chunk.modules()
+        if isinstance(module, _CpuNGramEmbedding) and module.weight.device.type == "cpu"
+    ]
+    if not tables:
+        return 0
+
+    boot_id = ""
+    with contextlib.suppress(OSError):
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    pid_ns = ""
+    with contextlib.suppress(OSError):
+        pid_ns = str(Path("/proc/self/ns/pid").readlink())
+    my_key = (socket.gethostname(), boot_id, pid_ns)
+    host_keys: list[tuple[str, str, str] | None] = [None] * group_size
+    torch.distributed.all_gather_object(host_keys, my_key, group=group)
+    counts: dict[tuple[str, str, str], int] = {}
+    for key in host_keys:
+        if key is not None:
+            counts[key] = counts.get(key, 0) + 1
+    if max(counts.values(), default=0) <= 1:
+        return 0
+    same_host_ranks = [r for r, k in enumerate(host_keys) if k == my_key]
+    can_share_locally = len(same_host_ranks) > 1
+    local_leader = same_host_ranks[0]
+
+    shared_count = 0
+    for idx, table in enumerate(tables):
+        weight = table.weight.detach().contiguous()
+        nbytes = int(weight.numel()) * int(weight.element_size())
+        shape = tuple(weight.shape)
+        dtype = weight.dtype
+        leader_fd: int | None = None
+        leader_mm: mmap.mmap | None = None
+        meta_local: tuple[int, int, int, int, int] | None = None
+        if can_share_locally and group_rank == local_leader:
+            mm: mmap.mmap | None = None
+            shared_t: torch.Tensor | None = None
+            try:
+                leader_fd = int(cast(int, memfd_create(f"metrl-ple-{idx}")))
+                os.ftruncate(leader_fd, nbytes)
+                st = os.fstat(leader_fd)
+                mm = mmap.mmap(leader_fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                shared_t = torch.frombuffer(mm, dtype=torch.uint8).view(dtype).view(shape)
+                shared_t.copy_(weight)
+                table.weight = torch.nn.Parameter(shared_t, requires_grad=False)
+                table._shared_mmap = mm
+                leader_mm = mm
+                meta_local = (os.getpid(), leader_fd, st.st_dev, st.st_ino, st.st_size)
+            except OSError as exc:
+                _LOG.warning("skipping shared PLE memfd on leader rank %d: %s", group_rank, exc)
+                shared_t = None
+                if mm is not None:
+                    with contextlib.suppress(OSError, BufferError):
+                        mm.close()
+                if leader_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(leader_fd)
+                    leader_fd = None
+
+        del weight
+        gc.collect()
+        all_meta: list[tuple[int, int, int, int, int] | None] = [None] * group_size
+        torch.distributed.all_gather_object(all_meta, meta_local, group=group)
+        leader_info = all_meta[local_leader] if can_share_locally else None
+        if can_share_locally and group_rank != local_leader and leader_info is not None:
+            leader_pid, remote_fd, exp_dev, exp_ino, exp_size = leader_info
+            peer_fd: int | None = None
+            peer_mm: mmap.mmap | None = None
+            peer_t: torch.Tensor | None = None
+            try:
+                peer_fd = os.open(f"/proc/{leader_pid}/fd/{remote_fd}", os.O_RDONLY)
+                peer_st = os.fstat(peer_fd)
+                if (peer_st.st_dev, peer_st.st_ino, peer_st.st_size) != (
+                    exp_dev,
+                    exp_ino,
+                    exp_size,
+                ):
+                    raise OSError("shared PLE memfd stat mismatch across peers")
+                peer_mm = mmap.mmap(peer_fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="The given buffer is not writable",
+                        category=UserWarning,
+                    )
+                    peer_t = torch.frombuffer(peer_mm, dtype=torch.uint8).view(dtype).view(shape)
+                table.weight = torch.nn.Parameter(peer_t, requires_grad=False)
+                table._shared_mmap = peer_mm
+                shared_count += 1
+            except OSError as exc:
+                _LOG.warning(
+                    "rank %d failed to attach shared PLE memfd from pid %d: %s",
+                    group_rank,
+                    leader_pid,
+                    exc,
+                )
+                peer_t = None
+                if peer_mm is not None:
+                    with contextlib.suppress(OSError, BufferError):
+                        peer_mm.close()
+            finally:
+                if peer_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(peer_fd)
+        elif can_share_locally and group_rank == local_leader and leader_mm is not None:
+            shared_count += 1
+
+        gc.collect()
+        torch.distributed.barrier(group=group)
+        if leader_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(leader_fd)
+
+    if shared_count and group_rank == local_leader:
+        total_gib = sum(t.weight.numel() * t.weight.element_size() for t in tables) / (1 << 30)
+        _LOG.info(
+            "shared %d frozen PLE table(s) (%.2f GiB) across %d local rank(s) via memfd",
+            shared_count,
+            total_gib,
+            len(same_host_ranks),
+        )
+    return shared_count
+
+
 class _CpuNGramEmbedding(torch.nn.Module):
     """Host-RAM replacement for a TP=1 frozen `VocabParallelEmbedding` inside
     `NGramEmbedding`."""
@@ -195,6 +352,7 @@ class _CpuNGramEmbedding(torch.nn.Module):
         )
         self.weight = torch.nn.Parameter(host, requires_grad=False)
         self._pending_prefetch: Future[tuple[torch.Tensor, torch.cuda.Event | None]] | None = None
+        self._shared_mmap: mmap.mmap | None = None
 
     def _apply(
         self,
@@ -323,9 +481,12 @@ class PlePrefetcher:
         entry: _PleEntry,
         tokens_cpu: torch.Tensor,
         cu_seqlens_cpu: torch.Tensor | None,
+        cp_slice: tuple[int, int] | None = None,
     ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
         with torch.no_grad():
             ngram_ids = _compute_ngram_ids_cpu(tokens_cpu, cu_seqlens_cpu, entry)
+            if cp_slice is not None:
+                ngram_ids = ngram_ids[:, cp_slice[0] : cp_slice[1]].contiguous()
             rows = int(ngram_ids.numel())
             needed = rows * entry.head_dim
             if entry.pinned_event is not None:
@@ -366,11 +527,13 @@ class PlePrefetcher:
         self,
         tokens_cpu: torch.Tensor,
         cu_seqlens_cpu: torch.Tensor | None = None,
+        *,
+        cp_slice: tuple[int, int] | None = None,
     ) -> Generator[None, None, None]:
         try:
             for entry in self._entries:
                 entry.table._pending_prefetch = self._executor.submit(
-                    self._run_entry, entry, tokens_cpu, cu_seqlens_cpu
+                    self._run_entry, entry, tokens_cpu, cu_seqlens_cpu, cp_slice
                 )
             yield
         finally:

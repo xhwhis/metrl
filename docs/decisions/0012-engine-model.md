@@ -13,7 +13,8 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
   keeps loaded, and returns the loaded `Base` for each configured base
   (revision, arch, tokenizer, limits, and `lora_modules`, the input and output sizes and
   layer group of each module an adapter adapts by its PEFT path, against which servers
-  check uploaded adapters) with a `Trainer` and a `Sampler`.
+  check uploaded adapters) with a `Trainer`, a `Sampler`, and optional `follower` and
+  `close` lifecycle hooks (used for multi-GPU SPMD follower loops and clean shutdown).
 - `Trainer` and `Sampler` are async Protocols whose methods follow Tinker names:
   `create_model`, `forward`, `forward_backward`, `optim_step`,
   `save_weights_for_sampler`, and `sample`. Every call carries `model_id`.
@@ -38,7 +39,9 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 - Engines exchange tensors and metadata only: `save_weights_for_sampler` returns
   `AdapterWeights` (rank, alpha, target modules, and `TensorData` by PEFT name), and the
   worker's Rust runtime encodes and stores them; `sample` gets an `Adapter` whose
-  `load()` returns them decoded. Python never touches storage.
+  `load()` returns them decoded. Optional `int16` `routed_experts` tensors cross on
+  `Datum` and `SampledSequence` for MoE Rollout Routing Replay (R3). Python never touches
+  storage.
 - An engine raises `ValueError` for a request it cannot run as given; the message
   reaches the user. Any other exception is a server error, and its text stays in the
   worker log.
@@ -56,10 +59,11 @@ RPCs, heartbeats, and cancellation. Local development happens on Macs.
 - All engines in one package: every worker installs every ML stack.
 - Starting with a real engine only: fast deterministic E2E and chaos tests need a mock.
 - Rust parsing engine settings: every engine option would need a Rust field.
-- A call context with request id, seq, deadline, and `cancelled()`: a call that started
-  runs to the end, so an engine has nothing to cut short, and ids would invite engines
-  to key state on them instead of on `model_id`. The `Context` carries only the trace,
-  for `ctx.span` (decision 0016).
+- Passing request id, seq, or deadlines on `Context`: ids would invite engines to key
+  state on them instead of on `model_id`, and trainers never cut a started step short.
+  `Context` therefore carries only tracing (`ctx.span`, decision 0016) and cooperative
+  cancellation (`is_cancelled()` / `await ctx.wait_cancelled()`, used by samplers to
+  abort in-flight generations on `CancelSample`).
 
 ## Consequences
 

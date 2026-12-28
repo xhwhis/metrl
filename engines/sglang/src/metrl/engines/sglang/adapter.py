@@ -52,6 +52,7 @@ class SglangLoraBackend(Protocol):
         logprob_start_len: int | list[int] | None = None,
         top_logprobs_num: int | list[int] | None = None,
         token_ids_logprob: list[int] | list[list[int] | None] | None = None,
+        return_routed_experts: bool = False,
         lora_path: str | None,
         rid: str | list[str],
     ) -> object: ...

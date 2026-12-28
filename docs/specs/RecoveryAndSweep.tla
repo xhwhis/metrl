@@ -9,10 +9,13 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* Source mapping:
 \*   crates/server/src/model/dispatch.rs          -> StartAttempt, BindLookup, BindRPC,
 \*                                                   RecordWorker, ReplayStep, ExecuteRPC,
-\*                                                   ExecuteSave*, CommitTask, SaveAutoCkpt*,
+\*                                                   ExecuteSave*, CommitTask,
+\*                                                   StageAutoCkptRPC, FlushAutoCkpt*,
 \*                                                   RecordAutoCkpt
+\*   crates/server/src/model/actor.rs             -> independent background `sCkpt` task
 \*   crates/worker/src/training.rs                -> worker Bind, Execute, refresh_stale,
-\*                                                   Checkpoint, UploadState::flush
+\*                                                   StageCheckpoint, FlushCheckpoint,
+\*                                                   CheckpointSlots, UploadState::flush
 \*   crates/meta/sql/record_worker.sql            -> RecordWorker
 \*   crates/meta/sql/record_auto_checkpoint.sql   -> RecordAutoCkpt
 \*   crates/meta/sql/delete_expired_tasks.sql     -> SweepExpiredTask
@@ -76,9 +79,8 @@ VARIABLES
     wTaskUpload,       \* [Workers -> {"none", "part0", "part1", "written"}]
     wTaskAged,         \* [Workers -> BOOLEAN] (task first_put aged past UPLOAD_FRESH)
     wHist,             \* actual sequence of state-mutating seqs applied to the engine
-    wCkptPart,         \* [Workers -> {0, 1}] (1 = part1 uploaded, waiting to upload part2)
-    wCkptAged,         \* [Workers -> BOOLEAN] (auto-ckpt first_put aged past UPLOAD_FRESH)
-    \* Per-server actor state (crates/server/src/model/dispatch.rs)
+    wCkpt,             \* [Workers -> None \cup [gen, epoch, seq, hist, part, aged]] (independent CheckpointSlot)
+    \* Per-server actor state (crates/server/src/model/{actor,dispatch}.rs)
     sMode,
     sGen,
     sEpoch,
@@ -95,7 +97,7 @@ VARIABLES
     sOutcome,
     sOutGen,           \* [Servers -> 0..MaxGen] (prefix generation of task outcome being committed)
     sCommitAged,       \* [Servers -> BOOLEAN] (task commit retries aged past UPLOAD_FRESH + 5s)
-    sCkptRecAged,      \* [Servers -> BOOLEAN] (uploaded aged past UPLOAD_FRESH before record_auto_checkpoint)
+    sCkpt,             \* [Servers -> None \cup [mode: {"flush", "record"}, worker, epoch, seq, aged]]
     \* Ghost truth and safety violation flags
     committedOk,
     committedFailed,
@@ -109,8 +111,8 @@ VARIABLES
 vars == <<
     dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
     objPart1, objPart2, taskObjPart1, taskObjPart2,
-    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-    sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+    sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
     committedOk, committedFailed,
     badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
 >>
@@ -124,8 +126,7 @@ Modes == {
     "replaying",
     "executing",
     "committing",
-    "ckpt_save",
-    "ckpt_record"
+    "ckpt_stage"
 }
 
 WAt(w) == IF wLastSeq[w] > 0 THEN wLastSeq[w] ELSE wStart[w]
@@ -168,8 +169,7 @@ Init ==
     /\ wTaskUpload = [w \in Workers |-> "none"]
     /\ wTaskAged = [w \in Workers |-> FALSE]
     /\ wHist = [w \in Workers |-> <<>>]
-    /\ wCkptPart = [w \in Workers |-> 0]
-    /\ wCkptAged = [w \in Workers |-> FALSE]
+    /\ wCkpt = [w \in Workers |-> None]
     /\ sMode = [s \in Servers |-> "none"]
     /\ sGen = [s \in Servers |-> 0]
     /\ sEpoch = [s \in Servers |-> 0]
@@ -186,7 +186,7 @@ Init ==
     /\ sOutcome = [s \in Servers |-> "none"]
     /\ sOutGen = [s \in Servers |-> 0]
     /\ sCommitAged = [s \in Servers |-> FALSE]
-    /\ sCkptRecAged = [s \in Servers |-> FALSE]
+    /\ sCkpt = [s \in Servers |-> None]
     /\ committedOk = [q \in 1..MaxSeq |-> FALSE]
     /\ committedFailed = [q \in 1..MaxSeq |-> FALSE]
     /\ badStateAtCommit = FALSE
@@ -213,9 +213,9 @@ ClearActor(s) ==
     /\ sOutcome' = [sOutcome EXCEPT ![s] = "none"]
     /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
     /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
-    /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
+    /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
 
-ClearWorker(w) ==
+ClearWorkerBound(w) ==
     /\ wHeld' = [wHeld EXCEPT ![w] = FALSE]
     /\ wGen' = [wGen EXCEPT ![w] = 0]
     /\ wEpoch' = [wEpoch EXCEPT ![w] = 0]
@@ -226,8 +226,10 @@ ClearWorker(w) ==
     /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
     /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
     /\ wHist' = [wHist EXCEPT ![w] = <<>>]
-    /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-    /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
+
+ClearWorker(w) ==
+    /\ ClearWorkerBound(w)
+    /\ wCkpt' = [wCkpt EXCEPT ![w] = None]
 
 \* ---- Lease takeover and renewal ----
 
@@ -243,7 +245,7 @@ AcquireOrRenew(s) ==
     /\ dbGen' = newGen
     /\ dbWorkerEpoch' = IF sameGen THEN dbWorkerEpoch ELSE 0
     /\ IF sMode[s] /= "none" /\ sGen[s] = newGen THEN
-          UNCHANGED <<sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged>>
+          UNCHANGED <<sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt>>
        ELSE
           /\ sMode' = [sMode EXCEPT ![s] = "idle"]
           /\ sGen' = [sGen EXCEPT ![s] = newGen]
@@ -261,11 +263,11 @@ AcquireOrRenew(s) ==
           /\ sOutcome' = [sOutcome EXCEPT ![s] = "none"]
           /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
     /\ UNCHANGED <<
            dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -276,8 +278,8 @@ ExpireLease ==
     /\ UNCHANGED <<
            dbOwner, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -308,8 +310,8 @@ StartAttempt(s, w) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sGen, sApplied, sRecorded, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sGen, sApplied, sRecorded, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -328,8 +330,8 @@ BindLookup(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -348,26 +350,28 @@ BindRPC(s) ==
     /\ dbWorkerReg[w]
     /\ IF wHeld[w] /\ Newer(wGen[w], wEpoch[w], g, e) THEN
           /\ ClearActor(s)
-          /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged, missingCkptError>>
+          /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt, missingCkptError>>
        ELSE IF wHeld[w] /\ ~rebuild THEN
           /\ wGen' = [wGen EXCEPT ![w] = g]
           /\ wEpoch' = [wEpoch EXCEPT ![w] = e]
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = IF wCkpt[w] /= None /\ wCkpt[w].gen < g THEN None ELSE wCkpt[w]]
           /\ sAt' = [sAt EXCEPT ![s] = WAt(w)]
           /\ sMode' = [sMode EXCEPT ![s] = "recording_worker"]
           /\ UNCHANGED <<
-                 wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                 wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                  missingCkptError
              >>
        ELSE IF wHeld[w] /\ wLastSeq[w] = 0 /\ wStart[w] = srcSeq THEN
           \* Same-source rebuild reuse (training.rs)
           /\ wGen' = [wGen EXCEPT ![w] = g]
           /\ wEpoch' = [wEpoch EXCEPT ![w] = e]
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = IF wCkpt[w] /= None /\ wCkpt[w].gen < g THEN None ELSE wCkpt[w]]
           /\ sAt' = [sAt EXCEPT ![s] = wStart[w]]
           /\ sMode' = [sMode EXCEPT ![s] = "recording_worker"]
           /\ UNCHANGED <<
-                 wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                 wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                  missingCkptError
              >>
        ELSE
@@ -375,8 +379,8 @@ BindRPC(s) ==
              /\ missingCkptError' = (missingCkptError \/ (g = dbGen))
              /\ sMode' = [sMode EXCEPT ![s] = "idle"]
              /\ UNCHANGED <<
-                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                    sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged
+                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                    sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt
                 >>
           ELSE
              LET loadedHist == IF srcSeq = 0 THEN <<>>
@@ -392,12 +396,11 @@ BindRPC(s) ==
              /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
              /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
              /\ wHist' = [wHist EXCEPT ![w] = loadedHist]
-             /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-             /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
+             /\ wCkpt' = [wCkpt EXCEPT ![w] = None]
              /\ sAt' = [sAt EXCEPT ![s] = srcSeq]
              /\ sMode' = [sMode EXCEPT ![s] = "recording_worker"]
              /\ UNCHANGED <<
-                    sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                    sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                     missingCkptError
                 >>
     /\ UNCHANGED <<
@@ -424,7 +427,8 @@ BindRPCTimeoutAfterWork(s) ==
     /\ IF wHeld[w] /\ (~rebuild \/ (wLastSeq[w] = 0 /\ wStart[w] = srcSeq)) THEN
           /\ wGen' = [wGen EXCEPT ![w] = g]
           /\ wEpoch' = [wEpoch EXCEPT ![w] = e]
-          /\ UNCHANGED <<wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged>>
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = IF wCkpt[w] /= None /\ wCkpt[w].gen < g THEN None ELSE wCkpt[w]]
+          /\ UNCHANGED <<wHeld, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist>>
        ELSE
           LET loadedHist == IF srcSeq = 0 THEN <<>>
                             ELSE (CHOOSE o \in matchingP1 : TRUE).hist
@@ -439,13 +443,12 @@ BindRPCTimeoutAfterWork(s) ==
           /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
           /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
           /\ wHist' = [wHist EXCEPT ![w] = loadedHist]
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = None]
     /\ sMode' = [sMode EXCEPT ![s] = "idle"]
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -477,14 +480,14 @@ RecordWorker(s) ==
                 /\ sBound' = [sBound EXCEPT ![s] = TRUE]
                 /\ sMode' = [sMode EXCEPT ![s] = "executing"]
                 /\ UNCHANGED sReplayCur
-          /\ UNCHANGED <<sGen, sEpoch, sApplied, sWorker, sSeq, sSrcSeq, sSrcGen, sAt, sOutcome, sOutGen, sCommitAged, sCkptRecAged>>
+          /\ UNCHANGED <<sGen, sEpoch, sApplied, sWorker, sSeq, sSrcSeq, sSrcGen, sAt, sOutcome, sOutGen, sCommitAged, sCkpt>>
        ELSE
           /\ UNCHANGED <<dbWorker, dbWorkerEpoch>>
           /\ ClearActor(s)
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbApplied, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -505,18 +508,18 @@ ReplayStep(s) ==
              /\ sRecorded' = [sRecorded EXCEPT ![s] = None]
              /\ sMode' = [sMode EXCEPT ![s] = "idle"]
              /\ UNCHANGED <<
-                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                    sGen, sEpoch, sApplied, sWorker, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                    sGen, sEpoch, sApplied, sWorker, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                     replayDeadEnd
                 >>
           ELSE
              /\ replayDeadEnd' = (replayDeadEnd \/ (g = dbGen))
              /\ ClearActor(s)
-             /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged>>
+             /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt>>
        ELSE IF dbTask[r] = "pending" THEN
           UNCHANGED <<
-              wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-              sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+              wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+              sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
               replayDeadEnd
           >>
        ELSE IF dbTask[r] = "failed" \/ TaskKinds[r] \in {"noop", "save"} THEN
@@ -528,8 +531,8 @@ ReplayStep(s) ==
                 /\ sReplayCur' = [sReplayCur EXCEPT ![s] = r + 1]
                 /\ UNCHANGED <<sBound, sMode>>
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                  replayDeadEnd
              >>
        ELSE
@@ -537,18 +540,18 @@ ReplayStep(s) ==
           /\ IF ~wHeld[w] \/ wGen[w] /= g \/ wEpoch[w] /= e THEN
                 IF wHeld[w] /\ Newer(wGen[w], wEpoch[w], g, e) THEN
                    /\ ClearActor(s)
-                   /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged, replayDeadEnd>>
+                   /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt, replayDeadEnd>>
                 ELSE
                    /\ sBound' = [sBound EXCEPT ![s] = FALSE]
                    /\ sMode' = [sMode EXCEPT ![s] = "idle"]
                    /\ UNCHANGED <<
-                          wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                          sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                          wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                          sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                           replayDeadEnd
                       >>
              ELSE
                 /\ IF wLastSeq[w] = r THEN
-                      UNCHANGED <<wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged>>
+                      UNCHANGED <<wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt>>
                    ELSE IF r > WAt(w) THEN
                       /\ wLastSeq' = [wLastSeq EXCEPT ![w] = r]
                       /\ wLastOutcome' = [wLastOutcome EXCEPT ![w] = "ok"]
@@ -556,10 +559,9 @@ ReplayStep(s) ==
                       /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
                       /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
                       /\ wHist' = [wHist EXCEPT ![w] = Append(wHist[w], r)]
-                      /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-                      /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
+                      /\ UNCHANGED wCkpt
                    ELSE
-                      UNCHANGED <<wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged>>
+                      UNCHANGED <<wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt>>
                 /\ IF r + 1 = q THEN
                       /\ sBound' = [sBound EXCEPT ![s] = TRUE]
                       /\ sMode' = [sMode EXCEPT ![s] = "executing"]
@@ -569,7 +571,7 @@ ReplayStep(s) ==
                       /\ UNCHANGED <<sBound, sMode>>
                 /\ UNCHANGED <<
                        wHeld, wGen, wEpoch, wStart,
-                       sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                       sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                        replayDeadEnd
                    >>
     /\ UNCHANGED <<
@@ -597,7 +599,7 @@ ReplayFailedOnWorker(s) ==
     /\ wGen[w] = g
     /\ wEpoch[w] = e
     /\ r > WAt(w)
-    /\ ClearWorker(w)
+    /\ ClearWorkerBound(w)
     /\ sOutcome' = [sOutcome EXCEPT ![s] = "failed"]
     /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
     /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
@@ -605,7 +607,8 @@ ReplayFailedOnWorker(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+           wCkpt,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -623,13 +626,13 @@ ExecuteRPC(s, failKind) ==
     /\ IF ~wHeld[w] \/ wGen[w] /= g \/ wEpoch[w] /= e THEN
           IF wHeld[w] /\ Newer(wGen[w], wEpoch[w], g, e) THEN
              /\ ClearActor(s)
-             /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged, keptMissingTask>>
+             /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt, keptMissingTask>>
           ELSE
              /\ sBound' = [sBound EXCEPT ![s] = FALSE]
              /\ sMode' = [sMode EXCEPT ![s] = "idle"]
              /\ UNCHANGED <<
-                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                    sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                    wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                    sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                     keptMissingTask
                 >>
        ELSE IF CheckKept /\ wLastSeq[w] = q /\ (~isMultiSave \/ wLastOutcome[w] = "failed") THEN
@@ -638,8 +641,8 @@ ExecuteRPC(s, failKind) ==
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
           /\ sMode' = [sMode EXCEPT ![s] = "committing"]
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
                  keptMissingTask
              >>
        ELSE IF CheckKept /\ wLastSeq[w] = q /\ isMultiSave THEN
@@ -649,12 +652,12 @@ ExecuteRPC(s, failKind) ==
           /\ keptMissingTask' = TRUE
           /\ sMode' = [sMode EXCEPT ![s] = "idle"]
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged
+                 wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt
              >>
        ELSE IF q <= WAt(w) THEN
           /\ ClearActor(s)
-          /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged, keptMissingTask>>
+          /\ UNCHANGED <<wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt, keptMissingTask>>
        ELSE IF isMultiSave /\ failKind \in {"ok", "ok_timeout"} THEN
           \* Handled by ExecuteSaveRun -> ExecuteSavePart1 -> ExecuteSavePart2
           FALSE
@@ -665,15 +668,13 @@ ExecuteRPC(s, failKind) ==
           /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
           /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
           /\ wHist' = [wHist EXCEPT ![w] = IF TaskKinds[q] = "step" THEN Append(wHist[w], q) ELSE wHist[w]]
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
           /\ sOutcome' = [sOutcome EXCEPT ![s] = "ok"]
           /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
           /\ sMode' = [sMode EXCEPT ![s] = "committing"]
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+                 wHeld, wGen, wEpoch, wStart, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
                  keptMissingTask
              >>
        ELSE IF failKind = "ok_timeout" THEN
@@ -683,12 +684,10 @@ ExecuteRPC(s, failKind) ==
           /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
           /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
           /\ wHist' = [wHist EXCEPT ![w] = IF TaskKinds[q] = "step" THEN Append(wHist[w], q) ELSE wHist[w]]
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
           /\ sMode' = [sMode EXCEPT ![s] = "idle"]
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+                 wHeld, wGen, wEpoch, wStart, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
                  keptMissingTask
              >>
        ELSE IF failKind = "clean_fail" THEN
@@ -697,25 +696,24 @@ ExecuteRPC(s, failKind) ==
           /\ wLastOutGen' = [wLastOutGen EXCEPT ![w] = 0]
           /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "none"]
           /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
           /\ sOutcome' = [sOutcome EXCEPT ![s] = "failed"]
           /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
           /\ sMode' = [sMode EXCEPT ![s] = "committing"]
           /\ UNCHANGED <<
-                 wHeld, wGen, wEpoch, wStart, wHist,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+                 wHeld, wGen, wEpoch, wStart, wHist, wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
                  keptMissingTask
              >>
        ELSE
-          /\ ClearWorker(w)
+          /\ ClearWorkerBound(w)
           /\ sOutcome' = [sOutcome EXCEPT ![s] = "failed"]
           /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
           /\ sMode' = [sMode EXCEPT ![s] = "committing"]
           /\ UNCHANGED <<
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+                 wCkpt,
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
                  keptMissingTask
              >>
     /\ UNCHANGED <<
@@ -747,13 +745,11 @@ ExecuteSaveRun(s) ==
     /\ wLastOutGen' = [wLastOutGen EXCEPT ![w] = g]
     /\ wTaskUpload' = [wTaskUpload EXCEPT ![w] = "part0"]
     /\ wTaskAged' = [wTaskAged EXCEPT ![w] = FALSE]
-    /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-    /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wHist,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -781,8 +777,8 @@ ExecuteSavePart1(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -820,8 +816,8 @@ ExecuteSavePart2(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkptPart, wCkptAged,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkpt,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -859,8 +855,8 @@ ExecuteSaveKept(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkptPart, wCkptAged,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wHist, wCkpt,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -885,8 +881,8 @@ ExecuteSaveTimeout(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -919,8 +915,8 @@ AgeTaskObjects(q, og) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -940,7 +936,7 @@ CommitTask(s) ==
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
           /\ UNCHANGED <<
                  dbTask, dbTaskOutGen, dbApplied, committedOk, committedFailed, badStateAtCommit, outcomeFlipped,
-                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCkptRecAged
+                 sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCkpt
              >>
        ELSE IF g = dbGen THEN
           /\ IF dbTask[q] = "pending" /\ dbApplied < q THEN
@@ -962,19 +958,18 @@ CommitTask(s) ==
           /\ sKept' = [sKept EXCEPT ![s] = FALSE]
           /\ sOutGen' = [sOutGen EXCEPT ![s] = 0]
           /\ sCommitAged' = [sCommitAged EXCEPT ![s] = FALSE]
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
-          /\ IF out = "ok" /\ TaskKinds[q] = "step" /\ sBound[s] THEN
-                sMode' = [sMode EXCEPT ![s] = "ckpt_save"]
+          /\ IF out = "ok" /\ TaskKinds[q] = "step" /\ sBound[s] /\ sCkpt[s] = None THEN
+                sMode' = [sMode EXCEPT ![s] = "ckpt_stage"]
              ELSE
                 sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ UNCHANGED <<sGen, sEpoch, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sOutcome>>
+          /\ UNCHANGED <<sGen, sEpoch, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sOutcome, sCkpt>>
        ELSE
           /\ UNCHANGED <<dbTask, dbTaskOutGen, dbApplied, committedOk, committedFailed, badStateAtCommit, outcomeFlipped>>
           /\ ClearActor(s)
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbWorker, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
            badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd
        >>
 
@@ -1006,179 +1001,221 @@ CommitTimeoutAfterDB(s) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbWorker, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
 
-\* Single-step auto checkpoint upload (used when ModelMultiFileUpload = FALSE for fast 3-step trim/noop checks)
-SaveAutoCkptRPC(s) ==
+\* Synchronous phase: snapshot model state into worker's independent CheckpointSlot
+\* while next task waits, then return `sMode` to "idle" so seq+1 overlaps flush/record.
+StageAutoCkptRPC(s) ==
     LET w == sWorker[s]
         g == sGen[s]
         e == sEpoch[s]
         q == sSeq[s]
     IN
-    /\ ~ModelMultiFileUpload
-    /\ sMode[s] = "ckpt_save"
+    /\ sMode[s] = "ckpt_stage"
     /\ IF ~dbWorkerReg[w] THEN
           /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ UNCHANGED <<objPart1, objPart2, sBound, badAutoCkptState>>
+          /\ UNCHANGED <<wCkpt, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt, badAutoCkptState>>
        ELSE IF ~wHeld[w] \/ wGen[w] /= g \/ wEpoch[w] /= e THEN
           IF wHeld[w] /\ Newer(wGen[w], wEpoch[w], g, e) THEN
              /\ ClearActor(s)
-             /\ UNCHANGED <<objPart1, objPart2, badAutoCkptState>>
+             /\ UNCHANGED <<wCkpt, badAutoCkptState>>
           ELSE
              /\ sBound' = [sBound EXCEPT ![s] = FALSE]
              /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-             /\ UNCHANGED <<objPart1, objPart2, badAutoCkptState>>
+             /\ UNCHANGED <<wCkpt, sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt, badAutoCkptState>>
        ELSE IF WAt(w) /= q THEN
           /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ UNCHANGED <<objPart1, objPart2, sBound, badAutoCkptState>>
+          /\ UNCHANGED <<wCkpt, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt, badAutoCkptState>>
        ELSE
-          /\ objPart1' = {o \in objPart1 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, hist |-> wHist[w], aged |-> FALSE]}
-          /\ objPart2' = {o \in objPart2 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, aged |-> FALSE]}
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = [gen |-> g, epoch |-> e, seq |-> q, hist |-> wHist[w], part |-> 0, aged |-> FALSE]]
           /\ badAutoCkptState' = (badAutoCkptState \/ (wHist[w] /= CanonicalHist(q)))
-          /\ sMode' = [sMode EXCEPT ![s] = "ckpt_record"]
-          /\ UNCHANGED sBound
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = [mode |-> "flush", worker |-> w, epoch |-> e, seq |-> q, aged |-> FALSE]]
+          /\ sMode' = [sMode EXCEPT ![s] = "idle"]
+          /\ UNCHANGED <<sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
-           taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           objPart1, objPart2, taskObjPart1, taskObjPart2,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
            committedOk, committedFailed,
            badStateAtCommit, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
 
-\* Multi-file auto checkpoint upload: part 1 (weights), optional aging past UPLOAD_FRESH / sweep.grace,
-\* then part 2 (manifest) which restarts from part 1 when aged (training.rs UploadState::flush).
-SaveAutoCkptPart1(s) ==
-    LET w == sWorker[s]
-        g == sGen[s]
-        e == sEpoch[s]
-        q == sSeq[s]
-    IN
-    /\ ModelMultiFileUpload
-    /\ sMode[s] = "ckpt_save"
-    /\ IF ~dbWorkerReg[w] THEN
-          /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ UNCHANGED <<objPart1, wCkptPart, wCkptAged, sBound, badAutoCkptState>>
-       ELSE IF ~wHeld[w] \/ wGen[w] /= g \/ wEpoch[w] /= e THEN
-          IF wHeld[w] /\ Newer(wGen[w], wEpoch[w], g, e) THEN
+\* Single-step async flush (used when ModelMultiFileUpload = FALSE for fast 3-step trim/noop checks).
+\* Runs concurrently with subsequent tasks on `s` and uploads the frozen snapshot `wCkpt[w].hist`.
+FlushAutoCkptRPC(s) ==
+    /\ ~ModelMultiFileUpload
+    /\ sMode[s] /= "none"
+    /\ sCkpt[s] /= None
+    /\ sCkpt[s].mode = "flush"
+    /\ LET c == sCkpt[s]
+           w == c.worker
+           g == sGen[s]
+           e == c.epoch
+           q == c.seq
+           matches == wCkpt[w] /= None /\ wCkpt[w].gen = g /\ wCkpt[w].epoch = e /\ wCkpt[w].seq = q
+           newerGen == (wCkpt[w] /= None /\ wCkpt[w].gen > g) \/ (wHeld[w] /\ wGen[w] > g)
+       IN
+       IF ~dbWorkerReg[w] THEN
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+          /\ UNCHANGED <<objPart1, objPart2, sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, badAutoCkptState>>
+       ELSE IF ~matches THEN
+          IF newerGen THEN
              /\ ClearActor(s)
-             /\ UNCHANGED <<objPart1, wCkptPart, wCkptAged, badAutoCkptState>>
+             /\ UNCHANGED <<objPart1, objPart2, badAutoCkptState>>
           ELSE
-             /\ sBound' = [sBound EXCEPT ![s] = FALSE]
-             /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-             /\ UNCHANGED <<objPart1, wCkptPart, wCkptAged, badAutoCkptState>>
-       ELSE IF WAt(w) /= q THEN
-          /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ UNCHANGED <<objPart1, wCkptPart, wCkptAged, sBound, badAutoCkptState>>
+             /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+             /\ UNCHANGED <<objPart1, objPart2, sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, badAutoCkptState>>
        ELSE
-          /\ wCkptPart[w] = 0
-          /\ objPart1' = {o \in objPart1 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, hist |-> wHist[w], aged |-> FALSE]}
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 1]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
-          /\ badAutoCkptState' = (badAutoCkptState \/ (wHist[w] /= CanonicalHist(q)))
-          /\ UNCHANGED <<sMode, sBound>>
+          /\ objPart1' = {o \in objPart1 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, hist |-> wCkpt[w].hist, aged |-> FALSE]}
+          /\ objPart2' = {o \in objPart2 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, aged |-> FALSE]}
+          /\ badAutoCkptState' = (badAutoCkptState \/ (wCkpt[w].hist /= CanonicalHist(q)))
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = [c EXCEPT !.mode = "record", !.aged = FALSE]]
+          /\ UNCHANGED <<sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
+    /\ UNCHANGED <<
+           dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
+           taskObjPart1, taskObjPart2,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           committedOk, committedFailed,
+           badStateAtCommit, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
+       >>
+
+\* Multi-file async auto checkpoint upload: part 1 (weights), optional aging past UPLOAD_FRESH / sweep.grace,
+\* then part 2 (manifest) which restarts from part 1 when aged (training.rs UploadState::flush).
+FlushAutoCkptPart1(s) ==
+    /\ ModelMultiFileUpload
+    /\ sMode[s] /= "none"
+    /\ sCkpt[s] /= None
+    /\ sCkpt[s].mode = "flush"
+    /\ LET c == sCkpt[s]
+           w == c.worker
+           g == sGen[s]
+           e == c.epoch
+           q == c.seq
+           matches == wCkpt[w] /= None /\ wCkpt[w].gen = g /\ wCkpt[w].epoch = e /\ wCkpt[w].seq = q
+           newerGen == (wCkpt[w] /= None /\ wCkpt[w].gen > g) \/ (wHeld[w] /\ wGen[w] > g)
+       IN
+       IF ~dbWorkerReg[w] THEN
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+          /\ UNCHANGED <<objPart1, wCkpt, sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, badAutoCkptState>>
+       ELSE IF ~matches THEN
+          IF newerGen THEN
+             /\ ClearActor(s)
+             /\ UNCHANGED <<objPart1, wCkpt, badAutoCkptState>>
+          ELSE
+             /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+             /\ UNCHANGED <<objPart1, wCkpt, sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, badAutoCkptState>>
+       ELSE
+          /\ wCkpt[w].part = 0
+          /\ objPart1' = {o \in objPart1 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, hist |-> wCkpt[w].hist, aged |-> FALSE]}
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = [wCkpt[w] EXCEPT !.part = 1, !.aged = FALSE]]
+          /\ badAutoCkptState' = (badAutoCkptState \/ (wCkpt[w].hist /= CanonicalHist(q)))
+          /\ UNCHANGED <<sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt>>
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart2, taskObjPart1, taskObjPart2,
            wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
            committedOk, committedFailed,
            badStateAtCommit, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
 
 AgeAutoCkptUpload(s) ==
-    LET w == sWorker[s]
-        g == sGen[s]
-        e == sEpoch[s]
-        q == sSeq[s]
-    IN
     /\ ModelMultiFileUpload
-    /\ IF sMode[s] = "ckpt_save" /\ wHeld[w] /\ wGen[w] = g /\ wEpoch[w] = e /\ wCkptPart[w] = 1 /\ ~wCkptAged[w] THEN
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = TRUE]
+    /\ sMode[s] /= "none"
+    /\ sCkpt[s] /= None
+    /\ LET c == sCkpt[s]
+           w == c.worker
+           g == sGen[s]
+           e == c.epoch
+           q == c.seq
+           matches == wCkpt[w] /= None /\ wCkpt[w].gen = g /\ wCkpt[w].epoch = e /\ wCkpt[w].seq = q
+       IN
+       IF c.mode = "flush" /\ matches /\ wCkpt[w].part = 1 /\ ~wCkpt[w].aged THEN
+          /\ wCkpt' = [wCkpt EXCEPT ![w] = [wCkpt[w] EXCEPT !.aged = TRUE]]
           /\ objPart1' = {IF o.seq = q /\ o.gen = g THEN [o EXCEPT !.aged = TRUE] ELSE o : o \in objPart1}
-          /\ UNCHANGED <<objPart2, sCkptRecAged>>
-       ELSE IF sMode[s] = "ckpt_record" /\ ~sCkptRecAged[s] THEN
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = TRUE]
+          /\ UNCHANGED <<objPart2, sCkpt>>
+       ELSE IF c.mode = "record" /\ ~c.aged THEN
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = [c EXCEPT !.aged = TRUE]]
           /\ objPart1' = {IF o.seq = q /\ o.gen = g THEN [o EXCEPT !.aged = TRUE] ELSE o : o \in objPart1}
           /\ objPart2' = {IF o.seq = q /\ o.gen = g THEN [o EXCEPT !.aged = TRUE] ELSE o : o \in objPart2}
-          /\ UNCHANGED wCkptAged
+          /\ UNCHANGED wCkpt
        ELSE
           FALSE
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
            sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
 
-SaveAutoCkptPart2(s) ==
-    LET w == sWorker[s]
-        g == sGen[s]
-        e == sEpoch[s]
-        q == sSeq[s]
-    IN
+FlushAutoCkptPart2(s) ==
     /\ ModelMultiFileUpload
-    /\ sMode[s] = "ckpt_save"
-    /\ dbWorkerReg[w]
-    /\ wHeld[w]
-    /\ wGen[w] = g
-    /\ wEpoch[w] = e
-    /\ WAt(w) = q
-    /\ wCkptPart[w] = 1
-    /\ IF RefreshStaleUpload /\ wCkptAged[w] THEN
-          \* Stale upload past UPLOAD_FRESH: restart from part 1 before part 2.
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
-          /\ UNCHANGED <<objPart2, sMode, sCkptRecAged>>
-       ELSE
-          /\ objPart2' = {o \in objPart2 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, aged |-> FALSE]}
-          /\ wCkptPart' = [wCkptPart EXCEPT ![w] = 0]
-          /\ wCkptAged' = [wCkptAged EXCEPT ![w] = FALSE]
-          /\ sMode' = [sMode EXCEPT ![s] = "ckpt_record"]
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
+    /\ sMode[s] /= "none"
+    /\ sCkpt[s] /= None
+    /\ sCkpt[s].mode = "flush"
+    /\ LET c == sCkpt[s]
+           w == c.worker
+           g == sGen[s]
+           e == c.epoch
+           q == c.seq
+       IN
+       /\ dbWorkerReg[w]
+       /\ wCkpt[w] /= None
+       /\ wCkpt[w].gen = g
+       /\ wCkpt[w].epoch = e
+       /\ wCkpt[w].seq = q
+       /\ wCkpt[w].part = 1
+       /\ IF RefreshStaleUpload /\ wCkpt[w].aged THEN
+             \* Stale upload past UPLOAD_FRESH: restart from part 1 before part 2.
+             /\ wCkpt' = [wCkpt EXCEPT ![w] = [wCkpt[w] EXCEPT !.part = 0, !.aged = FALSE]]
+             /\ UNCHANGED <<objPart2, sCkpt>>
+          ELSE
+             /\ objPart2' = {o \in objPart2 : ~(o.seq = q /\ o.gen = g)} \cup {[seq |-> q, gen |-> g, aged |-> FALSE]}
+             /\ wCkpt' = [wCkpt EXCEPT ![w] = [wCkpt[w] EXCEPT !.part = 0, !.aged = FALSE]]
+             /\ sCkpt' = [sCkpt EXCEPT ![s] = [c EXCEPT !.mode = "record", !.aged = FALSE]]
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, taskObjPart1, taskObjPart2,
            wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist,
-           sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
 
 RecordAutoCkpt(s) ==
-    LET g == sGen[s]
-        q == sSeq[s]
-    IN
-    /\ sMode[s] = "ckpt_record"
-    /\ IF RefreshStaleUpload /\ sCkptRecAged[s] THEN
+    /\ sMode[s] /= "none"
+    /\ sCkpt[s] /= None
+    /\ sCkpt[s].mode = "record"
+    /\ LET c == sCkpt[s]
+           g == sGen[s]
+           q == c.seq
+       IN
+       IF RefreshStaleUpload /\ c.aged THEN
           \* Database retries outlasted UPLOAD_FRESH: give up rather than commit a possibly-swept prefix.
-          /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
-          /\ UNCHANGED <<dbAutoCkpts, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+          /\ UNCHANGED <<dbAutoCkpts, sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
        ELSE IF g = dbGen THEN
-          LET alreadySeq == \E c \in dbAutoCkpts : c.seq = q
+          LET alreadySeq == \E x \in dbAutoCkpts : x.seq = q
               withNew == IF alreadySeq THEN dbAutoCkpts ELSE dbAutoCkpts \cup {[seq |-> q, gen |-> g]}
-              olderSeqs == {c.seq : c \in {x \in withNew : x.seq < q}}
+              olderSeqs == {x.seq : x \in {y \in withNew : y.seq < q}}
               trimmed == IF olderSeqs = {} THEN withNew
                          ELSE LET prevMax == CHOOSE m \in olderSeqs : \A k \in olderSeqs : k <= m
-                              IN {c \in withNew : c.seq >= prevMax}
+                              IN {x \in withNew : x.seq >= prevMax}
           IN
           /\ dbAutoCkpts' = trimmed
-          /\ sMode' = [sMode EXCEPT ![s] = "idle"]
-          /\ sCkptRecAged' = [sCkptRecAged EXCEPT ![s] = FALSE]
-          /\ UNCHANGED <<sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
+          /\ sCkpt' = [sCkpt EXCEPT ![s] = None]
+          /\ UNCHANGED <<sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged>>
        ELSE
           /\ UNCHANGED dbAutoCkpts
           /\ ClearActor(s)
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1192,8 +1229,8 @@ WorkerPartition(w) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1205,7 +1242,7 @@ WorkerCrash(w) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1216,8 +1253,8 @@ WorkerRegister(w) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1231,8 +1268,8 @@ SweepExpiredTask(q) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1242,13 +1279,13 @@ SweepUnreferencedPart1(o) ==
     /\ [seq |-> o.seq, gen |-> o.gen] \notin dbAutoCkpts
     /\ (~RespectGrace
         \/ o.aged
-        \/ ~(\E s \in Servers : sMode[s] \in {"ckpt_save", "ckpt_record"} /\ sSeq[s] = o.seq /\ sGen[s] = o.gen))
+        \/ ~(\E s \in Servers : sMode[s] /= "none" /\ sCkpt[s] /= None /\ sCkpt[s].seq = o.seq /\ sGen[s] = o.gen))
     /\ objPart1' = objPart1 \ {o}
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart2, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1258,13 +1295,13 @@ SweepUnreferencedPart2(o) ==
     /\ [seq |-> o.seq, gen |-> o.gen] \notin dbAutoCkpts
     /\ (~RespectGrace
         \/ o.aged
-        \/ ~(\E s \in Servers : sMode[s] \in {"ckpt_save", "ckpt_record"} /\ sSeq[s] = o.seq /\ sGen[s] = o.gen))
+        \/ ~(\E s \in Servers : sMode[s] /= "none" /\ sCkpt[s] /= None /\ sCkpt[s].seq = o.seq /\ sGen[s] = o.gen))
     /\ objPart2' = objPart2 \ {o}
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, taskObjPart1, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1282,8 +1319,8 @@ SweepUnreferencedTaskPart1(o) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart2,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1297,8 +1334,8 @@ SweepUnreferencedTaskPart2(o) ==
     /\ UNCHANGED <<
            dbOwner, dbLeaseValid, dbGen, dbWorkerEpoch, dbApplied, dbWorker, dbTask, dbTaskOutGen, dbAutoCkpts, dbWorkerReg,
            objPart1, objPart2, taskObjPart1,
-           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkptPart, wCkptAged,
-           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkptRecAged,
+           wHeld, wGen, wEpoch, wStart, wLastSeq, wLastOutcome, wLastOutGen, wTaskUpload, wTaskAged, wHist, wCkpt,
+           sMode, sGen, sEpoch, sApplied, sWorker, sRecorded, sBound, sSeq, sSrcSeq, sSrcGen, sAt, sReplayCur, sKept, sOutcome, sOutGen, sCommitAged, sCkpt,
            committedOk, committedFailed,
            badStateAtCommit, badAutoCkptState, missingCkptError, keptMissingTask, replayDeadEnd, outcomeFlipped
        >>
@@ -1322,10 +1359,11 @@ Next ==
         \/ ExecuteSaveTimeout(s)
         \/ CommitTask(s)
         \/ CommitTimeoutAfterDB(s)
-        \/ SaveAutoCkptRPC(s)
-        \/ SaveAutoCkptPart1(s)
+        \/ StageAutoCkptRPC(s)
+        \/ FlushAutoCkptRPC(s)
+        \/ FlushAutoCkptPart1(s)
         \/ AgeAutoCkptUpload(s)
-        \/ SaveAutoCkptPart2(s)
+        \/ FlushAutoCkptPart2(s)
         \/ RecordAutoCkpt(s)
     \/ \E q \in 1..MaxSeq, og \in 1..MaxGen : AgeTaskObjects(q, og)
     \/ \E w \in Workers :

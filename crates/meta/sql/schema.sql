@@ -1,3 +1,11 @@
+-- Identifies this database to its object store so a second database pointed at
+-- the same bucket or prefix refuses to start or sweep another cluster's files.
+-- Not published.
+CREATE TABLE cluster (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    id uuid NOT NULL
+);
+
 CREATE TABLE orgs (
     -- Object keys start with `orgs/{id}/`, so an id must not reach outside its
     -- prefix.

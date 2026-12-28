@@ -2,13 +2,16 @@
 
 Enables Megatron-Core and Transformer Engine zero-overhead built-in fusions
 (`bias_activation_fusion`, `moe_router_fusion`, and post-wrap single-slot
-`moe_permute_fusion`) across every per-layer config object, and installs
-per-instance `@torch.compile` kernels (dynamic only on the flattened token
-dimension via `torch._dynamo.mark_dynamic`, keeping feature widths static for
-Inductor vectorization) for the three heavyweight unfused non-GEMM hotspots:
-- `GatedResidualHyperConnection._inject`
-- `GatedResidualHyperConnection` `mix_residual_streams`
-- `Qwen4ExpGatedDeltaNet._apply_gated_norm` (fused RMSNorm + sigmoid gate)
+`moe_permute_fusion`) across every per-layer config object, and installs direct
+64-bit Triton kernels plus per-instance `@torch.compile` kernels (dynamic only
+on the flattened token dimension via `torch._dynamo.mark_dynamic`, keeping
+feature widths static for Inductor vectorization) for heavyweight unfused
+non-GEMM hotspots:
+- `GatedResidualHyperConnection._inject` (Triton kernel)
+- `GatedResidualHyperConnection` grouped RMSNorm (64-bit Triton kernel) and
+  `mix_residual_streams` (`@torch.compile`)
+- `Qwen4ExpGatedDeltaNet._apply_gated_norm` (fused RMSNorm + sigmoid gate) and
+  length-invariant 64-bit Triton Q/K `l2norm` for `GatedDeltaNet`
 """
 
 import logging
@@ -20,6 +23,14 @@ from typing import Protocol, cast
 import torch
 import torch._dynamo
 import torch.nn.functional as F
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAVE_TRITON = True
+except ImportError:
+    _HAVE_TRITON = False
 
 _LOG = logging.getLogger(__name__)
 
@@ -34,6 +45,7 @@ class NonGemmFusions:
     hc_inject_modules: int = 0
     hc_mix_modules: int = 0
     gdn_norm_modules: int = 0
+    gdn_l2norm_modules: int = 0
 
     def any_active(self) -> bool:
         return bool(
@@ -43,6 +55,7 @@ class NonGemmFusions:
             or self.hc_inject_modules
             or self.hc_mix_modules
             or self.gdn_norm_modules
+            or self.gdn_l2norm_modules
         )
 
 
@@ -81,8 +94,9 @@ def install_non_gemm_fusions(
     *,
     permute_fusion_layers: frozenset[int] = frozenset(),
 ) -> NonGemmFusions:
-    """Activates safe built-in Megatron/TE fusions and targeted per-instance
-    `@torch.compile` kernels on `chunks` for CUDA execution.
+    """Activates safe built-in Megatron/TE fusions, Triton kernels, and
+    targeted per-instance `@torch.compile` kernels on `chunks` for CUDA
+    execution.
 
     `permute_fusion_layers` must contain only `id(moe_layer)` values whose
     `MultiLoRAGroupedExpertLinear` wrappers and `MoEAlltoAllTokenDispatcher`
@@ -101,6 +115,7 @@ def install_non_gemm_fusions(
             _warmup_moe_permute_fusion(chunks, permute_fusion_layers, device)
         hc_inject, hc_mix = _patch_hyper_connection_ops(chunks, device)
         gdn_norm = _patch_gdn_gated_norm(chunks, device)
+        gdn_l2norm = _patch_gdn_l2norm(chunks)
 
     summary = NonGemmFusions(
         bias_activation_configs=bias_act,
@@ -109,17 +124,19 @@ def install_non_gemm_fusions(
         hc_inject_modules=hc_inject,
         hc_mix_modules=hc_mix,
         gdn_norm_modules=gdn_norm,
+        gdn_l2norm_modules=gdn_l2norm,
     )
     if summary.any_active():
         _LOG.info(
             "enabled non-GEMM fusions: bias_activation=%d, moe_router=%d, "
-            "moe_permute=%d, hc_inject=%d, hc_mix=%d, gdn_norm=%d",
+            "moe_permute=%d, hc_inject=%d, hc_mix=%d, gdn_norm=%d, gdn_l2norm=%d",
             summary.bias_activation_configs,
             summary.moe_router_configs,
             summary.moe_permute_configs,
             summary.hc_inject_modules,
             summary.hc_mix_modules,
             summary.gdn_norm_modules,
+            summary.gdn_l2norm_modules,
         )
     return summary
 
@@ -136,6 +153,7 @@ def _enable_bias_activation_fusion(chunks: Sequence[torch.nn.Module]) -> int:
 
     configs: dict[int, object] = {}
     eligible: dict[int, bool] = {}
+
     for chunk in chunks:
         for module in chunk.modules():
             if not isinstance(module, (MLP, TEGroupedMLP)):
@@ -184,6 +202,7 @@ def _enable_moe_router_fusion(chunks: Sequence[torch.nn.Module]) -> int:
 
     configs: dict[int, object] = {}
     eligible: dict[int, bool] = {}
+
     for chunk in chunks:
         for module in chunk.modules():
             if not isinstance(module, TopKRouter):
@@ -236,6 +255,7 @@ def _enable_moe_permute_fusion(
 
     configs: dict[int, object] = {}
     eligible: dict[int, bool] = {}
+
     for chunk in chunks:
         for module in chunk.modules():
             if not isinstance(module, BaseMoELayer):
@@ -294,6 +314,7 @@ def _warmup_moe_permute_fusion(
         return
 
     seen: set[tuple[int, int, int, torch.dtype, torch.dtype]] = set()
+
     for chunk in chunks:
         for module in chunk.modules():
             if not isinstance(module, BaseMoELayer) or id(module) not in permute_fusion_layers:
@@ -419,95 +440,531 @@ def _warmup_dynamic(
         out.backward(torch.zeros_like(out))
 
 
-def _make_inject_runner(
-    n: int, width: int, *, dtype: torch.dtype, device: torch.device
-) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
-    def _inject_inner(
-        residual: torch.Tensor, inject: torch.Tensor, x: torch.Tensor
+if _HAVE_TRITON:
+
+    @triton.jit(do_not_specialize=["T"])
+    def _hc_inject_fwd_kernel(
+        res_ptr: tl.tensor,
+        inj_ptr: tl.tensor,
+        x_ptr: tl.tensor,
+        out_ptr: tl.tensor,
+        T: int,
+        N: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        if row >= T:
+            return
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        m_c = offs_c < WIDTH
+        x_val = tl.load(x_ptr + row * WIDTH + offs_c, mask=m_c, other=0.0).to(tl.float32)
+        base_res = row * (N * WIDTH)
+        base_inj = row * N
+        for i in tl.static_range(0, N):
+            inj_val = tl.load(inj_ptr + base_inj + i).to(tl.float32)
+            r_off = base_res + i * WIDTH + offs_c
+            res_val = tl.load(res_ptr + r_off, mask=m_c, other=0.0).to(tl.float32)
+            out_val = (res_val + inj_val * x_val).to(out_ptr.dtype.element_ty)
+            tl.store(out_ptr + r_off, out_val, mask=m_c)
+
+    @triton.jit(do_not_specialize=["T"])
+    def _hc_inject_bwd_kernel(
+        go_ptr: tl.tensor,
+        inj_ptr: tl.tensor,
+        x_ptr: tl.tensor,
+        dinj_ptr: tl.tensor,
+        dx_ptr: tl.tensor,
+        T: int,
+        N: tl.constexpr,
+        N_PAD: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        NEED_INJ: tl.constexpr,
+        NEED_X: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        if row >= T:
+            return
+        offs_n = tl.arange(0, N_PAD)
+        m_n = offs_n < N
+        base_go = row * (N * WIDTH)
+        base_inj = row * N
+        inj = tl.load(inj_ptr + base_inj + offs_n, mask=m_n, other=0.0).to(tl.float32)
+        dinj_acc = tl.zeros([N_PAD], dtype=tl.float32)
+
+        for c_base in range(0, WIDTH, BLOCK_C):
+            offs_c = c_base + tl.arange(0, BLOCK_C)
+            m_c = offs_c < WIDTH
+            go = tl.load(
+                go_ptr + base_go + offs_n[:, None] * WIDTH + offs_c[None, :],
+                mask=m_n[:, None] & m_c[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if NEED_X:
+                dx = tl.sum(go * inj[:, None], axis=0)
+                tl.store(dx_ptr + row * WIDTH + offs_c, dx.to(dx_ptr.dtype.element_ty), mask=m_c)
+            if NEED_INJ:
+                x_val = tl.load(x_ptr + row * WIDTH + offs_c, mask=m_c, other=0.0).to(tl.float32)
+                dinj_acc += tl.sum(go * x_val[None, :], axis=1)
+
+        if NEED_INJ:
+            tl.store(
+                dinj_ptr + base_inj + offs_n,
+                dinj_acc.to(dinj_ptr.dtype.element_ty),
+                mask=m_n,
+            )
+
+    @triton.jit(do_not_specialize=["T"])
+    def _grouped_rmsnorm_fwd_64_kernel(
+        x_ptr: tl.tensor,
+        w_ptr: tl.tensor,
+        rstd_ptr: tl.tensor,
+        out_ptr: tl.tensor,
+        T: int,
+        eps: float,
+        GROUPS: tl.constexpr,
+        CHANNELS: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        if row >= T:
+            return
+        offs_c = tl.arange(0, BLOCK_C)
+        m = offs_c < CHANNELS
+        base = row * (GROUPS * CHANNELS) + g * CHANNELS
+        x_val = tl.load(x_ptr + base + offs_c, mask=m, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / CHANNELS + eps)
+        tl.store(rstd_ptr + row * GROUPS + g, rstd)
+        w_val = tl.load(w_ptr + g * CHANNELS + offs_c, mask=m, other=0.0).to(tl.float32) + 1.0
+        out_val = (x_val * rstd * w_val).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + base + offs_c, out_val, mask=m)
+
+    @triton.jit(do_not_specialize=["T"])
+    def _grouped_rmsnorm_bwd_dx_64_kernel(
+        x_ptr: tl.tensor,
+        w_ptr: tl.tensor,
+        rstd_ptr: tl.tensor,
+        go_ptr: tl.tensor,
+        dx_ptr: tl.tensor,
+        T: int,
+        GROUPS: tl.constexpr,
+        CHANNELS: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        if row >= T:
+            return
+        offs_c = tl.arange(0, BLOCK_C)
+        m = offs_c < CHANNELS
+        base = row * (GROUPS * CHANNELS) + g * CHANNELS
+        x_val = tl.load(x_ptr + base + offs_c, mask=m, other=0.0).to(tl.float32)
+        go_val = tl.load(go_ptr + base + offs_c, mask=m, other=0.0).to(tl.float32)
+        w_val = tl.load(w_ptr + g * CHANNELS + offs_c, mask=m, other=0.0).to(tl.float32) + 1.0
+        rstd = tl.load(rstd_ptr + row * GROUPS + g)
+        norm = x_val * rstd
+        scaled = go_val * w_val
+        proj = tl.sum(scaled * norm, axis=0) / CHANNELS
+        dx_val = (rstd * (scaled - norm * proj)).to(dx_ptr.dtype.element_ty)
+        tl.store(dx_ptr + base + offs_c, dx_val, mask=m)
+
+    @triton.jit(do_not_specialize=["T"])
+    def _l2norm_fwd_64_kernel(
+        x_ptr: tl.tensor,
+        y_ptr: tl.tensor,
+        rstd_ptr: tl.tensor,
+        eps: float,
+        T: int,
+        D: tl.constexpr,
+        BD: tl.constexpr,
+        BT: tl.constexpr,
+    ) -> None:
+        i_t = tl.program_id(0).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        o_d = tl.arange(0, BD)
+        m_t = o_t < T
+        m_x = m_t[:, None] & (o_d[None, :] < D)
+        p_x = x_ptr + o_t[:, None] * D + o_d[None, :]
+        p_y = y_ptr + o_t[:, None] * D + o_d[None, :]
+        b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+        b_rstd = 1.0 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
+        b_y = b_x * b_rstd[:, None]
+        tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+        tl.store(rstd_ptr + o_t, b_rstd, mask=m_t)
+
+    @triton.jit(do_not_specialize=["T"])
+    def _l2norm_bwd_64_kernel(
+        y_ptr: tl.tensor,
+        rstd_ptr: tl.tensor,
+        dy_ptr: tl.tensor,
+        dx_ptr: tl.tensor,
+        T: int,
+        D: tl.constexpr,
+        BD: tl.constexpr,
+        BT: tl.constexpr,
+    ) -> None:
+        i_t = tl.program_id(0).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        o_d = tl.arange(0, BD)
+        m_t = o_t < T
+        m_x = m_t[:, None] & (o_d[None, :] < D)
+        p_y = y_ptr + o_t[:, None] * D + o_d[None, :]
+        p_dy = dy_ptr + o_t[:, None] * D + o_d[None, :]
+        p_dx = dx_ptr + o_t[:, None] * D + o_d[None, :]
+        b_y = tl.load(p_y, mask=m_x, other=0.0).to(tl.float32)
+        b_rstd = tl.load(rstd_ptr + o_t, mask=m_t, other=0.0).to(tl.float32)
+        b_dy = tl.load(p_dy, mask=m_x, other=0.0).to(tl.float32)
+        b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+        tl.store(p_dx, b_dx.to(p_dx.dtype.element_ty), mask=m_x)
+
+
+class _L2NormCtx(Protocol):
+    x_dtype: torch.dtype
+    saved_tensors: tuple[torch.Tensor, ...]
+    needs_input_grad: Sequence[bool]
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _TritonL2NormFn(torch.autograd.Function):
+    """Length-invariant 64-bit Triton L2 normalization replacing FLA's
+    `NB`-keyed autotuned kernel (which recompiles 50 configs for every new
+    token-count bucket on real variable-length inputs)."""
+
+    @staticmethod
+    def forward(
+        ctx: object,
+        x: torch.Tensor,
+        eps: float,
+        output_dtype: torch.dtype | None,
     ) -> torch.Tensor:
+        x_c = x.contiguous()
+        width = int(x_c.shape[-1])
+        t_rows = int(x_c.numel()) // width
+        out_dtype = x_c.dtype if output_dtype is None else output_dtype
+        y = torch.empty(x_c.shape, dtype=out_dtype, device=x_c.device)
+        rstd = torch.empty((t_rows,), dtype=torch.float32, device=x_c.device)
+        if t_rows > 0:
+            bd = int(triton.next_power_of_2(width))
+            bt = 16 if bd <= 256 else 8
+            with torch.cuda.device(x_c.device):
+                _l2norm_fwd_64_kernel[(triton.cdiv(t_rows, bt),)](
+                    x_c,
+                    y,
+                    rstd,
+                    eps,
+                    t_rows,
+                    D=width,
+                    BD=bd,
+                    BT=bt,
+                    num_warps=4,
+                )
+        lc = cast(_L2NormCtx, ctx)
+        lc.x_dtype = x_c.dtype
+        lc.save_for_backward(y, rstd)
+        return y
+
+    @staticmethod
+    def backward(
+        ctx: object, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, None, None]:
+        lc = cast(_L2NormCtx, ctx)
+        if not lc.needs_input_grad[0]:
+            return None, None, None
+        y, rstd = lc.saved_tensors
+        dy_c = grad_outputs[0].contiguous()
+        width = int(y.shape[-1])
+        t_rows = int(y.numel()) // width
+        dx = torch.empty(y.shape, dtype=lc.x_dtype, device=y.device)
+        if t_rows > 0:
+            bd = int(triton.next_power_of_2(width))
+            bt = 16 if bd <= 256 else 8
+            with torch.cuda.device(y.device):
+                _l2norm_bwd_64_kernel[(triton.cdiv(t_rows, bt),)](
+                    y,
+                    rstd,
+                    dy_c,
+                    dx,
+                    t_rows,
+                    D=width,
+                    BD=bd,
+                    BT=bt,
+                    num_warps=4,
+                )
+        return dx, None, None
+
+
+class _FastL2Norm:
+    """Length-invariant Triton wrapper around FLA's `l2norm` for `D <= 512`."""
+
+    __slots__ = ("_fallback",)
+
+    def __init__(self, fallback: Callable[..., torch.Tensor]) -> None:
+        self._fallback = fallback
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        eps: float = 1e-6,
+        output_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        width = int(x.shape[-1]) if x.ndim >= 1 else 0
+        if (
+            _HAVE_TRITON
+            and x.is_cuda
+            and 0 < width <= 512
+            and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and (
+                output_dtype is None
+                or output_dtype in (torch.bfloat16, torch.float16, torch.float32)
+            )
+        ):
+            return cast(torch.Tensor, _TritonL2NormFn.apply(x, eps, output_dtype))
+        return self._fallback(x, eps=eps, output_dtype=output_dtype)
+
+
+def _patch_gdn_l2norm(chunks: Sequence[torch.nn.Module]) -> int:
+    if not _HAVE_TRITON:
+        return 0
+    try:
+        from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+        from megatron.core.ssm.gated_delta_net import common as gdn_common
+    except ImportError:
+        return 0
+
+    eligible = sum(
+        1
+        for chunk in chunks
+        for module in chunk.modules()
+        if isinstance(module, GatedDeltaNet) and bool(getattr(module, "use_qk_l2norm", False))
+    )
+    if eligible == 0:
+        return 0
+    orig = getattr(gdn_common, "l2norm", None)
+    if not callable(orig):
+        return 0
+    if not isinstance(orig, _FastL2Norm):
+        gdn_common.l2norm = _FastL2Norm(orig)
+    return eligible
+
+
+class _GroupedRmsNormCtx(Protocol):
+    groups: int
+    channels: int
+    saved_tensors: tuple[torch.Tensor, ...]
+    needs_input_grad: Sequence[bool]
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _TritonGroupedRmsNormFn(torch.autograd.Function):
+    """64-bit indexed single-pass Triton grouped zero-centered RMSNorm for
+    frozen-weight Hyper-Connection streams (eliminates upstream's `2**31`
+    int32 fallback at 1M tokens and skips unused `dw` reductions under LoRA)."""
+
+    @staticmethod
+    def forward(
+        ctx: object,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        groups: int,
+        eps: float,
+    ) -> torch.Tensor:
+        x_c = x.contiguous()
+        w_c = weight.contiguous()
+        width = int(x_c.shape[-1])
+        channels = width // groups
+        t_rows = int(x_c.numel()) // width
+        out = torch.empty_like(x_c)
+        rstd = torch.empty((t_rows, groups), dtype=torch.float32, device=x_c.device)
+        if t_rows > 0:
+            block_c = int(triton.next_power_of_2(channels))
+            _grouped_rmsnorm_fwd_64_kernel[(t_rows, groups)](
+                x_c,
+                w_c,
+                rstd,
+                out,
+                t_rows,
+                eps,
+                GROUPS=groups,
+                CHANNELS=channels,
+                BLOCK_C=block_c,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+        gc = cast(_GroupedRmsNormCtx, ctx)
+        gc.groups = groups
+        gc.channels = channels
+        gc.save_for_backward(x_c, w_c, rstd)
+        return out
+
+    @staticmethod
+    def backward(
+        ctx: object, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, None, None, None]:
+        gc = cast(_GroupedRmsNormCtx, ctx)
+        if not gc.needs_input_grad[0]:
+            return None, None, None, None
+        x_c, w_c, rstd = gc.saved_tensors
+        go_c = grad_outputs[0].contiguous()
+        width = gc.groups * gc.channels
+        t_rows = int(x_c.numel()) // width
+        dx = torch.empty_like(x_c)
+        if t_rows > 0:
+            block_c = int(triton.next_power_of_2(gc.channels))
+            _grouped_rmsnorm_bwd_dx_64_kernel[(t_rows, gc.groups)](
+                x_c,
+                w_c,
+                rstd,
+                go_c,
+                dx,
+                t_rows,
+                GROUPS=gc.groups,
+                CHANNELS=gc.channels,
+                BLOCK_C=block_c,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+        return dx, None, None, None
+
+
+def _make_group_rmsnorm_runner(
+    fallback: Callable[[torch.Tensor, torch.Tensor, int, float], torch.Tensor],
+) -> Callable[[torch.Tensor, torch.Tensor, int, float], torch.Tensor]:
+    def run(x: torch.Tensor, weight: torch.Tensor, groups: int, eps: float) -> torch.Tensor:
+        width = int(x.shape[-1])
+        if (
+            _HAVE_TRITON
+            and x.is_cuda
+            and weight.is_cuda
+            and weight.device == x.device
+            and weight.ndim == 1
+            and int(weight.shape[0]) == width
+            and not weight.requires_grad
+            and 0 < groups <= 65535
+            and width % groups == 0
+            and 0 < width // groups <= 4096
+            and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return cast(torch.Tensor, _TritonGroupedRmsNormFn.apply(x, weight, groups, eps))
+        return fallback(x, weight, groups, eps)
+
+    return run
+
+
+class _HcInjectCtx(Protocol):
+    n: int
+    width: int
+    res_dtype: torch.dtype
+    saved_tensors: tuple[torch.Tensor, ...]
+    needs_input_grad: Sequence[bool]
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _TritonHcInjectFn(torch.autograd.Function):
+    """Guard-free fused Triton Hyper-Connection residual injection with
+    zero-copy `d_residual = d_out` and single-pass `d_inject` + `d_x`."""
+
+    @staticmethod
+    def forward(
+        ctx: object,
+        residual: torch.Tensor,
+        inject: torch.Tensor,
+        x: torch.Tensor,
+        n: int,
+        width: int,
+    ) -> torch.Tensor:
+        res_c = residual.contiguous()
+        inj_c = inject.contiguous()
+        x_c = x.contiguous()
+        t_rows = int(res_c.numel()) // (n * width)
+        out = torch.empty_like(res_c)
+        if t_rows > 0:
+            block_c = min(1024, max(128, int(triton.next_power_of_2(width))))
+            _hc_inject_fwd_kernel[(t_rows, triton.cdiv(width, block_c))](
+                res_c,
+                inj_c,
+                x_c,
+                out,
+                t_rows,
+                N=n,
+                WIDTH=width,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
+        ic = cast(_HcInjectCtx, ctx)
+        ic.n = n
+        ic.width = width
+        ic.res_dtype = residual.dtype
+        ic.save_for_backward(inj_c, x_c)
+        return out
+
+    @staticmethod
+    def backward(
+        ctx: object, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
+        ic = cast(_HcInjectCtx, ctx)
+        inj_c, x_c = ic.saved_tensors
+        need_res, need_inj, need_x = ic.needs_input_grad[:3]
+        go_in = grad_outputs[0]
+        d_res = (
+            (go_in if go_in.dtype is ic.res_dtype else go_in.to(dtype=ic.res_dtype))
+            if need_res
+            else None
+        )
+        d_inj = torch.empty_like(inj_c) if need_inj else None
+        d_x = torch.empty_like(x_c) if need_x else None
+        if need_inj or need_x:
+            go_c = go_in.contiguous()
+            t_rows = int(go_c.numel()) // (ic.n * ic.width)
+            if t_rows > 0:
+                block_c = min(1024, max(128, int(triton.next_power_of_2(ic.width))))
+                n_pad = int(triton.next_power_of_2(ic.n))
+                _hc_inject_bwd_kernel[(t_rows,)](
+                    go_c,
+                    inj_c,
+                    x_c,
+                    d_inj if d_inj is not None else inj_c,
+                    d_x if d_x is not None else x_c,
+                    t_rows,
+                    N=ic.n,
+                    N_PAD=n_pad,
+                    WIDTH=ic.width,
+                    BLOCK_C=block_c,
+                    NEED_INJ=need_inj,
+                    NEED_X=need_x,
+                    num_warps=4,
+                )
+        return d_res, d_inj, d_x, None, None
+
+
+def _make_inject_runner(
+    n: int, width: int
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+    def run(residual: torch.Tensor, inject: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        if (
+            _HAVE_TRITON
+            and residual.is_cuda
+            and inject.is_cuda
+            and x.is_cuda
+            and inject.device == residual.device
+            and x.device == residual.device
+            and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and inject.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return cast(
+                torch.Tensor,
+                _TritonHcInjectFn.apply(residual, inject, x, n, width),
+            )
         s, b, n_c = residual.shape
         update = inject.unsqueeze(-1) * x.unsqueeze(2)
-        return (residual.view(s, b, n, width) + update).view(s, b, n_c).to(residual.dtype)
-
-    compiled = cast(
-        Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
-        torch.compile(_inject_inner),
-    )
-    marked: set[
-        tuple[bool, bool, bool, bool, bool, bool, bool, torch.dtype, torch.dtype, torch.dtype]
-    ] = set()
-
-    # Pre-warm the three standard inference/training specialization keys during
-    # model load so startup probes (`T=2`) and the first live RPC never trigger
-    # cold Inductor compilation or small-tensor Triton block heuristics.
-    n_width = n * width
-    for grad_on, reqs, leaves in (
-        (False, (False, False, False), (True, True, True)),
-        (True, (False, False, True), (True, True, False)),
-        (True, (True, True, True), (False, False, False)),
-    ):
-        key = (grad_on, *reqs, *leaves, dtype, dtype, dtype)
-        with torch.set_grad_enabled(grad_on):
-            dummies = (
-                _make_warmup_tensor(
-                    (_HC_WARMUP_TOKENS, 1, n_width),
-                    dtype=dtype,
-                    device=device,
-                    requires_grad=reqs[0],
-                    is_leaf=leaves[0],
-                ),
-                _make_warmup_tensor(
-                    (_HC_WARMUP_TOKENS, 1, n),
-                    dtype=dtype,
-                    device=device,
-                    requires_grad=reqs[1],
-                    is_leaf=leaves[1],
-                ),
-                _make_warmup_tensor(
-                    (_HC_WARMUP_TOKENS, 1, width),
-                    dtype=dtype,
-                    device=device,
-                    requires_grad=reqs[2],
-                    is_leaf=leaves[2],
-                ),
-            )
-            for d in dummies:
-                torch._dynamo.mark_dynamic(d, 0)
-            out = compiled(*dummies)
-            if grad_on and out.requires_grad:
-                out.backward(torch.zeros_like(out))
-            del out, dummies
-        marked.add(key)
-
-    def run(residual: torch.Tensor, inject: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        key = (
-            torch.is_grad_enabled(),
-            residual.requires_grad,
-            inject.requires_grad,
-            x.requires_grad,
-            residual.is_leaf,
-            inject.is_leaf,
-            x.is_leaf,
-            residual.dtype,
-            inject.dtype,
-            x.dtype,
-        )
-        if key not in marked:
-            if int(residual.shape[0]) < _HC_WARMUP_THRESHOLD:
-                _warmup_dynamic(
-                    compiled,
-                    (residual, inject, x),
-                    _HC_WARMUP_TOKENS,
-                    dynamic_indices=(0, 1, 2),
-                )
-            else:
-                torch._dynamo.mark_dynamic(residual, 0)
-                torch._dynamo.mark_dynamic(inject, 0)
-                torch._dynamo.mark_dynamic(x, 0)
-            out = compiled(residual, inject, x)
-            marked.add(key)
-            return out
-        return compiled(residual, inject, x)
+        return (residual.reshape(s, b, n, width) + update).reshape(s, b, n_c).to(residual.dtype)
 
     return run
 
@@ -602,16 +1059,17 @@ def _patch_hyper_connection_ops(
         return 0, 0
 
     inject_runners: dict[
-        tuple[int, int, torch.dtype],
+        tuple[int, int],
         Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ] = {}
     mix_runners: dict[
         tuple[int, int, torch.dtype], Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
     ] = {}
-    failed_inject: set[tuple[int, int, torch.dtype]] = set()
     failed_mix: set[tuple[int, int, torch.dtype]] = set()
     patched_inject = 0
     patched_mix = 0
+
+    group_rmsnorm_run = _make_group_rmsnorm_runner(gated_residual_group_rmsnorm)
 
     for chunk in chunks:
         for module in chunk.modules():
@@ -640,6 +1098,7 @@ def _patch_hyper_connection_ops(
             n_width = n * width
             hc = cast(_HyperConnectionModule, module)
 
+            mix_run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
             if shape_key not in failed_mix:
                 mix_run = mix_runners.get(shape_key)
                 if mix_run is None:
@@ -654,49 +1113,38 @@ def _patch_hyper_connection_ops(
                         failed_mix.add(shape_key)
                     else:
                         mix_runners[shape_key] = mix_run
-                if mix_run is not None:
-                    hc._mix = types.MethodType(
-                        _make_patched_hc_mix(
-                            n=n,
-                            n_width=n_width,
-                            mix_run=mix_run,
-                            group_rmsnorm=gated_residual_group_rmsnorm,
-                            activate_gate=activate_residual_gate,
-                            fallback_mix=mix_residual_streams,
-                        ),
-                        hc,
-                    )
-                    patched_mix += 1
-
-            if (
-                hc.block_inject_weight is not None
-                and hasattr(module, "_inject")
-                and shape_key not in failed_inject
-            ):
-                inject_run = inject_runners.get(shape_key)
-                if inject_run is None:
-                    try:
-                        inject_run = _make_inject_runner(n, width, dtype=hc_dtype, device=device)
-                    except Exception:
-                        _LOG.warning(
-                            "disabling compiled HC inject fusion for %s; falling back to eager",
-                            shape_key,
-                            exc_info=True,
-                        )
-                        failed_inject.add(shape_key)
-                    else:
-                        inject_runners[shape_key] = inject_run
-                if inject_run is not None:
-                    # Plain function on instance `__dict__` preserves `@staticmethod`
-                    # call semantics (`self._inject(residual, inject, x, bias, n)`).
-                    hc._inject = _make_patched_hc_inject(
+            # Patch `_mix` whenever compiled `mix_run` or 64-bit Triton grouped
+            # RMSNorm is available.
+            if mix_run is not None or _HAVE_TRITON:
+                hc._mix = types.MethodType(
+                    _make_patched_hc_mix(
                         n=n,
-                        width=width,
                         n_width=n_width,
-                        inject_run=inject_run,
-                        orig_inject=hc._inject,
-                    )
-                    patched_inject += 1
+                        mix_run=mix_run,
+                        group_rmsnorm=group_rmsnorm_run,
+                        activate_gate=activate_residual_gate,
+                        fallback_mix=mix_residual_streams,
+                    ),
+                    hc,
+                )
+                patched_mix += 1
+
+            if _HAVE_TRITON and hc.block_inject_weight is not None and hasattr(module, "_inject"):
+                inject_key = (n, width)
+                inject_run = inject_runners.get(inject_key)
+                if inject_run is None:
+                    inject_run = _make_inject_runner(n, width)
+                    inject_runners[inject_key] = inject_run
+                # Plain function on instance `__dict__` preserves `@staticmethod`
+                # call semantics (`self._inject(residual, inject, x, bias, n)`).
+                hc._inject = _make_patched_hc_inject(
+                    n=n,
+                    width=width,
+                    n_width=n_width,
+                    inject_run=inject_run,
+                    orig_inject=hc._inject,
+                )
+                patched_inject += 1
 
     return patched_inject, patched_mix
 
@@ -722,6 +1170,11 @@ def _make_patched_hc_inject(
             bias is None
             and streams == n
             and residual.is_cuda
+            and inject.device == residual.device
+            and x.device == residual.device
+            and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and inject.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and residual.ndim == 3
             and inject.ndim == 3
             and x.ndim == 3
@@ -745,7 +1198,7 @@ def _make_patched_hc_mix(
     *,
     n: int,
     n_width: int,
-    mix_run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    mix_run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
     group_rmsnorm: Callable[[torch.Tensor, torch.Tensor, int, float], torch.Tensor],
     activate_gate: Callable[[torch.Tensor, int], torch.Tensor],
     fallback_mix: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor],
@@ -758,7 +1211,8 @@ def _make_patched_hc_mix(
         down = activate_gate(self.input_mix_weight_down(xn), streams)
         up = self.input_mix_weight_up(down)
         if (
-            streams == n
+            mix_run is not None
+            and streams == n
             and up.is_cuda
             and up.ndim == 3
             and up.shape == xn.shape
@@ -804,6 +1258,7 @@ def _make_gdn_norm_runner(
     w_dtype = weight_template.dtype
     for grad_on, reqs, leaves in (
         (False, (False, False), (True, True)),
+        (True, (False, False), (True, True)),
         (True, (True, True), (False, False)),
     ):
         key = (grad_on, *reqs, *leaves, w_dtype, w_dtype, w_dtype)
@@ -882,6 +1337,7 @@ def _patch_gdn_gated_norm(chunks: Sequence[torch.nn.Module], device: torch.devic
     ] = {}
     failed: set[tuple[int, float, bool, torch.dtype]] = set()
     patched = 0
+
     for chunk in chunks:
         for module in chunk.modules():
             if not isinstance(module, Qwen4ExpGatedDeltaNet):

@@ -1,6 +1,7 @@
 import math
 import random
 import secrets
+import struct
 from itertools import accumulate
 
 from metrl.engines.mock import lm
@@ -15,11 +16,16 @@ from metrl.worker import (
     SampleOptions,
     SampleResponse,
     SamplingParams,
+    TensorData,
     TopkLogprobs,
 )
 
 # Tinker's sentinel logprob for unscored or padded top-k entries.
 _MASK_LOGPROB = -99999.0
+# Synthetic MoE geometry when `[engine.mock] routing_replay = true`.
+_MOCK_ROUTING_LAYERS = 2
+_MOCK_ROUTING_TOPK = 2
+_MOCK_ROUTING_EXPERTS = 8
 
 
 class Sampler:
@@ -27,10 +33,18 @@ class Sampler:
     for a seed and change with the adapter. There is no tokenizer and no
     end-of-sequence token: only token-id stops end a sequence early."""
 
-    def __init__(self, compute: ComputeThread, faults: Faults, cached_adapters: int) -> None:
+    def __init__(
+        self,
+        compute: ComputeThread,
+        faults: Faults,
+        cached_adapters: int,
+        *,
+        routing_replay: bool = False,
+    ) -> None:
         self._compute = compute
         self._faults = faults
         self._adapters = AdapterCache[bytes](cached_adapters)
+        self._routing_replay = routing_replay
 
     def has_adapter(self, key: str) -> bool:
         return key in self._adapters
@@ -72,6 +86,7 @@ class Sampler:
                     stop_tokens,
                     seed,
                     options,
+                    routing_replay=self._routing_replay,
                 )
             )
 
@@ -94,6 +109,8 @@ def _sample(
     stop_tokens: frozenset[int],
     seed: int,
     options: SampleOptions,
+    *,
+    routing_replay: bool = False,
 ) -> SampleResponse:
     if ctx.is_cancelled():
         return SampleResponse([], None)
@@ -202,12 +219,15 @@ def _sample(
             if topk_sample_k > 0
             else None
         )
+        routed_experts = _mock_routed_experts(weights, prompt, tokens) if routing_replay else None
         sequences.append(
             SampledSequence(
                 tokens=tokens,
                 logprobs=logprobs,
                 stop_reason=stop_reason,
                 topk_logprobs=seq_topk,
+                routed_experts=routed_experts,
+                num_experts=_MOCK_ROUTING_EXPERTS if routed_experts is not None else None,
             )
         )
     topk_prompt = (
@@ -236,6 +256,27 @@ def _sample(
         topk_prompt_logprobs=topk_prompt,
         target_prompt_logprobs=target_values,
         prompt_alt_tokens=prompt_alt,
+    )
+
+
+def _mock_routed_experts(
+    weights: bytes, prompt: list[int], sampled: list[int]
+) -> TensorData | None:
+    """Deterministic synthetic `[max(prompt_len + len(sampled) - 1, 0), 2, 2]`
+    `int16` expert ids matching SGLang's `P + G - 1` forward-token layout."""
+    forward_tokens = (prompt + sampled)[:-1]
+    if not forward_tokens:
+        return None
+    base = weights[0]
+    ids: list[int] = []
+    for pos, tok in enumerate(forward_tokens):
+        for layer in range(_MOCK_ROUTING_LAYERS):
+            first = (base + pos + tok + layer) % _MOCK_ROUTING_EXPERTS
+            second = (first + 1) % _MOCK_ROUTING_EXPERTS
+            ids.extend((first, second))
+    packed = struct.pack(f"<{len(ids)}h", *ids)
+    return TensorData(
+        packed, "int16", [len(forward_tokens), _MOCK_ROUTING_LAYERS, _MOCK_ROUTING_TOPK]
     )
 
 

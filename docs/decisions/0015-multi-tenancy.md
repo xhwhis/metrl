@@ -7,12 +7,13 @@ org's load must not starve the others.
 
 ## Decision
 
-- The org is the isolation boundary: `org_id` on every tenant row and query, object keys
-  under `orgs/{org_id}/`, and 404 for cross-org access. A request id of another org
+- The org is the isolation boundary: `org_id` on every tenant row and query, tenant
+  object keys under `orgs/{org_id}/` (beside the root `cluster` marker), and 404 for
+  cross-org access. A request id of another org
   answers as an unknown one: 404, or 400 once its UUIDv7 is older than the result TTL,
   so the answer reveals neither that the request exists nor whether a sweep ran. Org
   ids match `[A-Za-z0-9_-]+`, so no id reaches outside its key prefix. Shared cluster
-  rows (`workers`, `servers`) have no `org_id`. The change stream and its scan bring
+  rows (`workers`, `servers`, `cluster`) have no `org_id`. The change stream and its scan bring
   every org's key hashes, quotas, tasks, and checkpoints to every view; lease renewal
   and release update every org's models a server owns or takes; sweeps read and
   delete every org's expired rows and unnamed objects; and operator commands

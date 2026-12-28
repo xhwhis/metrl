@@ -399,7 +399,7 @@ def test_training_routes(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
             ),
             (
                 forward_backward(model, 5, data=[traced]),
-                "data[0]: model_input_spans and loss_fn_input_spans are not supported",
+                "data[0]: routing replay data for sequence sample-0 not found",
             ),
             (headed.SerializeToString(), "head_losses are not supported"),
         ):
@@ -645,12 +645,17 @@ def test_random_trainer_kills_leave_every_result_as_without_them(
             session = client.post("/api/v1/create_session", headers=headers).json()["session_id"]
             reference = create(client, headers, session, 0, seed_of)
             models[org] = create(client, headers, session, 1, seed_of)
-            expected[org] = run(client, headers, reference, range(1, 131))
-            # Every 20 optimizer steps, that is 40 seqs; only the newest two stay.
-            wait_for(
-                lambda model=reference: cluster.psql("auto_checkpoints", model=model) == "80,120",
-                "auto checkpoints were not taken every 20 steps or not trimmed to two",
-            )
+            expected[org] = []
+            # Wait for each async auto checkpoint between 40-seq stretches so
+            # fast mock tasks do not overtake an in-flight background flush.
+            for stretch, want in zip(stretches, ("40", "40,80", "80,120"), strict=True):
+                expected[org].extend(run(client, headers, reference, stretch))
+                wait_for(
+                    lambda model=reference, want=want: (
+                        cluster.psql("auto_checkpoints", model=model) == want
+                    ),
+                    "auto checkpoints were not taken every 20 steps or not trimmed to two",
+                )
         assert expected["alpha"] != expected["beta"], "the orgs' models must train apart"
 
         worker = cluster.worker
@@ -694,10 +699,11 @@ def test_random_trainer_kills_leave_every_result_as_without_them(
     [{"FAILPOINTS": "checkpoint_delay_ms=return(32000)"}],
 )
 def test_auto_checkpoint_past_call_timeout_still_records(cluster: Cluster, tmp_path: Path) -> None:
-    """An auto checkpoint whose Checkpoint call outlasts the 30s worker call
-    timeout runs to completion on the trainer; the owner's retry finishes
-    without calling the engine again, records it in auto_checkpoints, and a
-    replacement trainer resumes from it instead of replaying from scratch."""
+    """An auto checkpoint whose FlushCheckpoint upload outlasts the 30s worker
+    call timeout does not block subsequent tasks; the owner's retry joins the
+    in-flight upload without re-snapshotting the engine, records seq 40 once
+    uploaded, and a replacement trainer resumes from seq 40 and replays only
+    the tasks that ran while it uploaded."""
     alpha = {"x-api-key": cluster.key("alpha")}
     (metrics_url,) = cluster.server_metrics_urls
     with httpx.Client(base_url=cluster.url, timeout=60) as client, ExitStack() as stack:
@@ -705,27 +711,37 @@ def test_auto_checkpoint_past_call_timeout_still_records(cluster: Cluster, tmp_p
         model = create(client, alpha, session, 0)
         outcomes = run(client, alpha, model, range(1, 40))
 
-        # Seq 40 is the 20th optimizer step, which triggers an auto checkpoint.
-        # Because the failpoint repeats on every fresh save_state call, a retry
-        # that re-ran the engine would time out again and fail to finish.
+        # Seq 40 is the 20th optimizer step, which stages an auto checkpoint
+        # synchronously and uploads it in the background. Because the failpoint
+        # delays the first upload past the 30s worker call timeout, seqs 41 and
+        # 42 must finish promptly while the upload retries in the background.
         started = time.monotonic()
         step_40 = submit(client, alpha, model, 40)
         outcomes.append(outcome(client, alpha, step_40, timeout=60))
         after_41 = submit(client, alpha, model, 41)
         after_42 = submit(client, alpha, model, 42)
-        outcomes.append(outcome(client, alpha, after_41, timeout=90))
-        outcomes.append(outcome(client, alpha, after_42, timeout=90))
+        outcomes.append(outcome(client, alpha, after_41, timeout=30))
+        outcomes.append(outcome(client, alpha, after_42, timeout=30))
+        assert time.monotonic() - started < 15.0, (
+            "slow auto-checkpoint upload blocked subsequent training tasks"
+        )
+
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=model) == "40",
+            "auto checkpoint 40 did not finish recording after call timeout",
+            timeout=60,
+        )
         assert time.monotonic() - started >= 31.0, (
             "checkpoint_delay_ms did not outlast the 30s worker call timeout"
         )
 
-        assert cluster.psql("auto_checkpoints", model=model) == "40"
         metrics = cluster.metrics(metrics_url)
         assert metrics['metrl_auto_checkpoints_total{status="saved"}'] == 1
         assert metrics['metrl_auto_checkpoints_total{status="failed"}'] == 0
 
         # Replace the trainer without the failpoint so recovery loads auto
-        # checkpoint 40 and replays only seqs 41 and 42.
+        # checkpoint 40 (the exact state before seqs 41 and 42 ran) and replays
+        # only seqs 41 and 42.
         cluster.worker.kill()
         cluster.worker.wait()
         clean_env = {k: v for k, v in cluster.worker_env.items() if k != "FAILPOINTS"}

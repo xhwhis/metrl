@@ -125,8 +125,10 @@ neither drops live processes nor revives expired rows.
   uploads) and AdamW (missing `adam_params` take Tinker defaults). `forward_backward`
   (and `forward`) accepts plain or `Content-Encoding: zstd` protobuf bodies
   (`proto_compress_fwdbwd: true`, bounded to 256 MiB on the wire and decompressed, with at
-  most 4 concurrent decompressions). Datums longer than `max_context_length`, provenance
-  spans, or head losses fail their task as user errors.
+  most 4 concurrent decompressions). Datums longer than `max_context_length` or head
+  losses fail their task as user errors; Tinker provenance spans are resolved for MoE
+  Rollout Routing Replay (R3) when supported, and fail as user errors when invalid,
+  missing, or submitted to non-R3 bases or engines.
 - **Futures**: `retrieve_future` answers from the local view, falling back to Postgres
   when the view lags. Because the Tinker SDK retries 408 and 5xx immediately, the server
   long-polls pending or unavailable futures for up to 25s before answering 408 with
@@ -274,15 +276,19 @@ newest auto checkpoint (or the model's `source_prefix` or seed before the first)
 any leftover state on that trainer. `Bind` returns the last seq the trainer's state
 reflects, and the owner replays every applied task after it with `replay` set (skipping
 saves and failed tasks, rebinding from Postgres if tasks were already swept past the
-trainer's seq). A rebuild that outlasts the 30s call timeout finishes on the worker, and
+trainer's seq). A rebuild that outlasts the worker RPC timeout (default 30s) finishes on the worker, and
 the retried `Bind` finds it done. A forward-backward pass whose object write failed still
 replays because its gradients are pending (its result reads as failed). Recovery is
 semantically equivalent, not bit-exact.
 
 Auto checkpoints run outside the task log every 20 optimizer steps, keeping the latest 2.
-Workers keep the saved checkpoint until the next task runs, and owners retry transient
-RPC or DB failures while the trainer remains registered so slow saves complete and record
-without repeating engine work. Workers do not save on SIGTERM.
+After the step commits, the owner stages an in-memory snapshot (`StageCheckpoint`) while
+the next task waits so the snapshot reflects that exact step, then runs encoding,
+object-store upload (`FlushCheckpoint`), and database recording asynchronously in the
+background while subsequent tasks execute. Workers hold the staged checkpoint outside the
+model's execution lock (cancelling it on rebuild, release, or newer-generation bind), and
+owners retry transient RPC or DB failures while the trainer stays registered (aborting if
+upload or DB retries age past `UPLOAD_FRESH`). Workers do not save on SIGTERM.
 
 **Model end**: a model ends with its session (finished or expired). Renewals notify the
 owner, which stops starting tasks, waits for any in-flight `Bind` to finish and record
@@ -302,9 +308,10 @@ expired.
 | Data | Location |
 | --- | --- |
 | Control state, small task inputs (`input jsonb`), small outcomes (`outcome jsonb`) | Postgres |
-| Forward-backward inputs and outputs | `orgs/{org}/tasks/{model}/{seq:020}/{request}/…` |
+| Forward-backward inputs, outputs, and task-retained R3 routing snapshots | `orgs/{org}/tasks/{model}/{seq:020}/{request}/…` |
 | Checkpoints | `orgs/{org}/models/{model}/{weights,sampler_weights,external_weights,checkpoints/auto}/…` |
 | External uploads (until finished) | `orgs/{org}/uploads/{upload}/…` |
+| MoE rollout routing replay (`MRR1` `int16` expert IDs) | `orgs/{org}/routing/{sequence_id}.bin` |
 | Sample results | server memory |
 
 Objects are write-once with payload files written before `manifest.json`; a checkpoint
@@ -356,7 +363,13 @@ and resolve through `checkpoints`. Save names hold at most 128 bytes and save
   `GET /billing/usage/checkpoints/current` reports live checkpoint count and bytes.
 - **Retention and sweeps**: task results stay readable for `sweep.result_ttl` (1h) after
   `tasks.completed_at`; expired tasks answer 400 (including UUIDv7 age fallback once
-  swept, and submissions at or below `applied` append nothing). Every `sweep.interval`
+  swept, and submissions at or below `applied` append nothing). Each database stores a
+  singleton `cluster` UUID and stamps a `cluster` marker at the root of its object store
+  prefix on startup (atomically via conditional create): servers refuse to start or
+  sweep when the marker belongs to another cluster or when `orgs/` already contains
+  unmarked objects, so distinct
+  databases sharing one bucket must use separate URL prefixes (for example
+  `s3://bucket/prefix`). Every `sweep.interval`
   (10m), one server holding a Postgres advisory lock sweeps across all orgs: dead
   `servers`/`workers` rows (> 10m), auto checkpoints of ended released models, expired
   tasks covered by the newest auto checkpoint or on ended released models,
@@ -398,11 +411,14 @@ GIL-free `TensorData.from_buffer` and `TensorData.copy_into` for multi-GiB bulk 
 Each engine package (`engines/<name>`, module `metrl.engines.<name>`) exports
 `async load(settings, bases, compute, cached_adapters) -> Engine`, receiving its
 `[engine.<name>]` table, configured bases, the shared `ComputeThread`, and
-`cached_adapters`. Async `Trainer` and `Sampler` Protocols carry `Context` first (whose
-`with ctx.span(name):` creates Rust child spans in the request trace) and `model_id`,
-implementing `create_model`, `forward`, `forward_backward`, `optim_step`,
+`cached_adapters`, and returning optional `follower` and `close` lifecycle hooks alongside
+its `Trainer` and `Sampler`. Async `Trainer` and `Sampler` Protocols carry `Context` first
+(whose `with ctx.span(name):` creates Rust child spans in the request trace and whose
+`is_cancelled()` / `await ctx.wait_cancelled()` propagate cooperative cancellation) and
+`model_id`, implementing `create_model`, `forward`, `forward_backward`, `optim_step`,
 `save_weights_for_sampler`, `save_state`, `load_state`, `load_adapter`, `delete_model`,
-and `sample`; `Sampler` also implements a synchronous, thread-safe
+and `sample` (with optional `int16` `routed_experts` on `Datum` and `SampledSequence` for
+MoE R3); `Sampler` also implements a synchronous, thread-safe
 `has_adapter(key) -> bool` cache check. Engines return tensors and metadata only; the
 Rust worker handles encoding, safetensors, object storage, and fencing.
 
@@ -411,7 +427,8 @@ Rust worker handles encoding, safetensors, object storage, and fencing.
 - **`mock` (`engines/mock`, `config/worker.toml`)**: dependency-free deterministic engine
   over token IDs `< 256` (reporting the `Qwen/Qwen3-0.6B` tokenizer, rank up to 64).
   Supports all six built-in losses (`cross_entropy` 1-D/2-D dense/CSR,
-  `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`) and `loss_fn_config`; trainer and
+  `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`), `loss_fn_config`, and optional
+  `[engine.mock] routing_replay = true`; trainer and
   sampler share the same deterministic logit model so on-policy logprobs match.
   `optim_step` emits `state_hash:unique` for bit-exact chaos and multi-tenant parity
   checks. Faults are injected exclusively via `METRL_MOCK_FAULT`.
@@ -427,32 +444,55 @@ Rust worker handles encoding, safetensors, object storage, and fencing.
   2.22` (Python 3.12, ADR 0019, [docs/gpu.md](docs/gpu.md)). Wraps frozen dense, hybrid
   Gated DeltaNet + gated-attention VLM (e.g. Qwen3.8-27B), and packed 3-D MoE + PLE (e.g.
   Qwen4-35B-A3B) bases with `MultiLoRA` (including `output_layer`), keeps FP32 master
-  weights and AdamW moments in host RAM behind an LRU pool of GPU slots, decouples CPU
+  weights and AdamW moments in host RAM behind an LRU pool of GPU slots, keeps at most
+  one active FP32 gradient slab resident in VRAM across back-to-back `forward_backward`
+  RPCs for the same model (flushing asynchronously to CPU on `metrl-d2h` at `optim_step`,
+  `forward`, or tenant switch), decouples CPU
   AdamW (`metrl-optim`) and CPU export/checkpoint I/O (`metrl-io`) from GPU
   `ComputeThread`, overlaps paced async D2H/H2D transfers on dedicated CUDA streams,
-  accelerates single-GPU layers with `single_slot.py` (`TE grouped_tensor` /
-  `torch._grouped_mm`, `EP=1` dispatcher bypass, sync-free GDN/QSA THD paths, async PLE
-  prefetch) and `fusions.py` (Megatron/TE built-in fusions plus startup-warmed
-  `@torch.compile` non-GEMM kernels), supports optional THD packing (`pack_max_tokens`)
+  uses per-pack adaptive selective activation checkpointing across all Megatron
+  bases (`AdaptiveRecompute` in `recompute.py`, with single-GPU OOM
+  self-calibration) plus host-RAM checkpoint boundary offloading and token-chunked MoE
+  MLP (`offload.py`), alongside `single_slot.py` (`TE grouped_tensor` /
+  `torch._grouped_mm`, `EP=1` dispatcher bypass, sync-free GDN/QSA THD paths held across
+  backward recomputation, async PLE
+  prefetch and Linux `memfd_create` PLE sharing in `qwen4.py`), `fusions.py`
+  (Megatron/TE built-in fusions, 64-bit Triton kernels for Qwen4 HyperConnection `_inject`
+  and grouped RMSNorm, plus startup-warmed `@torch.compile` non-GEMM kernels), `qsa.py`
+  (sync-free Qwen4 QSA block selection and deterministic `O(L * budget)` Triton
+  block-sparse attention), `routing.py` (MoE R3 `RouterReplay` under `REPLAY_FORWARD`
+  with separated replayed/plain THD packs), and `warmup.py` (startup kernel and
+  collective warmup before `/ready`), supports optional THD packing (`pack_max_tokens`)
   and sync-free chunked unembedding, and exchanges PEFT `AdapterWeights` in `bfloat16`
-  (keeping `save_state` / `load_state` in FP32). Phase 1 runs single-GPU per worker
-  (`tp = pp = ep = 1`).
+  (keeping `save_state` / `load_state` in FP32). Launching via
+  `torchrun --standalone --nproc_per_node=N -m metrl.worker` activates SPMD
+  data parallelism (`spmd/`) and dynamic contiguous Context Parallelism (`spmd/cp.py`,
+  `cp_min_tokens`, default `65536`, on supported mRoPE QSA + GDN + PLE models up to 1M
+  tokens on 4 GPUs) with zero Rust control-plane
+  changes (`Engine.follower`/`close` hooks): rank 0 serves gRPC and drives follower ranks
+  over an authenticated TCP `SpmdBus`, `FrozenBaseSharder` shards frozen decoder-layer
+  weights `1/W` with 1-layer overlapped `all_gather_into_tensor` prefetch, and ZeRO-2
+  GPU-sharded FP32 LoRA AdamW executes `optim_step` on GPU over NCCL while keeping
+  `TrainingState` checkpoints portable between 1-GPU and N-GPU workers (`tp = pp = ep = 1`).
 - **`sglang` (`engines/sglang`, `config/worker-sglang.toml`)**: production NVIDIA CUDA
   sampler on `SGLang 1.0.1` (Python 3.12, ADR 0019, [docs/gpu.md](docs/gpu.md)). Runs
   directly on `uvloop` for continuous batching across orgs, manages in-memory dynamic
   LoRA adapters in a reference-counted LRU cache (`load_lora_adapter_from_tensors`,
   fusing Gated DeltaNet `in_proj_qkv` + `in_proj_z` into `in_proj_qkvz`), defaults to
   `lora_backend = "csgmv"` (auto-pairing `moe_runner_backend = "lora_triton"` with
-  `triton_v2`), adds Qwen4 external LoRA + FP32 router parity, aborts requests via
+  `triton_v2`), adds Qwen4 external LoRA + FP32 router parity, supports opt-in MoE R3
+  expert recording (`routing_replay = true`, persisted to
+  `orgs/{org_id}/routing/{sequence_id}.bin`), aborts requests via
   `await ctx.wait_cancelled()`, and supports prompt/sample/top-K/target prompt logprobs
   (up to 256 unique targets; `prompt_alt_tokens_k > 0` returns a user error).
 
 ## Tenancy and admission
 
 The org is the isolation boundary: `org_id` on every tenant row and query,
-`orgs/{org_id}/` on every object key, and 404 across orgs. Shared cluster rows
-(`workers`, `servers`) have no `org_id`; CDC, lease renewal, sweeps, and operator CLI
-commands operate across orgs without tenant access. API keys are stored as sha256 hashes
+`orgs/{org_id}/` on every tenant object key (beside the root `cluster` marker), and 404
+across orgs. Shared cluster rows
+(`workers`, `servers`, `cluster`) have no `org_id`; CDC, lease renewal, sweeps, and
+operator CLI commands operate across orgs without tenant access. API keys are stored as sha256 hashes
 and cached via CDC (`metrl-server key create|list|revoke`); keys are validated before
 reading request bodies. Body limits return 413 above 256 MiB for `forward_backward`, 32
 MiB for `asample`, and 2 MiB elsewhere.
@@ -518,7 +558,7 @@ both images on `ubuntu-latest`.
 and the Python Tinker SDK E2E and chaos suite (per-test cloned Postgres DB + isolated
 RustFS prefix, injecting faults via Rust `fail` points and `METRL_MOCK_FAULT`; seeded
 failures print `METRL_TEST_SEED`). `just test-mlx` runs Apple silicon MLX E2E,
-`just test-gpu` runs disaggregated Megatron + SGLang E2E on CUDA ([docs/gpu.md](docs/gpu.md)),
+`just test-gpu` runs disaggregated and SPMD Megatron + SGLang E2E on CUDA (`tests/gpu/`, [docs/gpu.md](docs/gpu.md)),
 and `just specs` checks all TLA+ protocol specs with `everystate`.
 
 ## Observability
@@ -612,7 +652,11 @@ freed pages across 21–23 arenas, whereas jemalloc returned freed pages after 1
   `models_active`.
 - **Worker fairness**: an org with only one call in flight at a time receives less than
   its weighted share against an org with a deep queue because admitted calls run first.
-- **GPU Phase 1**: `engines/megatron` runs single-GPU per worker (`tp = pp = ep = 1`);
-  `engines/sglang` rejects `prompt_alt_tokens_k > 0` and keeps base EOS tokens active
-  even when explicit token-ID `stop` lists are provided. See [docs/gpu.md](docs/gpu.md).
+- **GPU model/context parallelism**: `engines/megatron` scales single models via SPMD
+  data parallelism (`DP = WORLD_SIZE` with frozen-base layer sharding and ZeRO-2 GPU
+  AdamW, `tp = pp = ep = 1`) plus dynamic contiguous `CP = WORLD_SIZE` (`cp_min_tokens`)
+  on supported mRoPE QSA + GDN + PLE models, leaving TP/PP/EP > 1 (and CP on non-QSA
+  models) to later phases; `engines/sglang`
+  rejects `prompt_alt_tokens_k > 0` and keeps base EOS tokens active even when explicit
+  token-ID `stop` lists are provided. See [docs/gpu.md](docs/gpu.md).
 

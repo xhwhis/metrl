@@ -4,16 +4,24 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use metrl_config::ObjectConfig;
 use metrl_error::ErrorKind;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::signer::{Method, Signer};
-use object_store::{ObjectStore, ObjectStoreScheme};
+use object_store::{ObjectStore, ObjectStoreScheme, RetryError};
 use url::Url;
 
 use crate::ObjectError;
+
+/// S3 caps a single PUT at 5 GiB, so bodies from this size up upload in parts.
+const MULTIPART_THRESHOLD: usize = 64 * 1024 * 1024;
+/// Above S3's 5 MiB minimum part size; 10,000 parts of this size cover 640 GiB.
+const MULTIPART_CHUNK: usize = 64 * 1024 * 1024;
+/// Parts in flight at once, which bounds the memory a body holds in requests.
+const MULTIPART_CONCURRENCY: usize = 4;
 
 /// The object store, rooted at the configured URL's path.
 #[derive(Clone)]
@@ -129,13 +137,16 @@ pub fn open(config: &ObjectConfig) -> Result<Store, Report<ObjectError>> {
 
 impl Store {
     pub async fn put(&self, key: &str, bytes: Bytes) -> Result<(), Report<ObjectError>> {
-        use object_store::ObjectStoreExt;
-        self.objects
-            .put(&Path::from(key), bytes.into())
-            .await
-            .map_err(report)
-            .attach_with(|| format!("put {key}"))
-            .map(|_| ())
+        put_bytes(
+            self.objects.as_ref(),
+            key,
+            bytes,
+            MULTIPART_THRESHOLD,
+            MULTIPART_CHUNK,
+        )
+        .await
+        .map_err(report)
+        .attach_with(|| format!("put {key}"))
     }
 
     pub async fn get(&self, key: &str) -> Result<Bytes, Report<ObjectError>> {
@@ -148,6 +159,23 @@ impl Store {
             .attach_with(attach)?
             .bytes()
             .await
+            .map_err(report)
+            .attach_with(attach)
+    }
+
+    /// Reads `key`, returning `Ok(None)` when the object does not exist.
+    pub async fn get_optional(&self, key: &str) -> Result<Option<Bytes>, Report<ObjectError>> {
+        use object_store::ObjectStoreExt;
+        let attach = || format!("get {key}");
+        let result = match self.objects.get(&Path::from(key)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(report(error)).attach_with(attach),
+        };
+        result
+            .bytes()
+            .await
+            .map(Some)
             .map_err(report)
             .attach_with(attach)
     }
@@ -216,14 +244,75 @@ impl Store {
     }
 }
 
+/// Uploads `bytes` with one PUT below `threshold`, and otherwise as a multipart
+/// upload of `chunk_size` parts. The sizes are parameters so tests can split
+/// small bodies.
+async fn put_bytes(
+    objects: &dyn ObjectStore, key: &str, bytes: Bytes, threshold: usize, chunk_size: usize,
+) -> object_store::Result<()> {
+    use object_store::ObjectStoreExt;
+    let path = Path::from(key);
+    if bytes.len() < threshold {
+        return objects.put(&path, bytes.into()).await.map(|_| ());
+    }
+    let mut upload = objects.put_multipart(&path).await?;
+    // A part's number follows the order its `put_part` is called in, so the
+    // stream calls them in order and only the part uploads overlap.
+    let uploaded = stream::iter((0..bytes.len()).step_by(chunk_size))
+        .map(|start| {
+            let end = bytes.len().min(start + chunk_size);
+            upload.put_part(bytes.slice(start..end).into())
+        })
+        .buffered(MULTIPART_CONCURRENCY)
+        .try_collect::<Vec<()>>()
+        .await;
+    let finished = match uploaded {
+        Ok(_) => upload.complete().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if finished.is_err() {
+        // Best effort: a failed abort leaves parts for the store to expire.
+        upload.abort().await.ok();
+    }
+    finished
+}
+
 pub(crate) fn report(error: object_store::Error) -> Report<ObjectError> {
     let context = match error {
         object_store::Error::NotFound { .. }
+        | object_store::Error::InvalidPath { .. }
+        | object_store::Error::NotImplemented { .. }
         | object_store::Error::PermissionDenied { .. }
         | object_store::Error::Unauthenticated { .. } => ObjectError::REJECTED,
+        _ if rejected_by_store(&error) => ObjectError::REJECTED,
         _ => ObjectError::REQUEST,
     };
     Report::new(error).change_context(context)
+}
+
+/// Whether the store answered with a client error that repeating the request
+/// cannot fix, such as `EntityTooLarge`. A request that got no response, such
+/// as a dropped connection, has no status and stays retryable.
+fn rejected_by_store(error: &object_store::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(retry) = current.downcast_ref::<RetryError>() {
+            return retry
+                .status()
+                .is_some_and(|status| is_permanent_rejection(status.as_u16(), retry.body()));
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// A 4xx that repeats identically. 408 and 429 ask the client to try again
+/// later, so they stay retryable. S3 answers a stalled upload with
+/// `400 RequestTimeout`, which a new attempt can clear.
+fn is_permanent_rejection(status: u16, body: Option<&str>) -> bool {
+    let stalled_upload =
+        status == 400 && body.is_some_and(|body| body.contains("<Code>RequestTimeout</Code>"));
+    (400..500).contains(&status) && !matches!(status, 408 | 429) && !stalled_upload
 }
 
 #[cfg(test)]
@@ -271,6 +360,95 @@ mod tests {
             signed.path(),
             "/orgs/alpha/adapter_model.safetensors",
             "virtual-hosted signed URL must not contain a double slash"
+        );
+    }
+
+    // Three full 4 KiB parts and a 123-byte tail, so the last part is short and
+    // the body is not a multiple of the part size.
+    #[tokio::test]
+    async fn multipart_put_round_trips_bytes_across_parts() {
+        use object_store::ObjectStoreExt;
+        let dir =
+            std::env::temp_dir().join(format!("metrl-object-multipart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the test directory");
+        let objects =
+            object_store::local::LocalFileSystem::new_with_prefix(&dir).expect("local store opens");
+        let body = Bytes::from(
+            (0..4096 * 3 + 123)
+                .map(|index| u8::try_from(index % 251).expect("a remainder fits in a byte"))
+                .collect::<Vec<u8>>(),
+        );
+        let key = "orgs/alpha/weights.safetensors";
+        // A threshold of 0 sends the body down the multipart path.
+        let put = put_bytes(&objects, key, body.clone(), 0, 4096).await;
+        let stored = objects
+            .get(&Path::from(key))
+            .await
+            .expect("the object exists")
+            .bytes()
+            .await
+            .expect("the object reads");
+        std::fs::remove_dir_all(&dir).expect("remove the test directory");
+        put.expect("multipart put succeeds");
+        assert_eq!(
+            stored, body,
+            "parts must reassemble in order, byte for byte"
+        );
+    }
+
+    /// Repeating these requests fails the same way, so retrying wastes time.
+    /// Retrying 408, 429, or 5xx can succeed, so those stay retryable, and so
+    /// does S3's `400 RequestTimeout`, which only a 400 with that body exempts.
+    #[test]
+    fn only_client_errors_that_repeat_identically_are_permanent() {
+        let entity_too_large = Some("<Error><Code>EntityTooLarge</Code></Error>");
+        let request_timeout = Some("<Error><Code>RequestTimeout</Code></Error>");
+        for status in [400, 403, 404, 412, 413] {
+            assert!(
+                is_permanent_rejection(status, None),
+                "{status} repeats identically, so retrying cannot help"
+            );
+        }
+        assert!(
+            is_permanent_rejection(400, entity_too_large),
+            "EntityTooLarge repeats identically, so it is permanent"
+        );
+        assert!(
+            is_permanent_rejection(403, request_timeout),
+            "only a 400 with a RequestTimeout body is exempt"
+        );
+        for status in [408, 429, 500, 503] {
+            assert!(
+                !is_permanent_rejection(status, None),
+                "{status} may succeed on a later attempt"
+            );
+        }
+        assert!(
+            !is_permanent_rejection(400, request_timeout),
+            "a stalled upload's 400 RequestTimeout may succeed on a later attempt"
+        );
+    }
+
+    #[test]
+    fn report_classifies_missing_and_unanswered_requests() {
+        let missing = object_store::Error::NotFound {
+            path: "orgs/alpha/weights.safetensors".to_owned(),
+            source: "not found".into(),
+        };
+        assert!(
+            matches!(report(missing).current_context().kind, ErrorKind::Internal),
+            "a missing object needs an operator, so it is not retried"
+        );
+        let dropped = object_store::Error::Generic {
+            store: "S3",
+            source: "connection reset".into(),
+        };
+        assert!(
+            matches!(
+                report(dropped).current_context().kind,
+                ErrorKind::Unavailable
+            ),
+            "a request that got no response may succeed on retry"
         );
     }
 }

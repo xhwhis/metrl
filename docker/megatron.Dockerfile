@@ -49,7 +49,8 @@ ENV PATH=/opt/venv/bin:$PATH \
     HOME=/tmp \
     HF_HOME=/tmp/huggingface \
     TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
-    TRITON_CACHE_DIR=/tmp/triton
+    TRITON_CACHE_DIR=/tmp/triton \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 WORKDIR /tmp
 USER 65532:65532
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10m --start-interval=1s \

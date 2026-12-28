@@ -2,6 +2,7 @@
 
 import atexit
 import contextlib
+import json
 import os
 import sys
 from collections.abc import Generator, Mapping, Sequence
@@ -13,7 +14,7 @@ import torch
 from huggingface_hub import snapshot_download
 from metrl.engines.sglang.adapter import SglangAdapterCache, SglangLoraBackend
 from metrl.engines.sglang.cuda import ensure_cuda_toolchain
-from metrl.engines.sglang.sampler import LoadedBase, SglangSampler
+from metrl.engines.sglang.sampler import LoadedBase, RoutingConfig, SglangSampler
 from metrl.worker import (
     ATTN_MODULES,
     MLP_MODULES,
@@ -45,6 +46,7 @@ _ALLOWED_SETTINGS = frozenset(
         "max_lora_rank",
         "mem_fraction_static",
         "moe_runner_backend",
+        "routing_replay",
         "sampling_backend",
         "tp_size",
         "trust_remote_code",
@@ -75,6 +77,7 @@ class _Settings:
     moe_runner_backend: str | None
     attention_backend: str | None
     sampling_backend: str | None
+    routing_replay: bool
     enable_lora_overlap_loading: bool
     disable_cuda_graph: bool
     trust_remote_code: bool
@@ -198,6 +201,11 @@ def _load_base(
     if settings.sampling_backend is not None:
         kwargs["sampling_backend"] = settings.sampling_backend
 
+    routing_config: RoutingConfig | None = None
+    if has_moe and settings.routing_replay:
+        routing_config = _read_routing_config(directory)
+        kwargs["enable_return_routed_experts"] = True
+
     external_pkg = (
         _qwen4_external_model_package()
         if spec.base.arch in _QWEN4_ARCHS
@@ -207,7 +215,38 @@ def _load_base(
         engine = cast(SglangLoraBackend, sglang.Engine(**kwargs))
     atexit.register(_shutdown_engine, engine)
     adapters = SglangAdapterCache(engine, compute, cached_adapters, dtype=settings.dtype)
-    return LoadedBase(spec=spec, engine=engine, adapters=adapters, dtype=settings.dtype)
+    return LoadedBase(
+        spec=spec,
+        engine=engine,
+        adapters=adapters,
+        dtype=settings.dtype,
+        routing_replay=routing_config,
+    )
+
+
+def _read_routing_config(directory: Path) -> RoutingConfig:
+    raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{directory}/config.json must be a JSON object")
+    text = raw.get("text_config")
+    cfg = text if isinstance(text, dict) else raw
+
+    def pick_pos(*keys: str) -> int:
+        for src in (cfg, raw):
+            for key in keys:
+                val = src.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    return val
+        raise ValueError(
+            f"{directory}/config.json is missing positive integer metadata for {keys!r} "
+            "required by routing_replay=true"
+        )
+
+    return RoutingConfig(
+        num_layers=pick_pos("num_hidden_layers"),
+        topk=pick_pos("num_experts_per_tok", "top_k"),
+        num_experts=pick_pos("num_experts", "num_local_experts", "n_routed_experts"),
+    )
 
 
 @contextlib.contextmanager
@@ -284,6 +323,7 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
         moe_runner_backend=moe_runner_backend,
         attention_backend=_opt_str(settings, "attention_backend"),
         sampling_backend=_opt_str(settings, "sampling_backend"),
+        routing_replay=_bool(settings, "routing_replay", False),
         enable_lora_overlap_loading=enable_lora_overlap_loading,
         disable_cuda_graph=_bool(settings, "disable_cuda_graph", False),
         trust_remote_code=_bool(settings, "trust_remote_code", False),

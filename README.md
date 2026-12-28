@@ -152,10 +152,11 @@ bash scripts/install_sglang.sh         # Creates .venv-sglang
 ```
 
 Or build the Docker images (`docker/megatron.Dockerfile` and `docker/sglang.Dockerfile`).
-On 4x NVIDIA H20-3e (96 GiB HBM3e), full-stack `Qwen/Qwen4-35B-A3B` (`r = 16`,
-`pack_max_tokens = 4096`, 8 tenants) reaches **20,451 tok/s** at **95.5–96.2% CUPTI GPU
-busy** (**53.1% measured / 49.6% spec executed LoRA MFU**). See
-[docs/gpu.md](docs/gpu.md) for full setup, config keys, multi-GPU placement, and
+On 4 GPUs (148 BF16 TFLOPS/GPU), full-stack `Qwen/Qwen4-35B-A3B` (`r = 16`) reaches
+**20,451 tok/s** across 8 multi-tenant jobs (`95.5–96.2%` CUPTI GPU busy, `53.1%` measured /
+`49.6%` spec executed LoRA MFU) and **16,591–18,479 tok/s** on a single 4-GPU SPMD training
+job (`torchrun`, frozen-base layer sharding `63.36 -> 15.84 GiB/GPU`, `26–27 ms` GPU-sharded
+`optim_step`). See [docs/gpu.md](docs/gpu.md) for full setup, config keys, SPMD launch, and
 `just test-gpu`.
 
 ## Operator CLI and Common Commands
@@ -182,7 +183,7 @@ Common `just` targets:
 | `just lint` | Run `cargo shear`, `typos`, `taplo`, `fmt`, `clippy`, `hawk`, `deslop-please`, `ruff`, `ty` |
 | `just test` | Run Rust nextest, `metrl-worker` shuttle concurrency tests, and Tinker SDK E2E/chaos suite |
 | `just test-mlx` | Run Apple silicon MLX E2E tests (`tests/test_mlx.py`) |
-| `just test-gpu` | Run disaggregated Megatron + SGLang CUDA E2E tests (`tests/test_gpu.py`) |
+| `just test-gpu` | Run disaggregated and SPMD Megatron + SGLang CUDA E2E tests (`tests/gpu/`) |
 | `just check` | Run `_wheel`, `lint`, and `test` (mirrors CI minus stable Rust, images, and macOS MLX) |
 | `just bench` | Run release-mode control-plane scenario benchmarks (`tests/bench.py`) |
 | `just specs` | Model-check all TLA+ protocol specs in `docs/specs/` with `everystate` |

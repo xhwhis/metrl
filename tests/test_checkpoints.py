@@ -43,6 +43,8 @@ def stored(root: Path) -> set[tuple[str, str, str]]:
         if not path.is_file():
             continue
         match path.relative_to(root).parts:
+            case ("cluster",):
+                pass
             case ("orgs", _, "tasks", model, seq, _, "input.pb"):
                 held.add((model, "input", str(int(seq))))
             case ("orgs", _, "tasks", model, seq, _, _, "output.pb"):
@@ -84,13 +86,31 @@ def test_sweeps_delete_what_no_result_or_recovery_needs(cluster: Cluster, tmp_pa
     with httpx.Client(base_url=cluster.url, timeout=30) as client:
         session = client.post("/api/v1/create_session", headers=alpha).json()["session_id"]
         reference, swept, saver = (create(client, alpha, session, n) for n in range(3))
-        expected = run(client, alpha, reference, range(1, 91))
+        expected = run(client, alpha, reference, range(1, 41))
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=reference) == "40",
+            "reference auto checkpoint at seq 40 never recorded",
+        )
+        expected.extend(run(client, alpha, reference, range(41, 91)))
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=reference) == "40,80",
+            "reference auto checkpoints at seqs 40 and 80 never recorded",
+        )
         # Submitted first, so their request ids are known; seq 85 waits for the rest.
         first, last = submit(client, alpha, swept, 1), submit(client, alpha, swept, 85)
         # Auto checkpoints after seqs 40 and 80; sweeps delete the tasks before the
         # newest, so recovery must start from it. The model stops after a
         # forward-backward pass, so a replay needs the inputs after the checkpoint.
-        assert run(client, alpha, swept, range(1, 86)) == expected[:85]
+        assert run(client, alpha, swept, range(1, 41)) == expected[:40]
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=swept) == "40",
+            "swept auto checkpoint at seq 40 never recorded",
+        )
+        assert run(client, alpha, swept, range(41, 86)) == expected[40:85]
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=swept) == "40,80",
+            "swept auto checkpoints at seqs 40 and 80 never recorded",
+        )
         their_session = client.post("/api/v1/create_session", headers=beta).json()["session_id"]
         theirs = create(client, beta, their_session, 0)
         assert run(client, beta, theirs, range(1, 4)) == expected[:3]
@@ -1352,7 +1372,10 @@ def test_sweeps_reclaim_ended_models(cluster: Cluster) -> None:
         # `with_auto` reaches an auto checkpoint at seq 40 and runs two tasks
         # past it; `short` never reaches one; `saved` keeps a named checkpoint.
         run(client, alpha, with_auto, range(1, 43))
-        assert cluster.psql("auto_checkpoints", model=with_auto) == "40"
+        wait_for(
+            lambda: cluster.psql("auto_checkpoints", model=with_auto) == "40",
+            "auto checkpoint 40 was not recorded for with_auto",
+        )
         run(client, alpha, short, range(1, 4))
         run(client, alpha, saved, range(1, 4))
         saved_req = client.post(

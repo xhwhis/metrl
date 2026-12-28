@@ -5,13 +5,16 @@ import contextlib
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, cast
 
 import torch
 import torch.nn.functional as F
 from metrl.engines.megatron.qwen4 import PlePrefetcher
+from metrl.engines.megatron.recompute import AdaptiveRecompute
+from metrl.engines.megatron.routing import RouterReplayController
 from metrl.engines.megatron.single_slot import SingleSlotRoute
+from metrl.engines.megatron.transient import TransientCaches
 from metrl.worker import (
     ATTN_MODULES,
     LINEAR_ATTN_MODULES,
@@ -50,6 +53,25 @@ class MultiLoraModule(Protocol):
     alpha_values: list[float] | torch.Tensor
     max_rank: int
     n_adapters: int
+
+
+class BaseSharder(Protocol):
+    """Minimal frozen-base sharder surface held on `LoadedBase` so `model.py`
+    stays independent of `metrl.engines.megatron.spmd`."""
+
+    transient_unsharded_bytes: int
+
+    def reshard_all(self) -> None: ...
+
+
+class CpController(Protocol):
+    """Minimal context-parallel controller surface held on `LoadedBase` so
+    `model.py` stays independent of `metrl.engines.megatron.spmd`."""
+
+    pad_align: int
+    ple_lead_max: int
+
+    def release_caches(self) -> None: ...
 
 
 class GptModel(Protocol):
@@ -120,8 +142,14 @@ class LoadedBase:
     gdn_beta_alpha_dim: int | None = None
     single_slot: SingleSlotRoute | None = None
     ple_prefetch: PlePrefetcher | None = None
+    recompute: AdaptiveRecompute | None = None
+    router_replay: RouterReplayController | None = None
+    base_shard: BaseSharder | None = None
+    cp: CpController | None = None
+    cp_min_tokens: int = 0
     pack_max_tokens: int = 0
     supports_packed_thd: bool = False
+    transient_caches: TransientCaches = field(default_factory=TransientCaches)
 
 
 def inspect_wrappers(
@@ -340,6 +368,7 @@ def probe_chunked_head(
     *,
     use_mrope: bool = False,
     route_slots: int | None = None,
+    fail_fast: bool = False,
 ) -> bool:
     """Returns True when splitting `GPTModel` at `post_process=False` and
     projecting through `output_layer` matches full `forward_logits`
@@ -355,7 +384,11 @@ def probe_chunked_head(
             projected = project_hidden(
                 gpt, forward_hidden(chunks, probe, use_mrope=use_mrope), vocab_size
             )
+    except torch.OutOfMemoryError:
+        raise
     except Exception:
+        if fail_fast:
+            raise
         _LOG.warning(
             "chunked unembedding head probe failed; falling back to full-sequence logits",
             exc_info=True,
@@ -495,6 +528,7 @@ def _build_thd_inputs(
         seq_idx=seq_idx,
     )
     packed.total_tokens = total_tokens
+    packed.cu_seqlens_q_cpu = cu_seqlens_cpu
     return ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu
 
 
@@ -506,10 +540,13 @@ def forward_hidden_packed(
     single_slot: SingleSlotRoute | None = None,
     ple_prefetch: PlePrefetcher | None = None,
     token_seqs_cpu: Sequence[torch.Tensor] | None = None,
+    thd_stack: contextlib.ExitStack | None = None,
 ) -> torch.Tensor:
     """Runs `GPTModel` backbone with `post_process=False` and THD
     `PackedSeqParams`, returning hidden states of shape `(T, 1, H)` (or
-    `(1, T, H)`) in model precision."""
+    `(1, T, H)`) in model precision. When `thd_stack` is given, `thd_context`
+    is entered on it so GDN `_resolve_cu_seqlens` stays sync-free across
+    activation-checkpointed backward recomputation."""
     gpt = gpt_model(chunks)
     ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu = _build_thd_inputs(
         token_seqs, use_mrope=use_mrope
@@ -518,7 +555,8 @@ def forward_hidden_packed(
     try:
         with contextlib.ExitStack() as stack:
             if single_slot is not None:
-                stack.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
+                target = thd_stack if thd_stack is not None else stack
+                target.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
             if ple_prefetch is not None and token_seqs_cpu is not None:
                 tokens_cpu_2d = torch.cat(list(token_seqs_cpu), dim=0).unsqueeze(0)
                 stack.enter_context(ple_prefetch.prefetch(tokens_cpu_2d, cu_seqlens_cpu))
@@ -541,6 +579,7 @@ def forward_logits_packed(
     single_slot: SingleSlotRoute | None = None,
     ple_prefetch: PlePrefetcher | None = None,
     token_seqs_cpu: Sequence[torch.Tensor] | None = None,
+    thd_stack: contextlib.ExitStack | None = None,
 ) -> torch.Tensor:
     """Runs the language model with THD `PackedSeqParams`, returning
     `(T, vocab_size)` concatenated logits across `token_seqs`."""
@@ -550,7 +589,8 @@ def forward_logits_packed(
     )
     with contextlib.ExitStack() as stack:
         if single_slot is not None:
-            stack.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
+            target = thd_stack if thd_stack is not None else stack
+            target.enter_context(single_slot.thd_context(cu_seqlens, total_tokens))
         if ple_prefetch is not None and token_seqs_cpu is not None:
             tokens_cpu_2d = torch.cat(list(token_seqs_cpu), dim=0).unsqueeze(0)
             stack.enter_context(ple_prefetch.prefetch(tokens_cpu_2d, cu_seqlens_cpu))
@@ -573,6 +613,7 @@ def probe_packed_thd(
     route_slots: int | None = None,
     single_slot: SingleSlotRoute | None = None,
     ple_prefetch: PlePrefetcher | None = None,
+    fail_fast: bool = False,
 ) -> bool:
     """Returns True when `GPTModel` accepts `PackedSeqParams(qkv_format='thd')`
     across variable-length sequences without cross-document leakage."""
@@ -636,7 +677,11 @@ def probe_packed_thd(
                 )
                 _route_probe_slot(chunks, device, route_slots, total_ab)
                 projected_ab = project_hidden(gpt_model(chunks), hidden_ab, vocab_size)[0]
+    except torch.OutOfMemoryError:
+        raise
     except Exception:
+        if fail_fast:
+            raise
         _LOG.warning(
             "packed THD probe failed; falling back to single-sequence execution",
             exc_info=True,

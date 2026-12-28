@@ -63,6 +63,7 @@ class CheckedDatum:
     shape: list[int]
     inputs: tuple[TensorData, ...]
     float_views: dict[str, tuple[float, ...]]
+    routed_experts: TensorData | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,12 +109,28 @@ def config_bytes(spec: Loss) -> bytes:
             return struct.pack("<d", beta)
 
 
-def check_datum(spec: Loss, loss_fn: str, datum: Datum, index: int) -> CheckedDatum:
+def check_datum(
+    spec: Loss,
+    loss_fn: str,
+    datum: Datum,
+    index: int,
+    *,
+    routing_replay: bool = False,
+) -> CheckedDatum:
     """Validates one datum's token input and loss_fn_inputs for `spec`."""
     tokens = datum.tokens
     if not tokens:
         raise ValueError(f"data[{index}]: model_input is empty")
     length = len(tokens)
+    routed_experts = datum.routed_experts
+    if routed_experts is not None:
+        if not routing_replay:
+            raise ValueError(f"data[{index}]: routing replay is not enabled on this mock engine")
+        if routed_experts.dtype != "int16" or routed_experts.shape != [length, 2, 2]:
+            raise ValueError(
+                f"data[{index}].routed_experts must be int16 ({length}, 2, 2), "
+                f"got {routed_experts.dtype} {tuple(routed_experts.shape)}"
+            )
     # The binding builds a new dict on every read.
     raw = datum.loss_fn_inputs
     required = _required_float_inputs(spec)
@@ -149,6 +166,7 @@ def check_datum(spec: Loss, loss_fn: str, datum: Datum, index: int) -> CheckedDa
         shape=shape,
         inputs=tuple(ordered),
         float_views=float_views,
+        routed_experts=routed_experts,
     )
 
 

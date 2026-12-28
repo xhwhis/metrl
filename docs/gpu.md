@@ -16,15 +16,14 @@ design rationale and implementation details.
 
 ## Prerequisites
 
-- Linux `x86_64` with NVIDIA CUDA 13-capable GPUs and driver (tested on 4x H20-3e, 96 GiB
-  HBM3e each).
+- Linux `x86_64` with NVIDIA CUDA 13-capable GPUs and driver.
 - Python 3.12 (`uv` downloads or uses an installed 3.12 toolchain), Rust (stable, e.g.
   `1.100+`, for building `metrl-server` and the `metrl._core` wheel), `protoc`, and a C++
   compiler (`g++` / `build-essential`) for building `transformer-engine-torch`. System
   `nvcc` is not required: both install scripts use pip-installed CUDA 13 headers and
   toolchains.
-- Reachable Postgres 17+ (`wal_level=logical`) and S3-compatible object store (for
-  example RustFS or AWS S3).
+- Reachable Postgres 17+ (tested on Postgres 18, `wal_level=logical`) and S3-compatible
+  object store (for example RustFS or AWS S3).
 
 Because `megatron-bridge 0.8.0` and `sglang 1.0.1` require incompatible `transformers`
 versions, the two GPU engines stay outside the root `uv.lock` workspace and install into
@@ -71,7 +70,14 @@ docker build -f docker/sglang.Dockerfile -t metrl-worker-sglang .
 
 Both GPU images build Python 3.12 wheels, run as unprivileged `uid 65532`, and keep
 `/etc/metrl/worker.toml` as the default config overridden by `METRL_*` environment
-variables.
+variables. `docker/megatron.Dockerfile` sets
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to reduce allocator fragmentation on
+variable-length THD and long-context runs (recommended for standalone `.venv-megatron`
+launches too) and defaults `HF_HOME`, `TRITON_CACHE_DIR`, and `TORCHINDUCTOR_CACHE_DIR`
+under `/tmp`: mount persistent host volumes on those cache paths in production to avoid
+re-downloading weights and re-running cold kernel compilation across restarts. To run
+multi-GPU SPMD inside `metrl-worker-megatron`, override `--entrypoint torchrun` and pass
+`--ipc=host` (or a large `--shm-size`) for NCCL.
 
 ## Running a Disaggregated GPU Cluster
 
@@ -95,6 +101,7 @@ variables.
 
    ```sh
    CUDA_VISIBLE_DEVICES=0 \
+   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
    METRL_GRPC_ADDR=0.0.0.0:7590 \
    METRL_ADVERTISE_ADDR=<host-ip>:7590 \
    METRL_SYSTEM_ADDR=0.0.0.0:7591 \
@@ -106,6 +113,41 @@ variables.
    When running multiple single-GPU trainer workers on one host, Metrl places each new
    model on the live trainer serving its base with the fewest bound models (breaking ties
    by rendezvous rank), naturally spreading 4 jobs `[1, 1, 1, 1]` across 4 GPUs.
+
+   To scale a **single training model across multiple GPUs** (SPMD data parallelism with
+   frozen-base layer sharding, ZeRO-2 GPU-sharded LoRA AdamW, shared local-rank PLE via
+   `memfd_create`, host-RAM boundary offloading, and dynamic contiguous `CP = WORLD_SIZE`
+   above `cp_min_tokens` on supported mRoPE QSA + GDN + PLE models), launch one
+   `torchrun` worker group instead of separate single-GPU workers. Only rank 0 binds
+   gRPC and registers with `metrl-server`; follower ranks receive work over an
+   authenticated TCP bus (`SpmdBus`, binding `MASTER_ADDR`) and execute in lockstep over
+   NCCL:
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0,1,2,3 \
+   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+   METRL_GRPC_ADDR=0.0.0.0:7590 \
+   METRL_ADVERTISE_ADDR=<host-ip>:7590 \
+   METRL_SYSTEM_ADDR=0.0.0.0:7591 \
+   METRL_SERVERS=http://<server-host>:7581 \
+   METRL_ENGINE__MEGATRON__PACK_MAX_TOKENS=16384 \
+   METRL_ENGINE__MEGATRON__GPU_SLOTS=1 \
+   METRL_OBJECT__SECRET_ACCESS_KEY=... \
+   .venv-megatron/bin/torchrun --standalone --nproc_per_node=4 \
+     -m metrl.worker --config config/worker-megatron.toml
+   ```
+
+   For long-context training (`128k–1M` tokens), also set `max_context_length` on
+   `[[bases]]` (for example `1048576`), raise `metrl-server`'s `worker_rpc_timeout` and
+   `sweep.grace` (for example `METRL_WORKER_RPC_TIMEOUT=600` and
+   `METRL_SWEEP__GRACE=1200`, since a `1M` `forward_backward` takes ~100s on 4 GPUs), and
+   provision sufficient host RAM (`~600–720 GiB` for 4-GPU `Qwen4-35B-A3B` at `1M` with
+   double-buffered boundary offloading and the shared 38 GiB PLE table; boundary
+   offloading reads container cgroup v1/v2 limits excluding clean reclaimable page cache
+   and caps offloaded layers automatically when host RAM is tighter).
+
+   `save_state` / `load_state` checkpoints and `save_weights_for_sampler` adapters are
+   100% portable between 1-GPU and N-GPU SPMD trainer workers.
 
 3. Launch one or more SGLang sampler workers on sampling GPUs:
 
@@ -134,14 +176,18 @@ variables (`__` separates nested tables, for example
 | Key | Default | Notes |
 | --- | --- | --- |
 | `device` | `0` | Local CUDA device index (use `0` when isolating GPUs via `CUDA_VISIBLE_DEVICES`) |
-| `dtype` | `"bfloat16"` | Phase 1 supports `"bfloat16"` / `"bf16"` only |
+| `dtype` | `"bfloat16"` | Supports `"bfloat16"` / `"bf16"` |
 | `max_lora_rank` | `64` | Advertised LoRA rank cap (MoE bases require a multiple of 8); must match sampler workers for the same base |
-| `gpu_slots` | `4` (dense) / capped on MoE | Active GPU `MultiLoRA` slot pool per base (`>= 2` enables async H2D weight prefetch from `metrl-optim` on single-GPU workers); when omitted on MoE bases, defaults to `min(4, 1023 // (num_experts // ep_size))` (e.g. `3` on 256-expert Qwen4) |
+| `gpu_slots` | `4` (dense) / capped on MoE | Active GPU LoRA slot pool per base (`>= 2` enables async H2D weight prefetch on 1-GPU workers; `1` is recommended for SPMD workers); on MoE bases defaults to `min(4, 1023 // (num_experts // ep_size))` (e.g. `3` on 256-expert Qwen4) |
 | `unembed_lora` | `true` | Wrap `lm_head` / `output_layer` with LoRA; must match sampler workers for the same base |
-| `recompute_activations` | `true` | Transformer layer activation checkpointing (forced off on `Qwen4ExpModelConfig` bases even when `true`) |
+| `recompute_activations` | `true` | Adaptive per-layer activation checkpointing from live VRAM, paired with host-RAM boundary offloading and token-chunked MoE MLP above 65,536 tokens; set `false` to disable recomputation |
 | `score_chunk_size` | `1024` | Chunk size for sync-free chunked unembedding forward/backward on long sequences |
-| `pack_max_tokens` | `0` | Token budget for variable-length THD microbatch packing (`0` disables packing; set e.g. `4096` to pack multiple datums per backbone pass when VRAM allows) |
-| `tp_size`, `pp_size`, `ep_size` | `1`, `1`, `1` | Phase 1 requires `1` (single-GPU worker per process) |
+| `pack_max_tokens` | `0` | Per-rank token budget for variable-length THD microbatch packing (`0` disables packing; e.g. `4096–16384` on 1-GPU or `16384–24576` on sharded 4-GPU SPMD) |
+| `cp_min_tokens` | `65536` | Sequence length threshold above which SPMD workers switch a datum to dynamic contiguous `CP = WORLD_SIZE` on supported mRoPE QSA + GDN + PLE models (`0` disables dynamic CP; lowering to e.g. `32768` reduces single-rank stragglers on `32k–64k` datasets) |
+| `shard_base` | `true` | On `WORLD_SIZE > 1` SPMD workers, shard frozen decoder-layer weights (including packed MoE base slabs) `1/W` across DP ranks with 1-layer overlapped `all_gather_into_tensor` prefetch; ignored on single-GPU workers |
+| `tp_size`, `pp_size`, `ep_size` | `1`, `1`, `1` | Supports `DP = WORLD_SIZE` and dynamic `CP = WORLD_SIZE` via `torchrun` with `tp = pp = ep = 1`; `tp/pp/ep > 1` is deferred |
+
+The server's `worker_rpc_timeout` (`config/server.toml`, or `METRL_WORKER_RPC_TIMEOUT`) caps how long a server waits for one worker call. Its default is `30`, and the minimum is `30`. Raise it for long-context evaluation or large checkpoint transfers, keeping `worker_rpc_timeout + 340` below `sweep.grace`.
 
 Recommended `worker.toml` top-level setting for Megatron: `max_engine_calls = 4` (allows
 CPU AdamW on `metrl-optim` and CPU export/checkpoint I/O on `metrl-io` to overlap GPU
@@ -159,6 +205,7 @@ forward/backward across tenants while the worker gate enforces per-org fairness)
 | `max_device_loras` | `8` | Active LoRA slots in GPU memory (`max_host_loras` stays unbounded so `SglangAdapterCache` owns eviction) |
 | `lora_backend` | `"csgmv"` | `"csgmv"` (default) or `"triton_v2"` (auto-pairs `moe_runner_backend = "lora_triton"` on MoE bases) |
 | `moe_runner_backend` | unset | Optional SGLang MoE runner override; must match `lora_backend` constraints |
+| `routing_replay` | `false` | Opt-in MoE Rollout Routing Replay (R3): enables SGLang `enable_return_routed_experts` on MoE bases and stores per-sequence `MRR1` `int16` expert indices under `orgs/{org_id}/routing/{sequence_id}.bin` (swept automatically after `sweep.grace`); harmlessly ignored on dense bases |
 | `mem_fraction_static` | unset | Optional SGLang KV-cache memory fraction (e.g. `0.85`) |
 | `attention_backend` | unset | Optional SGLang attention backend override |
 | `sampling_backend` | unset | Optional SGLang sampling backend override |
@@ -179,44 +226,99 @@ continuous batching across orgs) and `cached_adapters = 16`.
   nested `text_config` language models, disables unused MTP layers, supports 3-D M-RoPE,
   and fuses/splits `linear_attn` `in_proj_qkv` + `in_proj_z` across Megatron and SGLang.
 - **Packed 3-D MoE models with PLE** (e.g. `Qwen/Qwen4-35B-A3B`): supports `qwen4_moe` /
-  `qwen4_exp`, host-RAM offload of the frozen 38 GiB PLE n-gram table with async H2D
-  prefetch overlapping Layer 0, `MultiLoRAGroupedExpertLinear` with `TE grouped_tensor` /
-  `torch._grouped_mm` single-slot fast paths, post-wrap non-GEMM operator fusions, and
-  SGLang external `Qwen4ExpForConditionalGeneration` LoRA + FP32 router parity.
+  `qwen4_exp`, host-RAM offload of the frozen 38 GiB PLE n-gram table (shared across
+  local SPMD ranks via Linux `memfd_create` with async H2D prefetch overlapping Layer 0),
+  `MultiLoRAGroupedExpertLinear` with `TE grouped_tensor` / `torch._grouped_mm`
+  single-slot fast paths, linear-time Triton block-sparse QSA (`qsa.py`), post-wrap
+  non-GEMM fusions (including 64-bit Triton HyperConnection `_inject`, grouped RMSNorm,
+  and length-invariant GDN `l2norm`), long-context multi-threaded host-RAM boundary
+  offloading and token-chunked MoE MLP (`offload.py`), dynamic `CP = WORLD_SIZE` up to
+  1M tokens on 4 GPUs (`spmd/cp.py`), and SGLang external
+  `Qwen4ExpForConditionalGeneration` LoRA + FP32 router parity.
 
-### Full-Stack Measurements (4x NVIDIA H20-3e, 96 GiB HBM3e)
+### Full-Stack Real-Dataset Benchmarks (4 GPUs, 148 BF16 TFLOPS/GPU)
 
-Measured through the full Metrl stack (HTTP API -> Postgres + CDC -> gRPC ->
-`engines/megatron`, `bfloat16` base, FP32 host master LoRA + AdamW, `r = 16`,
-`pack_max_tokens = 4096`, `grad_clip_norm = 1.0`):
+Measured end to end through the full Metrl stack (Tinker SDK -> HTTP API -> Postgres +
+CDC -> gRPC -> `engines/megatron`, `bfloat16` base, `r = 16`, `grad_clip_norm = 1.0`,
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, zero errors / zero OOM retries;
+throughput includes both `forward_backward` and `optim_step`):
 
-| Model | Workload | Throughput | GPU Busy (CUPTI) | Executed LoRA MFU |
-| --- | --- | --- | --- | --- |
-| `Qwen/Qwen4-35B-A3B` | 8 tenants (`[2, 2, 2, 2]`), `4 x 2048` datums | 20,327 tok/s | 95.5–96.2% | 53.1% measured / 49.6% spec |
-| `Qwen/Qwen4-35B-A3B` | 8 tenants (`[2, 2, 2, 2]`), `8 x 2048` datums | 20,451 tok/s | 95.5–96.2% | 53.1% measured / 49.6% spec |
+| Model | Dataset & Workload | Mode & Key Settings | Throughput | `optim_step` | Peak VRAM / GPU | GPU Util |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Qwen/Qwen4-35B-A3B` | `aimar00/OpenFrontier-10K` full epoch (10,051 rows, 50.53M tok, max 66.4k, 203 steps) | 4-GPU SPMD (`shard_base = true`), `pack_max_tokens = 24576` | 13,288 tok/s (step p50 14,746, p90 17,033) | 23.6 ms med (GPU) | 115.1 GiB | 100% med / 97.3% mean |
+| `Qwen/Qwen4-35B-A3B` | `zai-org/LongAlign-10k` SFT (5.2k–62.6k, p50 11.8k, 50 steps / 762 rows / 12.53M tok) | 4-GPU SPMD (`shard_base = true`), `pack_max_tokens = 16384`, `cp_min_tokens = 65536` | 10,411 tok/s (step p50 10,670, peak 13,013) | 23.4 ms med (GPU) | 118.6 GiB | 98.4% med / 97.9% mean |
+| `Qwen/Qwen4-35B-A3B` | `zai-org/LongBench-v2` QA (11.4k–1M, p50 121.8k, 42/57 dynamic CP, 22 steps / 10.30M tok) | 4-GPU SPMD (`shard_base = true`), `pack_max_tokens = 16384`, `cp_min_tokens = 65536` | 10,735 tok/s (step p50 10,771, 1M steps 10,621–10,699) | 23.6 ms med (GPU) | 137.5 GiB | 94.9% med / 93.7% mean |
 
-On `Qwen/Qwen3.8-27B`, 4 concurrent single-GPU trainer jobs place evenly `[1, 1, 1, 1]`
-across 4x H20-3e and pass the full disaggregated Megatron + SGLang E2E suite (`4/4`).
-PEFT `AdapterWeights` transfer in `bfloat16` end to end (halving `Qwen4-35B-A3B` `r = 16`
-adapter payloads from 3.52 GiB to 1.76 GiB while keeping `save_state` / `load_state` in
-FP32).
+With `shard_base = true` on 4 GPUs, frozen decoder weights drop from `63.36 GiB` to
+`15.84 GiB/GPU` on `Qwen/Qwen4-35B-A3B` (40 layers) and from `45.36 GiB` to
+`11.34 GiB/GPU` on `Qwen/Qwen3.8-27B` (128 layers). PEFT `AdapterWeights` transfer in
+`bfloat16` end to end (halving `Qwen4-35B-A3B` `r = 16` adapter payloads from 3.52 GiB to
+1.76 GiB while keeping `save_state` / `load_state` in FP32).
+
+### MoE Rollout Routing Replay (R3)
+
+On large MoE checkpoints such as `Qwen/Qwen4-35B-A3B` (40 layers x 256 experts, top-8),
+BF16 rounding between SGLang decode and Megatron prefill/THD training flips router top-k
+choices and creates `mean |Δlogp| = 0.20-0.50` (`max 2.3-7.9`). To close that gap:
+
+1. Enable `routing_replay = true` under `[engine.sglang]` on sampler workers. SGLang
+   captures `[P + G - 1, num_layers, topk]` expert IDs (including `num_samples > 1`
+   RadixCache prefix hits) and the Rust worker writes each sequence to
+   `orgs/{org_id}/routing/{sequence_id}.bin` before returning `SampledSequence.sequence_id`.
+2. Attach Tinker `Datum.with_provenance(model_input=..., loss_fn_inputs=...)` using
+   `PromptProvenanceSpan` and `SampledProvenanceSpan` referencing `sequence_id`.
+3. Megatron trainers resolve those tenant-scoped objects before acquiring the worker
+   gate, split replayed and plain datums into separate THD packs (in both 1-GPU and SPMD
+   workers), and replay the recorded expert IDs across every non-MTP `TopKRouter` under
+   `REPLAY_FORWARD` (compatible with `AdaptiveRecompute` activation checkpointing).
+
+Full-stack verification on `Qwen/Qwen4-35B-A3B` (`metrl-server` + Megatron 1-GPU /
+2-GPU SPMD + SGLang, BF16, 128-token RL rollouts and trained LoRA updates) reduces
+`|logprob_megatron - logprob_sglang|` from `mean 0.20-0.50 / max 2.3-7.9` to
+`mean 0.02-0.05 / p50 0.0001-0.03 / p95 0.08-0.19` (~9-13x mean reduction), with ~2.5%
+`forward_backward` overhead. Per-sequence routing objects under
+`orgs/{org_id}/routing/` are reclaimed automatically after `sweep.grace`; when a training
+task consumes provenance spans, Metrl persists its resolved batch routing snapshot beside
+`input.pb` (`routing.bin`, retained by `retained.tasks` until the next auto checkpoint
+covers `seq`) so trainer crash replay remains deterministic even after the original
+sequence object expires.
 
 ## GPU End-to-End Tests
 
-`just test-gpu` runs `tests/test_gpu.py` (disaggregated `metrl-server` + Megatron trainer
-on GPU 0 + SGLang sampler on GPU 1 through the real Tinker SDK, testing LoRA training,
-all RL losses, trainer/sampler logprob parity, concurrent multi-tenant adapters, and
-cooperative cancellation):
+`just test-gpu` runs `tests/gpu/` through the real Tinker SDK:
+
+- `tests/gpu/test_disaggregated.py`: disaggregated `metrl-server` + 1-GPU Megatron trainer
+  + SGLang sampler (LoRA training, all RL losses, trainer/sampler logprob parity,
+  concurrent multi-tenant adapters, and cooperative cancellation).
+- `tests/gpu/test_spmd.py`: N-GPU `torchrun` SPMD Megatron trainer (`shard_base = true`)
+  vs 1-GPU reference (same-pack and mixed-batch numerical parity, bidirectional 1-GPU <->
+  N-GPU `save_state`/`load_state` and `load_adapter` portability, multi-RPC accumulation
+  with dummy waves, partial `lora_layers`, `gspo` zero-chunk lockstep, and multi-tenant
+  LRU slot + optimizer offload).
 
 ```sh
-# Default: Qwen/Qwen3-0.6B on GPUs 0 and 1
+# Default: Qwen/Qwen3-0.6B on GPUs 0..3
 just test-gpu
 
-# Example: local Qwen4-35B-A3B checkpoint on GPUs 0 and 1
+# Example: local Qwen4-35B-A3B checkpoint
 METRL_GPU_BASE=Qwen/Qwen4-35B-A3B \
 METRL_GPU_BASE_PATH=/path/to/Qwen4-35B-A3B \
-METRL_PACK_MAX_TOKENS=4096 \
+METRL_SGLANG_TRUST_REMOTE_CODE=1 \
+METRL_PACK_MAX_TOKENS=16384 \
 just test-gpu
+```
+
+Engine-level unit and 2-GPU distributed tests under `engines/megatron/tests/` run
+separately inside `.venv-megatron`:
+
+```sh
+# QSA Triton kernels, fusions, and boundary offload parity (1 GPU)
+CUDA_VISIBLE_DEVICES=0 .venv-megatron/bin/python -m unittest engines/megatron/tests/test_qsa.py -v
+
+# SPMD bus, DP planner, and 2-GPU sharder + CP invariants
+.venv-megatron/bin/python -m unittest discover -s engines/megatron/tests -p 'test_spmd.py' -v
+CUDA_VISIBLE_DEVICES=0,1 .venv-megatron/bin/torchrun --standalone --nproc_per_node=2 \
+  engines/megatron/tests/test_spmd.py
 ```
 
 Key test environment variables:
@@ -227,21 +329,26 @@ Key test environment variables:
 | `METRL_GPU_BASE_PATH` | unset | Local checkpoint directory (avoids Hub download) |
 | `METRL_MEGATRON_VENV` | `.venv-megatron` | Trainer virtualenv path |
 | `METRL_SGLANG_VENV` | `.venv-sglang` | Sampler virtualenv path |
-| `METRL_TRAINER_GPU` / `METRL_SAMPLER_GPU` | `0` / `1` | CUDA device IDs for trainer and sampler |
+| `METRL_TRAINER_GPU` / `METRL_SAMPLER_GPU` | `0` / `1` | CUDA device IDs for `test_disaggregated.py` |
+| `METRL_SPMD_GPUS` | first 4 GPUs | Comma-separated CUDA device IDs for `test_spmd.py` |
 | `METRL_PACK_MAX_TOKENS` | `4096` | Megatron THD packing budget during tests |
 | `METRL_SGLANG_LORA_BACKEND` | `csgmv` | SGLang LoRA backend (`csgmv` or `triton_v2`) |
 | `METRL_SGLANG_MOE_RUNNER_BACKEND` | unset | Optional SGLang MoE runner override |
 | `METRL_SGLANG_TRUST_REMOTE_CODE` | `false` | Pass `trust_remote_code = true` to SGLang |
-| `METRL_GPU_STARTUP` | `300` | Worker startup timeout in seconds |
+| `METRL_GPU_STARTUP` | `300` (`360` SPMD) | Worker startup timeout in seconds |
 
-## Known Phase 1 Boundaries
+## Known GPU Engine Boundaries
 
-- **Single-GPU Megatron trainers (`tp_size = pp_size = ep_size = 1`)**: scale out by
-  running one trainer worker per GPU; multi-GPU SPMD training (`tp > 1`, `pp > 1`,
-  `ep > 1`) is planned for Phase 2.
+- **SPMD model parallelism (`tp_size`, `pp_size`, `ep_size > 1`)**: SPMD workers scale
+  single models via `DP = WORLD_SIZE` with frozen-base layer sharding, ZeRO-2
+  GPU-sharded LoRA AdamW, and dynamic contiguous `CP = WORLD_SIZE` on supported mRoPE
+  QSA + GDN + PLE models (`cp_min_tokens`); TP/PP/EP > 1 (and CP on non-QSA models)
+  are deferred to later phases.
 - **SGLang `prompt_alt_tokens_k`**: requests setting `prompt_alt_tokens_k > 0` return a
   user error on SGLang until upstream exposes prompt-position alternative token sampling.
 - **SGLang token-id `stop` lists**: SGLang 1.0 keeps the base model's EOS tokens as stops
   even when explicit `stop` token IDs are supplied (`ignore_eos` also disables
   `stop_token_ids` in SGLang 1.0).
-- **Exact train/inference KL = 0 and FP8 frozen-base GEMMs**: intentionally deferred.
+- **Exact train/inference KL = 0 and FP8 frozen-base GEMMs**: Rollout Routing Replay
+  (R3) closes MoE router divergence to dense BF16 parity; bitwise KL = 0 across engines
+  and FP8 frozen-base GEMMs remain deferred.

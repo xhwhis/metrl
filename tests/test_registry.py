@@ -3,6 +3,7 @@ import json
 import os
 import struct
 import subprocess
+import uuid
 from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
@@ -10,10 +11,20 @@ from pathlib import Path
 import grpc
 import httpx
 import pytest
-from conftest import SERVER, WORKER, Cluster, free_ports, spawn, wait_for
+from conftest import (
+    ADMIN_DATABASE,
+    SERVER,
+    WORKER,
+    Cluster,
+    database_url,
+    free_ports,
+    psql,
+    spawn,
+    wait_for,
+)
 from metrl._core import BaseConfig, Config
 from metrl.worker import inspect_hf_base
-from training import create, outcome, submit
+from training import create, outcome, run, submit
 
 
 def _grpc_health(addr: str, service: str) -> int:
@@ -810,3 +821,168 @@ def test_inspect_rejects_duplicate_modules_and_tensors(
     multi_cfg = _hf_base_config(multi_shard_dir, ckpt_multi, monkeypatch)
     with pytest.raises(ValueError, match="duplicate tensor"):
         inspect_hf_base(multi_cfg, ckpt_multi, max_lora_rank=16, unembed_lora=True)
+
+
+def _org_files(root: Path) -> set[Path]:
+    orgs = root / "orgs"
+    if not orgs.exists():
+        return set()
+    return {path.relative_to(root) for path in orgs.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("local_objects", [True])
+def test_second_database_refuses_shared_object_store_and_preserves_files(
+    cluster: Cluster, template: str, tmp_path: Path
+) -> None:
+    """A second database pointed at an object store owned by another cluster
+    (or any database pointed at an unmarked store holding `orgs/` files) refuses
+    to start and leaves every object untouched; removing the marker also blocks
+    live sweeps until the marker is restored."""
+    objects = cluster.object_dir
+    assert objects is not None, "the cluster keeps objects in a local directory"
+    marker = objects / "cluster"
+    assert marker.is_file(), "cluster startup must stamp its cluster marker"
+    cluster_id = marker.read_text().strip()
+
+    alpha = {"x-api-key": cluster.key("alpha")}
+    with httpx.Client(base_url=cluster.url, timeout=30) as http:
+        session = http.post("/api/v1/create_session", headers=alpha).json()["session_id"]
+        model = create(http, alpha, session, 0)
+        run(http, alpha, model, range(1, 3))
+        response = http.post(
+            "/api/v1/save_weights",
+            headers=alpha,
+            json={"model_id": model, "seq_id": 3, "path": "keep"},
+        )
+        assert response.status_code == 200, response.text
+        outcome(http, alpha, response.json()["request_id"])
+    before = _org_files(objects)
+    assert before, "cluster must have written objects under orgs/"
+
+    other_db = f"metrl_test_{uuid.uuid4().hex[:12]}"
+    psql("clone_database", ADMIN_DATABASE, name=other_db, template=template)
+    with ExitStack() as stack:
+        stack.callback(psql, "drop_database", ADMIN_DATABASE, name=other_db)
+        stack.callback(psql, "terminate_walsender", other_db)
+
+        def run_server_once(database: str) -> subprocess.CompletedProcess[str]:
+            http_port, grpc_port, system_port = free_ports(3)
+            env = os.environ | {
+                "METRL_DATABASE_URL": database_url(database),
+                "METRL_OBJECT__URL": objects.as_uri(),
+                "METRL_OBJECT__SECRET_ACCESS_KEY": "metrl-dev-secret",
+                "METRL_HTTP_ADDR": f"127.0.0.1:{http_port}",
+                "METRL_GRPC_ADDR": f"127.0.0.1:{grpc_port}",
+                "METRL_SYSTEM_ADDR": f"127.0.0.1:{system_port}",
+                "METRL_SWEEP__INTERVAL": "1",
+            }
+            return subprocess.run(
+                [SERVER],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        marked_err = run_server_once(other_db)
+        assert marked_err.returncode != 0, "second database must refuse an owned object store"
+        assert "belongs to cluster" in marked_err.stderr, marked_err.stderr
+        assert _org_files(objects) == before, "refused server must leave every object intact"
+
+        # Simulate a pre-marker bucket from an older cluster: both a fresh
+        # database and a non-empty database must refuse automatic claiming.
+        marker.unlink()
+        for db_name in (other_db, cluster.database):
+            unmarked_err = run_server_once(db_name)
+            assert unmarked_err.returncode != 0, (
+                "server must refuse an unmarked object store holding orgs/ files"
+            )
+            assert "without a cluster marker" in unmarked_err.stderr, unmarked_err.stderr
+            assert not marker.exists(), "refused server must not write a cluster marker"
+            assert _org_files(objects) == before, (
+                "refused server must leave unmarked objects intact"
+            )
+
+        # Explicitly restoring the marker lets the owning database start and
+        # sweep; removing the marker at runtime makes sweeps refuse and keep
+        # unreferenced objects intact.
+        marker.write_text(cluster_id)
+        http_port, grpc_port, system_port = free_ports(3)
+        owner_env = os.environ | {
+            "METRL_DATABASE_URL": database_url(cluster.database),
+            "METRL_OBJECT__URL": objects.as_uri(),
+            "METRL_OBJECT__SECRET_ACCESS_KEY": "metrl-dev-secret",
+            "METRL_HTTP_ADDR": f"127.0.0.1:{http_port}",
+            "METRL_GRPC_ADDR": f"127.0.0.1:{grpc_port}",
+            "METRL_SYSTEM_ADDR": f"127.0.0.1:{system_port}",
+            "METRL_SWEEP__INTERVAL": "1",
+        }
+        owner_log = tmp_path / "owner-sweep.log"
+        owner_proc = spawn(
+            stack,
+            [SERVER],
+            owner_env,
+            stack.enter_context(owner_log.open("wb")),
+        )
+
+        def owner_ready() -> bool:
+            assert owner_proc.poll() is None, owner_log.read_text()
+            try:
+                resp = httpx.get(f"http://127.0.0.1:{system_port}/ready", timeout=1)
+                return resp.status_code == 200
+            except httpx.HTTPError:
+                return False
+
+        wait_for(owner_ready, "owning server never became ready after restoring marker")
+        orphan_id = str(uuid.uuid4())
+        orphan = objects.joinpath(
+            "orgs", "alpha", "uploads", orphan_id, "adapter_model.safetensors"
+        )
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"orphan")
+        marker.unlink()
+        cluster.age_objects()
+        before_rejects = owner_log.read_text().count("object store ownership check failed")
+        wait_for(
+            lambda: (
+                owner_log.read_text().count("object store ownership check failed") > before_rejects
+            ),
+            "runtime sweep did not reject missing cluster marker after aging",
+        )
+        assert orphan.is_file(), "refused runtime sweep must preserve unreferenced objects"
+        assert before.issubset(_org_files(objects)), (
+            "refused runtime sweep must preserve cluster files"
+        )
+        marker.write_text(cluster_id)
+        wait_for(
+            lambda: not orphan.exists(),
+            "sweep did not resume deleting unreferenced objects after restoring marker",
+        )
+
+
+def test_second_database_refuses_shared_s3_object_store(cluster: Cluster, template: str) -> None:
+    """Against S3/RustFS, a second database pointed at another cluster's owned
+    prefix refuses to start."""
+    other_db = f"metrl_test_{uuid.uuid4().hex[:12]}"
+    psql("clone_database", ADMIN_DATABASE, name=other_db, template=template)
+    with ExitStack() as stack:
+        stack.callback(psql, "drop_database", ADMIN_DATABASE, name=other_db)
+        stack.callback(psql, "terminate_walsender", other_db)
+        http_port, grpc_port, system_port = free_ports(3)
+        env = os.environ | {
+            "METRL_DATABASE_URL": database_url(other_db),
+            "METRL_OBJECT__URL": f"s3://metrl/tests/{cluster.database}",
+            "METRL_OBJECT__SECRET_ACCESS_KEY": "metrl-dev-secret",
+            "METRL_HTTP_ADDR": f"127.0.0.1:{http_port}",
+            "METRL_GRPC_ADDR": f"127.0.0.1:{grpc_port}",
+            "METRL_SYSTEM_ADDR": f"127.0.0.1:{system_port}",
+        }
+        result = subprocess.run(
+            [SERVER],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0, "second database must refuse an owned S3 prefix"
+        assert "belongs to cluster" in result.stderr, result.stderr

@@ -14,23 +14,30 @@ const WEIGHTS: &str = "weights.safetensors";
 const OPTIMIZER: &str = "optimizer.safetensors";
 const MANIFEST: &str = "manifest.json";
 
-/// The state's files in the order they must be written.
-pub(crate) fn files(state: &TrainingState, base: &str) -> Result<Vec<File>, Report<WorkerError>> {
-    let optimizer = state.optimizer.as_ref().ok_or_else(|| {
+/// The state's files in the order they must be written. Takes `state` by value
+/// so `weights` drops before encoding `optimizer`, trimming peak host memory.
+pub(crate) fn files(
+    mut state: TrainingState, base: &str,
+) -> Result<Vec<File>, Report<WorkerError>> {
+    let optimizer = state.optimizer.take().ok_or_else(|| {
         Report::new(WorkerError::failed()).attach("engine saved a state without its optimizer")
     })?;
     let manifest = json!({
         "base": base,
         "files": [WEIGHTS, OPTIMIZER],
     });
+    let weights_body = safetensors::encode(&state.weights);
+    drop(state.weights);
+    let optimizer_body = safetensors::encode(&optimizer);
+    drop(optimizer);
     Ok(vec![
         File {
             name: WEIGHTS,
-            body: safetensors::encode(&state.weights),
+            body: weights_body,
         },
         File {
             name: OPTIMIZER,
-            body: safetensors::encode(optimizer),
+            body: optimizer_body,
         },
         File {
             name: MANIFEST,

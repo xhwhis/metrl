@@ -11,6 +11,24 @@ pub fn task_input(org: &OrgId, model: ModelId, seq: Seq, request: RequestId) -> 
     )
 }
 
+/// Resolved `MoE` routing snapshot for a task that references provenance
+/// spans, retained alongside [`task_input`] until an auto checkpoint covers
+/// `seq` so trainer crash replay survives expiration of
+/// `orgs/{org}/routing/{sequence_id}.bin`.
+pub fn task_routing(org: &OrgId, model: ModelId, seq: Seq, request: RequestId) -> String {
+    format!(
+        "orgs/{}/tasks/{}/{:020}/{}/routing.bin",
+        org.0, model, seq.0, request.0
+    )
+}
+
+/// Derives the sibling [`task_routing`] key from a [`task_input`] key.
+pub fn task_routing_for_input(input_key: &str) -> Option<String> {
+    input_key
+        .strip_suffix("/input.pb")
+        .map(|prefix| format!("{prefix}/routing.bin"))
+}
+
 /// The task's forward-backward output. Each generation writes its own, so a
 /// fenced owner never overwrites the output its successor recorded.
 pub fn task_output(
@@ -79,4 +97,12 @@ pub fn auto_checkpoint(org: &OrgId, model: ModelId, seq: Seq, generation: Genera
         "orgs/{}/models/{}/checkpoints/auto/{:020}/g{}/",
         org.0, model, seq.0, generation.0
     )
+}
+
+/// Recorded `MoE` routed-expert indices for sampled sequence `sequence_id`
+/// (`"{request_id}-{sample_index}"`), written by sampler workers and read by
+/// trainer workers resolving `Datum` provenance spans. Unreferenced by
+/// Postgres, so sweeps delete it once older than `sweep.grace`.
+pub fn routing(org: &OrgId, sequence_id: &str) -> String {
+    format!("orgs/{}/routing/{sequence_id}.bin", org.0)
 }

@@ -1,3 +1,4 @@
+use std::mem;
 use std::ops::ControlFlow;
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::Workers;
+use crate::model::checkpoint::{self, CheckpointDone};
 use crate::model::dispatch::{self, Binding, Finished, Owner};
 use crate::model::end;
 
@@ -18,6 +20,11 @@ struct Actor {
     /// Taken by the running task and handed back when it finishes.
     binding: Option<Binding>,
     running: JoinSet<Finished>,
+    /// At most one background auto-checkpoint flush/record task in flight.
+    checkpointing: JoinSet<CheckpointDone>,
+    /// Steps covered by a background checkpoint that finished while `binding`
+    /// was checked out by an in-flight task.
+    pending_checkpoint_steps: usize,
 }
 
 enum Stop {
@@ -74,6 +81,8 @@ pub(super) async fn run(
         view,
         state,
         running: JoinSet::new(),
+        checkpointing: JoinSet::new(),
+        pending_checkpoint_steps: 0,
     };
     actor.apply(effects);
     let stop = loop {
@@ -81,6 +90,7 @@ pub(super) async fn run(
             break stop;
         }
     };
+    actor.checkpointing.abort_all();
     let fenced = match stop {
         Stop::Fenced => true,
         Stop::Ended => {
@@ -107,6 +117,7 @@ impl Actor {
     /// Feeds the log, then waits for and handles one wakeup.
     async fn next(&mut self) -> ControlFlow<Stop> {
         if self.owner.ended.is_cancelled() {
+            self.checkpointing.abort_all();
             let Some(finished) = self.running.join_next().await else {
                 return ControlFlow::Break(Stop::Ended);
             };
@@ -133,36 +144,14 @@ impl Actor {
                 ControlFlow::Break(Stop::Ended)
             }
             () = self.view.changed() => ControlFlow::Continue(()),
+            Some(done) = self.checkpointing.join_next(), if !self.checkpointing.is_empty() => {
+                let done = done.expect("checkpoint tasks are never aborted while the actor runs");
+                self.finish_checkpoint(done)
+            }
             Some(finished) = self.running.join_next() => {
-                let event = match finished
-                    .expect("dispatch tasks are never aborted while the actor runs")
-                {
-                    Finished::Executed { seq, binding } => {
-                        self.binding = Some(binding);
-                        Event::Executed {
-                            seq,
-                            generation: self.owner.lease.generation,
-                        }
-                    }
-                    Finished::MissingFailed { seq } => {
-                        Event::MissingFailed {
-                            seq,
-                            generation: self.owner.lease.generation,
-                        }
-                    }
-                    Finished::MissingArrived { seq, request } => {
-                        Event::MissingArrived {
-                            seq,
-                            request,
-                            generation: self.owner.lease.generation,
-                        }
-                    }
-                    Finished::Ended => return ControlFlow::Break(Stop::Ended),
-                    Finished::Fenced => return ControlFlow::Break(Stop::Fenced),
-                };
-                let effects = model::on_event(&mut self.state, Instant::now(), event);
-                self.apply(effects);
-                ControlFlow::Continue(())
+                let finished =
+                    finished.expect("dispatch tasks are never aborted while the actor runs");
+                self.finish_task(finished)
             }
             () = async {
                 match deadline {
@@ -175,6 +164,73 @@ impl Actor {
                 ControlFlow::Continue(())
             }
         }
+    }
+
+    fn finish_checkpoint(&mut self, done: CheckpointDone) -> ControlFlow<Stop> {
+        match done {
+            CheckpointDone::Saved { steps } => {
+                if let Some(binding) = &mut self.binding {
+                    binding.checkpoint_saved(steps);
+                } else {
+                    self.pending_checkpoint_steps =
+                        self.pending_checkpoint_steps.saturating_add(steps);
+                }
+                ControlFlow::Continue(())
+            }
+            CheckpointDone::Failed | CheckpointDone::Ended => ControlFlow::Continue(()),
+            CheckpointDone::Fenced => ControlFlow::Break(Stop::Fenced),
+        }
+    }
+
+    fn finish_task(&mut self, finished: Finished) -> ControlFlow<Stop> {
+        use tracing::Instrument;
+        let event = match finished {
+            Finished::Executed {
+                seq,
+                mut binding,
+                checkpoint,
+            } => {
+                binding.checkpoint_saved(mem::take(&mut self.pending_checkpoint_steps));
+                self.binding = Some(binding);
+                if let Some(staged) = checkpoint {
+                    let span = tracing::info_span!("auto_checkpoint", seq = staged.seq.0);
+                    let tenant = dispatch::tenant(&self.owner);
+                    self.checkpointing.spawn(
+                        checkpoint::finish(
+                            self.owner.lease.clone(),
+                            self.owner.store.clone(),
+                            self.owner.workers.clone(),
+                            self.owner.ended.clone(),
+                            tenant,
+                            staged,
+                        )
+                        .instrument(span),
+                    );
+                }
+                Event::Executed {
+                    seq,
+                    generation: self.owner.lease.generation,
+                }
+            }
+            Finished::MissingFailed { seq } => {
+                Event::MissingFailed {
+                    seq,
+                    generation: self.owner.lease.generation,
+                }
+            }
+            Finished::MissingArrived { seq, request } => {
+                Event::MissingArrived {
+                    seq,
+                    request,
+                    generation: self.owner.lease.generation,
+                }
+            }
+            Finished::Ended => return ControlFlow::Break(Stop::Ended),
+            Finished::Fenced => return ControlFlow::Break(Stop::Fenced),
+        };
+        let effects = model::on_event(&mut self.state, Instant::now(), event);
+        self.apply(effects);
+        ControlFlow::Continue(())
     }
 
     /// Hands the scheduler every pending task the log holds after `applied`.
@@ -232,7 +288,13 @@ impl Actor {
                         metrl_telemetry::trace::set_parent(&span, traceparent);
                     }
                     self.running.spawn(
-                        dispatch::execute(self.owner.clone(), task, binding).instrument(span),
+                        dispatch::execute(
+                            self.owner.clone(),
+                            task,
+                            binding,
+                            !self.checkpointing.is_empty(),
+                        )
+                        .instrument(span),
                     );
                 }
                 Effect::FailMissing { seq, .. } => {

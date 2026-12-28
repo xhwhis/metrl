@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import tinker
 from conftest import SERVER, WORKER, Cluster, free_ports, spawn, wait_for
+from tinker import types
 from tinker.proto.response_conv import deserialize_sample_response
 
 
@@ -1424,3 +1425,167 @@ def test_hot_lora_spills_across_sampler_replicas(cluster: Cluster, tmp_path: Pat
             )
 
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("local_objects", [True])
+@pytest.mark.parametrize("worker_extra_env", [{"METRL_ENGINE__MOCK__ROUTING_REPLAY": "true"}])
+def test_routing_replay_provenance_spans_and_tenant_isolation(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    """Sampler records MoE routing keyed by tenant and sequence_id; trainer
+    resolves PromptProvenanceSpan + SampledProvenanceSpan (including zero-length
+    runs, stitched multi-sequence and mixed batches), persists task-retained
+    routing snapshots so crash replay survives `orgs/*/routing/` expiration,
+    rejects out-of-bounds spans, and blocks cross-org sequence_id reads."""
+    assert cluster.object_dir is not None, "test uses local object store"
+    object_dir = cluster.object_dir
+    alpha_key = cluster.key("alpha")
+    beta_key = cluster.key("beta")
+
+    async def run() -> None:
+        alpha = tinker.ServiceClient(base_url=cluster.url, api_key=alpha_key)
+        beta = tinker.ServiceClient(base_url=cluster.url, api_key=beta_key)
+
+        sampler = await alpha.create_sampling_client(base_model="mock")
+        prompt = [3, 7, 11]
+        sampled = await sampler.sample(
+            prompt=types.ModelInput.from_ints(prompt),
+            num_samples=2,
+            sampling_params=types.SamplingParams(max_tokens=4, seed=19, temperature=1.0),
+        )
+        seq0, seq1 = sampled.sequences
+        assert len(seq0.tokens) == 4 and len(seq1.tokens) == 4
+        assert seq0.sequence_id != seq1.sequence_id
+
+        # Standard RL autoregressive datum: model_input = full[:-1], targets = full[1:].
+        full0 = prompt + list(seq0.tokens)
+        base_datum = types.Datum(
+            model_input=types.ModelInput.from_ints(full0[:-1]),
+            loss_fn_inputs={
+                "target_tokens": types.TensorData(data=full0[1:], dtype="int64"),
+                "weights": types.TensorData(data=[1.0] * (len(full0) - 1), dtype="float32"),
+            },
+        )
+        replayed_datum = base_datum.with_provenance(
+            model_input=[
+                types.PromptProvenanceSpan(
+                    sequence_id="unused-zero-length-span", offset=0, length=0
+                ),
+                types.PromptProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=0, length=len(prompt)
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=0, length=len(seq0.tokens) - 1
+                ),
+            ],
+            loss_fn_inputs=[
+                types.PromptProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=1, length=len(prompt) - 1
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=0, length=len(seq0.tokens)
+                ),
+            ],
+        )
+
+        # Stitched cross-sequence datum (prompt slice from seq0 + sampled slice from seq1).
+        stitched_tokens = prompt[1:] + list(seq1.tokens[:2])
+        stitched_datum = types.Datum(
+            model_input=types.ModelInput.from_ints(stitched_tokens),
+            loss_fn_inputs={
+                "target_tokens": types.TensorData(data=stitched_tokens, dtype="int64"),
+                "weights": types.TensorData(data=[1.0] * len(stitched_tokens), dtype="float32"),
+            },
+        ).with_provenance(
+            model_input=[
+                types.PromptProvenanceSpan(sequence_id=seq0.sequence_id, offset=1, length=2),
+                types.SampledProvenanceSpan(sequence_id=seq1.sequence_id, offset=0, length=2),
+            ],
+            loss_fn_inputs=[
+                types.PromptProvenanceSpan(sequence_id=seq0.sequence_id, offset=1, length=2),
+                types.SampledProvenanceSpan(sequence_id=seq1.sequence_id, offset=0, length=2),
+            ],
+        )
+
+        # Identical initial models stepping with vs without R3 must diverge in trained state.
+        tr_r3 = await alpha.create_lora_training_client(base_model="mock", rank=8, seed=7)
+        tr_plain = await alpha.create_lora_training_client(base_model="mock", rank=8, seed=7)
+        adam = types.AdamParams(learning_rate=1e-3)
+
+        # Forward-only and mixed R3 + plain forward_backward succeed cleanly.
+        fwd_out = await tr_r3.forward([replayed_datum, stitched_datum], "cross_entropy")
+        assert len(fwd_out.loss_fn_outputs) == 2
+
+        await tr_r3.forward_backward([replayed_datum, base_datum], "cross_entropy")
+        await tr_r3.optim_step(adam)
+        await tr_plain.forward_backward([base_datum, base_datum], "cross_entropy")
+        await tr_plain.optim_step(adam)
+
+        r3_after = await tr_r3.forward([base_datum], "cross_entropy")
+        plain_after = await tr_plain.forward([base_datum], "cross_entropy")
+        assert r3_after.loss_fn_outputs[0]["logprobs"].tolist() != (
+            plain_after.loss_fn_outputs[0]["logprobs"].tolist()
+        ), "replayed routing must reach the trainer and change its gradient digest"
+
+        # Sampled span past recorded P + G - 1 length fails as a user error.
+        oob_datum = types.Datum(
+            model_input=types.ModelInput.from_ints(list(seq0.tokens)),
+            loss_fn_inputs={
+                "target_tokens": types.TensorData(data=list(seq0.tokens), dtype="int64"),
+                "weights": types.TensorData(data=[1.0] * len(seq0.tokens), dtype="float32"),
+            },
+        ).with_provenance(
+            model_input=[
+                types.SampledProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=0, length=len(seq0.tokens)
+                )
+            ],
+            loss_fn_inputs=[
+                types.SampledProvenanceSpan(
+                    sequence_id=seq0.sequence_id, offset=0, length=len(seq0.tokens)
+                )
+            ],
+        )
+        with pytest.raises(tinker.RequestFailedError, match="exceeds sequence"):
+            await tr_r3.forward([oob_datum], "cross_entropy")
+
+        # Cross-org isolation: beta cannot read alpha's recorded sequence_id.
+        tr_beta = await beta.create_lora_training_client(base_model="mock", rank=8, seed=7)
+        with pytest.raises(tinker.RequestFailedError, match="not found"):
+            await tr_beta.forward([replayed_datum], "cross_entropy")
+
+        # Crash replay must survive expiration of `orgs/*/routing/*.bin` via
+        # the task-retained `routing.bin` snapshot written beside `input.pb`.
+        seq_routing_files = list(object_dir.glob("orgs/*/routing/*.bin"))
+        assert len(seq_routing_files) >= 2, "expected per-sequence routing files in object store"
+        for path in seq_routing_files:
+            path.unlink()
+        task_routing_files = list(object_dir.glob("orgs/*/tasks/*/*/*/routing.bin"))
+        assert task_routing_files, "expected task-retained routing snapshot beside input.pb"
+
+        # Kill the worker holding `tr_r3` and start a fresh replacement so the
+        # server must replay `tr_r3`'s R3 `forward_backward` + `optim_step`.
+        cluster.worker.kill()
+        cluster.worker.wait(timeout=10)
+        replacement_grpc, replacement_system = free_ports(2)
+        replacement_addr = f"127.0.0.1:{replacement_grpc}"
+        replacement_env = cluster.worker_env | {
+            "METRL_GRPC_ADDR": replacement_addr,
+            "METRL_SYSTEM_ADDR": f"127.0.0.1:{replacement_system}",
+        }
+        with (
+            ExitStack() as stack,
+            (tmp_path / "replacement_worker.log").open("wb") as log,
+        ):
+            spawn(stack, [WORKER], replacement_env, log)
+            wait_for(
+                lambda: replacement_addr in cluster.psql("worker_addrs").splitlines(),
+                "replacement worker never registered",
+                timeout=15,
+            )
+            replayed_after = await tr_r3.forward([base_datum], "cross_entropy")
+            assert replayed_after.loss_fn_outputs[0]["logprobs"].tolist() == (
+                r3_after.loss_fn_outputs[0]["logprobs"].tolist()
+            ), "crash replay must reconstruct exact R3 state after orgs/*/routing/ deletion"
+
+    asyncio.run(run())

@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 
 use error_stack::Report;
-use metrl_proto::worker::{SampleRequest, SampleResponse};
+use metrl_proto::worker::SampleRequest;
 use metrl_types::{AdamParams, LoraLayers, ModelId};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Adapter, AdapterWeights, ForwardBackward, ForwardBackwardOutput, TrainingState, WorkerError,
+    Adapter, AdapterWeights, ForwardBackward, ForwardBackwardOutput, SampleOutput, TrainingState,
+    WorkerError,
 };
 
 pub trait Sampler: Send + Sync + 'static {
@@ -23,7 +24,7 @@ pub trait Sampler: Send + Sync + 'static {
     /// engine may stop generating early and return cleanly.
     fn sample(
         &self, request: SampleRequest, adapter: Option<Adapter>, cancel: CancellationToken,
-    ) -> impl Future<Output = Result<SampleResponse, Report<WorkerError>>> + Send;
+    ) -> impl Future<Output = Result<SampleOutput, Report<WorkerError>>> + Send;
 }
 
 /// Holds each model's trainer state. Calls for one model never overlap.

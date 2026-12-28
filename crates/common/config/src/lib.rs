@@ -32,6 +32,14 @@ pub struct ServerConfig {
     pub database_url: String,
     pub object: ObjectConfig,
     pub sweep: SweepConfig,
+    /// Maximum seconds to wait for one worker gRPC call before giving up.
+    /// Defaults to 30; must be at least 30 (above worker `SLOT_WAIT`) and stay
+    /// inside `sweep.grace` after upload freshness and Postgres timeouts.
+    #[serde(
+        default = "default_worker_rpc_timeout",
+        deserialize_with = "worker_rpc_timeout"
+    )]
+    pub worker_rpc_timeout: NonZeroU64,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
 }
@@ -64,11 +72,25 @@ pub struct SweepConfig {
 const MIN_GRACE: u64 = 600;
 
 /// Freshness window for unrecorded object uploads and retries before their
-/// database row commits. Worker uploads (`UPLOAD_FRESH`), worker call timeout
-/// (30s), server commit retries (`UPLOAD_FRESH + 5s`), and Postgres timeouts
-/// (5s client / 30s server `statement_timeout`) together stay within 370s,
-/// well below the minimum `sweep.grace` (600s).
+/// database row commits. Worker uploads (`UPLOAD_FRESH`), the worker RPC
+/// timeout (`worker_rpc_timeout`, default 30s), server commit retries
+/// (`UPLOAD_FRESH + 5s`), and Postgres timeouts (5s client / 30s server
+/// `statement_timeout`) must stay inside `sweep.grace`; `load_server` checks
+/// `worker_rpc_timeout` against [`UPLOAD_FRESHNESS_OVERHEAD`].
 pub const UPLOAD_FRESH: Duration = Duration::from_secs(MIN_GRACE / 4);
+
+/// Worker RPC timeout in seconds when `worker_rpc_timeout` is left out.
+const DEFAULT_WORKER_RPC_TIMEOUT: u64 = 30;
+
+/// Minimum `worker_rpc_timeout` in seconds. It must exceed the worker's 25s
+/// `SLOT_WAIT`, so slot contention answers `UNAVAILABLE` before the server cuts
+/// the RPC.
+const MIN_WORKER_RPC_TIMEOUT: u64 = 30;
+
+/// Seconds that upload freshness adds on top of `worker_rpc_timeout`: worker
+/// uploads (`UPLOAD_FRESH`), server commit retries (`UPLOAD_FRESH + 5s`),
+/// the Postgres client timeout (5s), and the `statement_timeout` (30s).
+const UPLOAD_FRESHNESS_OVERHEAD: u64 = UPLOAD_FRESH.as_secs() * 2 + 5 + 5 + 30;
 
 /// Maximum response payload size returned inline on `retrieve_future` when the
 /// caller sets `allow_metadata_only = true`. Larger protobuf responses answer
@@ -87,6 +109,21 @@ fn grace<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     Ok(grace)
 }
 
+fn default_worker_rpc_timeout() -> NonZeroU64 {
+    NonZeroU64::new(DEFAULT_WORKER_RPC_TIMEOUT).expect("DEFAULT_WORKER_RPC_TIMEOUT is non-zero")
+}
+
+fn worker_rpc_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroU64, D::Error> {
+    use serde::de::Error;
+    let timeout = u64::deserialize(deserializer)?;
+    if timeout < MIN_WORKER_RPC_TIMEOUT {
+        return Err(D::Error::custom(format!(
+            "worker_rpc_timeout must be at least {MIN_WORKER_RPC_TIMEOUT} seconds, not {timeout}"
+        )));
+    }
+    Ok(NonZeroU64::new(timeout).expect("MIN_WORKER_RPC_TIMEOUT is non-zero"))
+}
+
 /// Leaves out `database_url`, whose password may be inline, so a config can
 /// be logged.
 impl fmt::Debug for ServerConfig {
@@ -98,6 +135,7 @@ impl fmt::Debug for ServerConfig {
             .field("system_addr", &self.system_addr)
             .field("object", &self.object)
             .field("sweep", &self.sweep)
+            .field("worker_rpc_timeout", &self.worker_rpc_timeout)
             .field("telemetry", &self.telemetry)
             .finish_non_exhaustive()
     }
@@ -261,4 +299,108 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> Result<T, Report<ConfigError>> 
         .build()
         .and_then(Config::try_deserialize)
         .change_context_lazy(error)
+}
+
+/// Loads the server config and checks that `worker_rpc_timeout` leaves room
+/// inside `sweep.grace` for upload freshness and Postgres timeouts.
+pub fn load_server(path: &Path) -> Result<ServerConfig, Report<ConfigError>> {
+    let config: ServerConfig = load(path)?;
+    let timeout = config.worker_rpc_timeout;
+    let grace = config.sweep.grace;
+    if timeout.get().saturating_add(UPLOAD_FRESHNESS_OVERHEAD) >= grace {
+        return Err(Report::new(ConfigError {
+            path: path.display().to_string(),
+        })
+        .attach(format!(
+            "worker_rpc_timeout ({timeout}s) + upload freshness overhead \
+             ({UPLOAD_FRESHNESS_OVERHEAD}s) must be less than sweep.grace ({grace}s)"
+        )));
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_server;
+
+    /// Loads a server config whose `worker_rpc_timeout` line is `timeout_line`
+    /// and whose `sweep.grace` is `grace`; the error text when it is rejected.
+    fn load_timeout(name: &str, timeout_line: &str, grace: u64) -> Result<u64, String> {
+        let path =
+            std::env::temp_dir().join(format!("metrl-config-{}-{name}.toml", std::process::id()));
+        let text = format!(
+            r#"http_addr = "127.0.0.1:7580"
+grpc_addr = "127.0.0.1:7581"
+system_addr = "127.0.0.1:7582"
+database_url = "postgres://metrl@127.0.0.1:5432/metrl"
+{timeout_line}
+
+[object]
+url = "s3://metrl"
+
+[sweep]
+interval = 600
+result_ttl = 3600
+grace = {grace}
+"#
+        );
+        std::fs::write(&path, text).expect("write temp server config");
+        let timeout = load_server(&path)
+            .map(|config| config.worker_rpc_timeout.get())
+            .map_err(|err| format!("{err:?}"));
+        std::fs::remove_file(&path).expect("remove temp server config");
+        timeout
+    }
+
+    #[test]
+    fn omitted_worker_rpc_timeout_defaults_to_30_seconds() {
+        assert_eq!(
+            load_timeout("default", "", 600),
+            Ok(30),
+            "an omitted worker_rpc_timeout takes the 30s default"
+        );
+    }
+
+    #[test]
+    fn worker_rpc_timeout_within_grace_budget_loads() {
+        assert_eq!(
+            load_timeout("valid-180", "worker_rpc_timeout = 180", 600),
+            Ok(180),
+            "180s leaves 600s - 340s of headroom"
+        );
+        assert_eq!(
+            load_timeout("valid-259", "worker_rpc_timeout = 259", 600),
+            Ok(259),
+            "259 + 340 = 599 is still below sweep.grace 600"
+        );
+        assert_eq!(
+            load_timeout("valid-300", "worker_rpc_timeout = 300", 3600),
+            Ok(300),
+            "a larger sweep.grace admits a larger timeout"
+        );
+    }
+
+    #[test]
+    fn worker_rpc_timeout_below_slot_wait_is_rejected() {
+        let low = load_timeout("low-29", "worker_rpc_timeout = 29", 600)
+            .expect_err("29s would cut calls before the worker's 25s slot wait answers");
+        assert!(
+            low.contains("worker_rpc_timeout must be at least 30 seconds, not 29"),
+            "29s is rejected by the minimum check: {low}"
+        );
+        let zero = load_timeout("low-0", "worker_rpc_timeout = 0", 600)
+            .expect_err("a zero timeout is never valid");
+        assert!(
+            zero.contains("worker_rpc_timeout must be at least 30 seconds, not 0"),
+            "0s is rejected by the minimum check, not as a zero value: {zero}"
+        );
+    }
+
+    #[test]
+    fn worker_rpc_timeout_filling_grace_budget_is_rejected() {
+        assert!(
+            load_timeout("boundary-260", "worker_rpc_timeout = 260", 600).is_err(),
+            "260 + 340 = 600 is not below sweep.grace 600"
+        );
+    }
 }

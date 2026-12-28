@@ -15,8 +15,15 @@ unembed_lora = true
 recompute_activations = true
 score_chunk_size = 1024
 # Token budget for variable-length THD microbatch packing (0 disables packing;
-# e.g. 4096 packs multiple datums per backbone pass when VRAM headroom allows).
+# e.g. 4096 on 1 GPU or 8192 on 4-GPU sharded SPMD workers).
 pack_max_tokens = 0
+# Sequence length threshold above which SPMD workers switch a datum from DP to
+# dynamic contiguous Context Parallelism (`CP = WORLD_SIZE`) on supported
+# QSA + GDN + PLE models (0 disables dynamic CP).
+cp_min_tokens = 65536
+# Shard frozen decoder-layer base weights across DP ranks when launched via
+# `torchrun --standalone --nproc_per_node=N -m metrl.worker` (no-op on 1 GPU).
+shard_base = true
 tp_size = 1
 pp_size = 1
 ep_size = 1

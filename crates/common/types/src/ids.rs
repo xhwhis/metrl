@@ -155,6 +155,25 @@ impl RequestId {
 #[serde(transparent)]
 pub struct UploadId(pub Uuid);
 
+/// Identifies a Metrl database to its object store root so another database
+/// pointed at the same bucket or prefix refuses to start or sweep its files.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ClusterId(pub Uuid);
+
+impl fmt::Display for ClusterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for ClusterId {
+    type Err = uuid::Error;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(id).map(Self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ServerId(pub Uuid);
 

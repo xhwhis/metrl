@@ -65,9 +65,12 @@ class Trainer:
     those weights, so they match what the sampler gives for a save of the same
     state. State lives only on the compute thread."""
 
-    def __init__(self, compute: ComputeThread, faults: Faults) -> None:
+    def __init__(
+        self, compute: ComputeThread, faults: Faults, *, routing_replay: bool = False
+    ) -> None:
         self._compute = compute
         self._faults = faults
+        self._routing_replay = routing_replay
         self._models: dict[str, _Model] = {}
 
     async def create_model(
@@ -214,7 +217,10 @@ class Trainer:
         backward: bool,
     ) -> ForwardBackwardOutput:
         spec = loss.parse(loss_fn, loss_fn_config)
-        checked = [loss.check_datum(spec, loss_fn, datum, i) for i, datum in enumerate(data)]
+        checked = [
+            loss.check_datum(spec, loss_fn, datum, i, routing_replay=self._routing_replay)
+            for i, datum in enumerate(data)
+        ]
         model = self._models[model_id]
         weights = lm.adapted(model.base_model, _adapter(model))
         outputs: list[dict[str, TensorData]] = []
@@ -243,6 +249,8 @@ class Trainer:
                 ]
                 if cfg:
                     parts.append(cfg)
+                if item.routed_experts is not None:
+                    parts.append(item.routed_experts.view())
                 if len(item.shape) == 2:
                     parts.append(struct.pack("<2Q", *item.shape))
                 pending = _digest(*parts)

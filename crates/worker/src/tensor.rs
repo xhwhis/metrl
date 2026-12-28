@@ -30,6 +30,7 @@ pub struct AdapterWeights {
 pub enum DType {
     Float32,
     BFloat16,
+    Int16,
     Int64,
 }
 
@@ -37,7 +38,7 @@ impl DType {
     pub fn size(self) -> usize {
         match self {
             Self::Float32 => 4,
-            Self::BFloat16 => 2,
+            Self::BFloat16 | Self::Int16 => 2,
             Self::Int64 => 8,
         }
     }
@@ -78,11 +79,31 @@ impl Tensor {
     }
 }
 
-/// Tinker `Datum`: the model input's tokens and the loss function's inputs.
+/// Tinker `Datum`: the model input's tokens, the loss function's inputs, and
+/// optional `[len(tokens), num_layers, topk]` `int16` `MoE` routed-expert
+/// indices resolved from `model_input_spans`.
 #[derive(Clone, Debug)]
 pub struct Datum {
     pub tokens: Vec<i32>,
     pub loss_fn_inputs: BTreeMap<String, Tensor>,
+    pub routed_experts: Option<Tensor>,
+}
+
+/// `MoE` routed-expert indices recorded for one sampled sequence: dense `int16`
+/// tensor of shape `[total_tokens, num_layers, topk]` where every id is in
+/// `[0, num_experts)`.
+#[derive(Clone, Debug)]
+pub struct SequenceRouting {
+    pub num_experts: u16,
+    pub experts: Tensor,
+}
+
+/// Output of `Sampler::sample`: the Tinker gRPC response plus optional
+/// per-sequence `MoE` routing tensors uploaded directly to object storage.
+#[derive(Clone, Debug)]
+pub struct SampleOutput {
+    pub response: metrl_proto::worker::SampleResponse,
+    pub routing: Vec<Option<SequenceRouting>>,
 }
 
 /// A value in Tinker `ForwardBackwardInput.loss_fn_config`.

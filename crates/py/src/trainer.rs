@@ -29,6 +29,14 @@ impl Datum {
             .map(|(name, tensor)| (name.clone(), TensorData(tensor.clone())))
             .collect()
     }
+
+    #[getter]
+    fn routed_experts(&self) -> Option<TensorData> {
+        self.0
+            .routed_experts
+            .as_ref()
+            .map(|tensor| TensorData(tensor.clone()))
+    }
 }
 
 /// What `Trainer.forward` and `Trainer.forward_backward` return: one output

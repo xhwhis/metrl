@@ -1,11 +1,12 @@
 use error_stack::Report;
 use metrl_proto::worker;
-use metrl_worker::WorkerError;
+use metrl_worker::{DType, SampleOutput, SequenceRouting, WorkerError};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, engine_error};
+use crate::tensor::TensorData;
 use crate::trainer::AdapterWeights;
 
 /// Tinker `SamplingParams`. `seed` is `None` for a different draw on every
@@ -159,17 +160,30 @@ impl PromptAltTokens {
 
 /// Tinker `SampledSequence`: the generated tokens, each one's logprob under
 /// the distribution it was drawn from, why generation stopped (`"length"` or
-/// `"stop"`), and optional top-k logprobs per generated token.
+/// `"stop"`), optional top-k logprobs per generated token, and optional
+/// recorded `MoE` routed-expert indices for Rollout Routing Replay (R3).
 #[pyclass(frozen, module = "metrl._core")]
-pub(crate) struct SampledSequence(worker::SampledSequence);
+pub(crate) struct SampledSequence {
+    sequence: worker::SampledSequence,
+    routing: Option<SequenceRouting>,
+}
 
 #[pymethods]
 impl SampledSequence {
     #[new]
-    #[pyo3(signature = (*, tokens, logprobs, stop_reason, topk_logprobs = None))]
+    #[pyo3(signature = (
+        *,
+        tokens,
+        logprobs,
+        stop_reason,
+        topk_logprobs = None,
+        routed_experts = None,
+        num_experts = None,
+    ))]
     fn new(
         tokens: Vec<i32>, logprobs: Vec<f32>, stop_reason: &str,
-        topk_logprobs: Option<Py<TopkLogprobs>>,
+        topk_logprobs: Option<Py<TopkLogprobs>>, routed_experts: Option<Py<TensorData>>,
+        num_experts: Option<u16>,
     ) -> PyResult<Self> {
         let stop_reason = match stop_reason {
             "length" => worker::StopReason::Length,
@@ -187,12 +201,35 @@ impl SampledSequence {
                 tokens.len()
             )));
         }
-        Ok(Self(worker::SampledSequence {
-            tokens,
-            logprobs,
-            stop_reason: stop_reason as i32,
-            topk_logprobs: topk_logprobs.map(|topk| topk.get().0.clone()),
-        }))
+        let routing = match (routed_experts, num_experts) {
+            (None, None) => None,
+            (Some(tensor), Some(experts)) if experts > 0 && i16::try_from(experts).is_ok() => {
+                let inner = tensor.get().0.clone();
+                if inner.dtype() != DType::Int16 || inner.shape().len() != 3 {
+                    return Err(PyValueError::new_err(
+                        "routed_experts must be a 3-D int16 TensorData [tokens, layers, topk]",
+                    ));
+                }
+                Some(SequenceRouting {
+                    num_experts: experts,
+                    experts: inner,
+                })
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "routed_experts and num_experts in [1, 32767] must be provided together",
+                ));
+            }
+        };
+        Ok(Self {
+            sequence: worker::SampledSequence {
+                tokens,
+                logprobs,
+                stop_reason: stop_reason as i32,
+                topk_logprobs: topk_logprobs.map(|topk| topk.get().0.clone()),
+            },
+            routing,
+        })
     }
 }
 
@@ -202,6 +239,7 @@ impl SampledSequence {
 #[pyclass(frozen, module = "metrl._core")]
 pub(crate) struct SampleResponse {
     response: worker::SampleResponse,
+    routing: Vec<Option<SequenceRouting>>,
     target_values: Option<Vec<f32>>,
 }
 
@@ -221,12 +259,16 @@ impl SampleResponse {
         topk_prompt_logprobs: Option<Py<TopkLogprobs>>, target_prompt_logprobs: Option<Vec<f32>>,
         prompt_alt_tokens: Option<Py<PromptAltTokens>>,
     ) -> Self {
+        let mut proto_sequences = Vec::with_capacity(sequences.len());
+        let mut routing = Vec::with_capacity(sequences.len());
+        for sequence in sequences {
+            let inner = sequence.get();
+            proto_sequences.push(inner.sequence.clone());
+            routing.push(inner.routing.clone());
+        }
         Self {
             response: worker::SampleResponse {
-                sequences: sequences
-                    .into_iter()
-                    .map(|sequence| sequence.get().0.clone())
-                    .collect(),
+                sequences: proto_sequences,
                 prompt_logprobs: prompt_logprobs
                     .unwrap_or_default()
                     .into_iter()
@@ -236,6 +278,7 @@ impl SampleResponse {
                 target_prompt_logprobs: None,
                 prompt_alt_tokens: prompt_alt_tokens.map(|alt| alt.get().0.clone()),
             },
+            routing,
             target_values: target_prompt_logprobs,
         }
     }
@@ -251,6 +294,36 @@ struct TargetScatter {
     /// Index into the final `values` vector for each scored `(row, token)`
     /// pair.
     positions: Vec<usize>,
+}
+
+impl TargetScatter {
+    fn finish(
+        self, scored: Option<Vec<f32>>,
+    ) -> Result<worker::TargetPromptLogprobsResult, Report<WorkerError>> {
+        let Some(scored) = scored else {
+            return Err(Report::new(WorkerError::failed())
+                .attach("engine omitted requested target_prompt_logprobs"));
+        };
+        if scored.len() != self.positions.len() {
+            return Err(Report::new(WorkerError::failed()).attach(format!(
+                "engine returned {} target_prompt_logprobs for {} cells",
+                scored.len(),
+                self.positions.len()
+            )));
+        }
+        let mut values = vec![0.0_f32; self.total_len];
+        for (pos, value) in self.positions.into_iter().zip(scored) {
+            values[pos] = value;
+        }
+        Ok(worker::TargetPromptLogprobsResult {
+            rows: self.rows,
+            cols: self.cols,
+            sparse: self.sparse,
+            values,
+            crow_indices: self.crow_indices,
+            col_indices: self.col_indices,
+        })
+    }
 }
 
 struct PreparedTarget {
@@ -385,7 +458,7 @@ impl metrl_worker::Sampler for PythonSampler {
     async fn sample(
         &self, request: worker::SampleRequest, adapter: Option<metrl_worker::Adapter>,
         cancel: CancellationToken,
-    ) -> Result<worker::SampleResponse, Report<WorkerError>> {
+    ) -> Result<SampleOutput, Report<WorkerError>> {
         let (target_rows, target_tokens, scatter) = match request.target_prompt_logprobs {
             Some(target) => {
                 let prepared = prepare_target(target, request.prompt.len())?;
@@ -439,47 +512,32 @@ impl metrl_worker::Sampler for PythonSampler {
                     .unbind())
             })
             .await?;
-        let (mut worker_response, target_values) = Python::attach(|py| {
+        let (mut worker_response, routing, target_values) = Python::attach(|py| {
             response
                 .bind(py)
                 .cast::<SampleResponse>()
                 .map(|response| {
                     let inner = response.get();
-                    (inner.response.clone(), inner.target_values.clone())
+                    (
+                        inner.response.clone(),
+                        inner.routing.clone(),
+                        inner.target_values.clone(),
+                    )
                 })
                 .map_err(PyErr::from)
         })
         .map_err(engine_error)?;
         if let Some(scatter) = scatter {
             if !cancel.is_cancelled() {
-                let Some(scored) = target_values else {
-                    return Err(Report::new(WorkerError::failed())
-                        .attach("engine omitted requested target_prompt_logprobs"));
-                };
-                if scored.len() != scatter.positions.len() {
-                    return Err(Report::new(WorkerError::failed()).attach(format!(
-                        "engine returned {} target_prompt_logprobs for {} cells",
-                        scored.len(),
-                        scatter.positions.len()
-                    )));
-                }
-                let mut values = vec![0.0_f32; scatter.total_len];
-                for (pos, value) in scatter.positions.into_iter().zip(scored) {
-                    values[pos] = value;
-                }
-                worker_response.target_prompt_logprobs = Some(worker::TargetPromptLogprobsResult {
-                    rows: scatter.rows,
-                    cols: scatter.cols,
-                    sparse: scatter.sparse,
-                    values,
-                    crow_indices: scatter.crow_indices,
-                    col_indices: scatter.col_indices,
-                });
+                worker_response.target_prompt_logprobs = Some(scatter.finish(target_values)?);
             }
         } else if target_values.is_some() {
             return Err(Report::new(WorkerError::failed())
                 .attach("engine returned unexpected target_prompt_logprobs"));
         }
-        Ok(worker_response)
+        Ok(SampleOutput {
+            response: worker_response,
+            routing,
+        })
     }
 }

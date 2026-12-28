@@ -13,6 +13,7 @@ fn parse_dtype(dtype: &str) -> PyResult<DType> {
     match dtype {
         "float32" => Ok(DType::Float32),
         "bfloat16" => Ok(DType::BFloat16),
+        "int16" => Ok(DType::Int16),
         "int64" => Ok(DType::Int64),
         other => Err(PyValueError::new_err(format!("unsupported dtype {other}"))),
     }
@@ -68,7 +69,7 @@ pub(crate) struct TensorData(pub(crate) Tensor);
 
 #[pymethods]
 impl TensorData {
-    /// `dtype` is `"float32"`, `"bfloat16"`, or `"int64"`.
+    /// `dtype` is `"float32"`, `"bfloat16"`, `"int16"`, or `"int64"`.
     #[new]
     fn new(data: PyBackedBytes, dtype: &str, shape: Vec<usize>) -> PyResult<Self> {
         let dtype = parse_dtype(dtype)?;
@@ -131,6 +132,7 @@ impl TensorData {
         match self.0.dtype() {
             DType::Float32 => "float32",
             DType::BFloat16 => "bfloat16",
+            DType::Int16 => "int16",
             DType::Int64 => "int64",
         }
     }

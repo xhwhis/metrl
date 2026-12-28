@@ -12,6 +12,12 @@ impl ObjectError {
         ErrorKind::InvalidArgument,
         "invalid object store configuration",
     );
+    /// The object store belongs to another cluster, or holds objects this
+    /// database does not own.
+    pub(crate) const OWNER: Self = Self::new(
+        ErrorKind::PreconditionFailed,
+        "object store belongs to another cluster",
+    );
     /// The object is missing or access is denied; repeating the request
     /// cannot succeed until the deployment changes.
     pub(crate) const REJECTED: Self =

@@ -6,24 +6,32 @@ use std::time::{Duration, SystemTime};
 
 use error_stack::{Report, ResultExt};
 use metrl_config::SweepConfig;
+use metrl_error::ErrorKind;
 use metrl_meta::Store;
+use metrl_types::ClusterId;
 
 use crate::ServerError;
 use crate::error::DATABASE;
 
 /// Sweeps every `interval`, starting one interval after the server
 /// starts. Never returns.
-pub async fn sweep(config: SweepConfig, store: Store, object: metrl_object::Store) {
+pub async fn sweep(
+    config: SweepConfig, cluster: ClusterId, store: Store, object: metrl_object::Store,
+) {
     loop {
         tokio::time::sleep(Duration::from_secs(config.interval.get())).await;
-        if let Err(report) = round(&config, &store, &object).await {
-            tracing::warn!(error = ?report, "sweep failed");
+        if let Err(report) = round(&config, cluster, &store, &object).await {
+            if report.current_context().kind == ErrorKind::Internal {
+                tracing::error!(error = ?report, "sweep failed");
+            } else {
+                tracing::warn!(error = ?report, "sweep failed");
+            }
         }
     }
 }
 
 async fn round(
-    config: &SweepConfig, store: &Store, object: &metrl_object::Store,
+    config: &SweepConfig, cluster: ClusterId, store: &Store, object: &metrl_object::Store,
 ) -> Result<(), Report<ServerError>> {
     let Some(mut sweep) = store.try_sweep().await.change_context(DATABASE)? else {
         return Ok(());
@@ -65,16 +73,21 @@ async fn round(
             .iter()
             .flat_map(|task| {
                 let input = metrl_object::task_input(&task.org, task.model, task.seq, task.request);
-                [Some(input), task.output.clone()]
+                let routing =
+                    metrl_object::task_routing(&task.org, task.model, task.seq, task.request);
+                [Some(input), Some(routing), task.output.clone()]
             })
             .flatten()
             .collect(),
         prefixes: retained.prefixes.into_iter().collect(),
     };
-    let objects = object
-        .sweep(&referenced, before)
-        .await
-        .change_context_lazy(|| ServerError::unavailable("object store unavailable"));
+    let objects = match object.sweep(cluster, &referenced, before).await {
+        Ok(count) => Ok(count),
+        Err(report) if report.current_context().kind == ErrorKind::PreconditionFailed => {
+            Err(report.change_context(ServerError::internal("object store ownership check failed")))
+        }
+        Err(report) => Err(crate::training::object_store(report)),
+    };
     // After the objects, so that a checkpoint a new model resolved, or the
     // save a sample resolved through a sampling session, just before keeps
     // its files until the next round, which sees the row that names them.

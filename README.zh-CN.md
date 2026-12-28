@@ -148,10 +148,11 @@ bash scripts/install_sglang.sh         # 创建 .venv-sglang
 ```
 
 也可直接构建镜像（`docker/megatron.Dockerfile` 与 `docker/sglang.Dockerfile`）。在 4 卡
-NVIDIA H20-3e（96 GiB HBM3e）上，全链路 `Qwen/Qwen4-35B-A3B`（`r = 16`、
-`pack_max_tokens = 4096`、8 租户）训练吞吐达到 **20,451 tok/s**，**CUPTI GPU 占用率
-95.5–96.2%**（**53.1% 实测 / 49.6% 标称 LoRA MFU**）。完整配置项、多卡放置与
-`just test-gpu` 说明见 [docs/gpu.md](docs/gpu.md)。
+（单卡 148 BF16 TFLOPS）上，全链路 `Qwen/Qwen4-35B-A3B`（`r = 16`）在 8 租户多任务下
+训练吞吐达到 **20,451 tok/s**（**CUPTI GPU 占用率 95.5–96.2%**，**53.1% 实测 / 49.6% 标称
+LoRA MFU**），单任务 4 卡 SPMD 模式（`torchrun`，冻结底座分片 `63.36 -> 15.84 GiB/GPU`，
+GPU 分片 `optim_step` 耗时 `26–27 ms`）实测达到 **16,591–18,479 tok/s**。完整配置项、SPMD
+启动方式与 `just test-gpu` 说明见 [docs/gpu.md](docs/gpu.md)。
 
 ## 运维命令与常用任务
 
@@ -177,7 +178,7 @@ metrl-server task attempts --model <model_id> [--seq N]
 | `just lint` | 运行 `cargo shear`、`typos`、`taplo`、`fmt`、`clippy`、`hawk`、`deslop-please`、`ruff`、`ty` |
 | `just test` | 运行 Rust 单元测试、`metrl-worker` shuttle 并发测试以及 Tinker SDK 端到端与混沌测试 |
 | `just test-mlx` | 运行 Apple Silicon MLX 端到端测试（`tests/test_mlx.py`） |
-| `just test-gpu` | 运行 Megatron + SGLang CUDA 训推分离端到端测试（`tests/test_gpu.py`） |
+| `just test-gpu` | 运行 Megatron + SGLang CUDA 训推分离与 SPMD 多卡端到端测试（`tests/gpu/`） |
 | `just check` | 运行 `_wheel`、`lint` 与 `test`（覆盖 CI 除 stable 编译、镜像构建与 macOS MLX 外全部检查） |
 | `just bench` | 运行 release 构建下的控制面场景基准测试（`tests/bench.py`） |
 | `just specs` | 使用 `everystate` 校验 `docs/specs/` 下全部 TLA+ 分布式协议模型 |

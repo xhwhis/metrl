@@ -5,10 +5,61 @@ use std::collections::{BTreeMap, HashMap};
 use bytes::Bytes;
 use error_stack::Report;
 
-use crate::tinker_public::{self, chunk, tensor};
+use crate::tinker_public::{self, chunk, provenance_span, tensor};
 use crate::{
     DType, Datum, ForwardBackward, ForwardBackwardOutput, LossConfigValue, Tensor, WorkerError,
 };
+
+/// Maximum byte length of a provenance `sequence_id` embedded as one object
+/// store key segment.
+const MAX_SEQUENCE_ID_LEN: usize = 128;
+
+/// One run in `Datum.model_input_spans` referencing either prompt or sampled
+/// positions of a previously sampled sequence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ProvenanceSpan {
+    Prompt {
+        sequence_id: String,
+        offset: usize,
+        length: usize,
+    },
+    Sampled {
+        sequence_id: String,
+        offset: usize,
+        length: usize,
+    },
+}
+
+impl ProvenanceSpan {
+    pub(crate) fn sequence_id(&self) -> &str {
+        match self {
+            Self::Prompt { sequence_id, .. } | Self::Sampled { sequence_id, .. } => sequence_id,
+        }
+    }
+}
+
+/// Ensures `sequence_id` is safe to embed as a single object key segment under
+/// `orgs/{org_id}/routing/`.
+pub(crate) fn validate_sequence_id(sequence_id: &str) -> Result<(), Report<WorkerError>> {
+    if sequence_id.is_empty()
+        || sequence_id.len() > MAX_SEQUENCE_ID_LEN
+        || !sequence_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Report::new(WorkerError::invalid(format!(
+            "invalid provenance sequence_id {sequence_id:?}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Decoded Tinker `ForwardBackwardRequest` plus per-datum provenance spans
+/// resolved from object storage before calling the training engine.
+pub(crate) struct DecodedForwardBackward {
+    pub(crate) request: ForwardBackward,
+    pub(crate) model_input_spans: Vec<Vec<ProvenanceSpan>>,
+}
 
 /// The SDK names the output class by this tag.
 const OUTPUT_TYPE: &str = "ArrayRecord";
@@ -22,7 +73,7 @@ const MAX_SPARSE_DENSE_BYTES: usize = 256 << 20;
 /// part of them, and data longer than `max_context_length` tokens.
 pub(crate) fn decode(
     input: &[u8], max_context_length: u32,
-) -> Result<ForwardBackward, Report<WorkerError>> {
+) -> Result<DecodedForwardBackward, Report<WorkerError>> {
     use error_stack::ResultExt;
     use prost::Message;
     let request =
@@ -42,17 +93,21 @@ pub(crate) fn decode(
     };
     let loss_fn_config = decode_loss_config(request.loss_fn_config, request.loss_fn_config_v2)?;
     let mut sparse_budget = MAX_SPARSE_DENSE_BYTES;
-    let data = request
-        .data
-        .into_iter()
-        .enumerate()
-        .map(|(index, datum)| self::datum(index, datum, max_context_length, &mut sparse_budget))
-        .collect::<Result<_, _>>()?;
-    Ok(ForwardBackward {
-        data,
-        loss_fn,
-        loss_fn_config,
-        forward_only: request.forward_only,
+    let mut data = Vec::with_capacity(request.data.len());
+    let mut model_input_spans = Vec::with_capacity(request.data.len());
+    for (index, datum) in request.data.into_iter().enumerate() {
+        let (decoded, spans) = self::datum(index, datum, max_context_length, &mut sparse_budget)?;
+        data.push(decoded);
+        model_input_spans.push(spans);
+    }
+    Ok(DecodedForwardBackward {
+        request: ForwardBackward {
+            data,
+            loss_fn,
+            loss_fn_config,
+            forward_only: request.forward_only,
+        },
+        model_input_spans,
     })
 }
 
@@ -94,14 +149,92 @@ fn decode_loss_config(
     Ok(config)
 }
 
+fn decode_spans(
+    datum_index: usize, field: &str, raw: Vec<tinker_public::ProvenanceSpan>, expected_len: usize,
+    max_spans: usize,
+) -> Result<Vec<ProvenanceSpan>, Report<WorkerError>> {
+    use error_stack::ResultExt;
+    if raw.len() > max_spans {
+        return Err(Report::new(WorkerError::invalid(format!(
+            "data[{datum_index}].{field}: {} provenance spans exceed limit {max_spans}",
+            raw.len()
+        ))));
+    }
+    let mut spans = Vec::with_capacity(raw.len());
+    let mut covered = 0_usize;
+    for entry in raw {
+        let parsed = match entry.span {
+            Some(provenance_span::Span::PromptTokens(span)) => {
+                validate_sequence_id(&span.sequence_id)?;
+                let offset = usize::try_from(span.offset).change_context_lazy(|| {
+                    WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance offset must be non-negative"
+                    ))
+                })?;
+                let length = usize::try_from(span.length).change_context_lazy(|| {
+                    WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance length must be non-negative"
+                    ))
+                })?;
+                covered = covered.checked_add(length).ok_or_else(|| {
+                    Report::new(WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance span lengths overflow"
+                    )))
+                })?;
+                (length > 0).then_some(ProvenanceSpan::Prompt {
+                    sequence_id: span.sequence_id,
+                    offset,
+                    length,
+                })
+            }
+            Some(provenance_span::Span::SampledTokens(span)) => {
+                validate_sequence_id(&span.sequence_id)?;
+                let offset = usize::try_from(span.offset).change_context_lazy(|| {
+                    WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance offset must be non-negative"
+                    ))
+                })?;
+                let length = usize::try_from(span.length).change_context_lazy(|| {
+                    WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance length must be non-negative"
+                    ))
+                })?;
+                covered = covered.checked_add(length).ok_or_else(|| {
+                    Report::new(WorkerError::invalid(format!(
+                        "data[{datum_index}].{field}: provenance span lengths overflow"
+                    )))
+                })?;
+                (length > 0).then_some(ProvenanceSpan::Sampled {
+                    sequence_id: span.sequence_id,
+                    offset,
+                    length,
+                })
+            }
+            None => {
+                return Err(Report::new(WorkerError::invalid(format!(
+                    "data[{datum_index}].{field}: provenance span is missing kind"
+                ))));
+            }
+        };
+        if let Some(span) = parsed {
+            spans.push(span);
+        }
+    }
+    if covered != expected_len {
+        return Err(Report::new(WorkerError::invalid(format!(
+            "data[{datum_index}].{field}: provenance spans cover {covered} positions, expected \
+             {expected_len}"
+        ))));
+    }
+    Ok(spans)
+}
+
 fn datum(
     index: usize, datum: tinker_public::Datum, max_context_length: u32, sparse_budget: &mut usize,
-) -> Result<Datum, Report<WorkerError>> {
-    // Provenance spans tie tokens to the samples they came from; no engine
-    // reads them, so a datum that names them cannot run as given.
-    if !datum.model_input_spans.is_empty() || !datum.loss_fn_input_spans.is_empty() {
+) -> Result<(Datum, Vec<ProvenanceSpan>), Report<WorkerError>> {
+    if datum.model_input_spans.is_empty() != datum.loss_fn_input_spans.is_empty() {
         return Err(Report::new(WorkerError::invalid(format!(
-            "data[{index}]: model_input_spans and loss_fn_input_spans are not supported"
+            "data[{index}]: model_input_spans and loss_fn_input_spans must be set together"
         ))));
     }
     if !datum.head_loss_fn_inputs.is_empty() {
@@ -148,7 +281,7 @@ fn datum(
         };
         tokens.extend(bytes.iter().copied().map(i32::from_le_bytes));
     }
-    let loss_fn_inputs = datum
+    let loss_fn_inputs: BTreeMap<String, Tensor> = datum
         .loss_fn_inputs
         .into_iter()
         .map(|(name, tensor)| {
@@ -163,10 +296,38 @@ fn datum(
                 })
         })
         .collect::<Result<_, _>>()?;
-    Ok(Datum {
-        tokens,
-        loss_fn_inputs,
-    })
+    let model_input_spans = if datum.model_input_spans.is_empty() {
+        Vec::new()
+    } else {
+        let max_spans = (max_context_length as usize).max(1);
+        let spans = decode_spans(
+            index,
+            "model_input_spans",
+            datum.model_input_spans,
+            total,
+            max_spans,
+        )?;
+        let loss_len = loss_fn_inputs
+            .get("target_tokens")
+            .and_then(|tensor| tensor.shape().first().copied())
+            .unwrap_or(total);
+        decode_spans(
+            index,
+            "loss_fn_input_spans",
+            datum.loss_fn_input_spans,
+            loss_len,
+            max_spans,
+        )?;
+        spans
+    };
+    Ok((
+        Datum {
+            tokens,
+            loss_fn_inputs,
+            routed_experts: None,
+        },
+        model_input_spans,
+    ))
 }
 
 fn tensor(
@@ -356,9 +517,10 @@ fn array_record(
             let dtype = match first.dtype() {
                 DType::Float32 => tinker_public::DType::DtypeFloat32,
                 DType::Int64 => tinker_public::DType::DtypeInt64,
-                DType::BFloat16 => {
+                DType::BFloat16 | DType::Int16 => {
                     return Err(Report::new(WorkerError::failed()).attach(format!(
-                        "engine output cannot batch: field {name} uses unsupported dtype bfloat16"
+                        "engine output cannot batch: field {name} uses unsupported dtype {:?}",
+                        first.dtype()
                     )));
                 }
             };
@@ -450,7 +612,7 @@ mod tests {
         };
         let bytes = request.encode_to_vec();
         let decoded = decode(&bytes, 5).expect("5 tokens fit max_context_length 5");
-        assert_eq!(decoded.data[0].tokens, [1, 2, 3, 4, 5]);
+        assert_eq!(decoded.request.data[0].tokens, [1, 2, 3, 4, 5]);
         assert!(
             decode(&bytes, 4).is_err(),
             "5 tokens must be rejected when max_context_length is 4"
@@ -503,7 +665,7 @@ mod tests {
         };
         let decoded = decode(&request.encode_to_vec(), 16).expect("valid loss_fn_config");
         assert_eq!(
-            decoded.loss_fn_config,
+            decoded.request.loss_fn_config,
             BTreeMap::from([
                 (
                     "clip_low_threshold".to_owned(),

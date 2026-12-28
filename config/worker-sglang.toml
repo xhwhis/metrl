@@ -17,6 +17,9 @@ tp_size = 1
 dp_size = 1
 max_device_loras = 8
 lora_backend = "csgmv"
+# Opt-in MoE Rollout Routing Replay (R3) capture for Tinker provenance spans.
+# Ignored on dense bases; recorded objects expire via server sweep.grace.
+# routing_replay = false
 # mem_fraction_static = 0.85
 
 # The secret key comes from METRL_OBJECT__SECRET_ACCESS_KEY.

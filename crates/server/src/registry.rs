@@ -32,21 +32,12 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// receiving traffic and blocking other bases once this lapses.
 const WORKER_TTL: Duration = Duration::from_secs(30);
 
-/// Per-RPC timeout on worker channels; overridden in chaos tests so timeout
-/// handling can be verified without sleeping 30 seconds.
-fn worker_rpc_timeout() -> Duration {
-    fail::fail_point!("worker_rpc_timeout_ms", |arg| {
-        arg.and_then(|value| value.parse().ok())
-            .map_or(Duration::from_secs(30), Duration::from_millis)
-    });
-    Duration::from_secs(30)
-}
-
 /// Registered workers, as replicated through Postgres, with a lazily opened
 /// channel to each address.
 #[derive(Clone)]
 pub struct Workers {
     view: View,
+    rpc_timeout: Duration,
     channels: Arc<Mutex<HashMap<String, Channel>>>,
     trainer_claims: Arc<Mutex<TrainerClaims>>,
 }
@@ -193,12 +184,23 @@ impl Live {
 }
 
 impl Workers {
-    pub fn new(view: View) -> Self {
+    pub fn new(view: View, rpc_timeout: Duration) -> Self {
         Self {
             view,
+            rpc_timeout,
             channels: Arc::new(Mutex::new(HashMap::new())),
             trainer_claims: Arc::new(Mutex::new(TrainerClaims::default())),
         }
+    }
+
+    /// Per-RPC timeout on worker channels; overridden in chaos tests so timeout
+    /// handling can be verified without waiting for the configured timeout.
+    fn rpc_timeout(&self) -> Duration {
+        fail::fail_point!("worker_rpc_timeout_ms", |arg| {
+            arg.and_then(|value| value.parse().ok())
+                .map_or(self.rpc_timeout, Duration::from_millis)
+        });
+        self.rpc_timeout
     }
 
     /// Workers currently registered, each with a client.
@@ -218,7 +220,7 @@ impl Workers {
                         })
                         .ok()?
                         .connect_timeout(Duration::from_secs(3))
-                        .timeout(worker_rpc_timeout())
+                        .timeout(self.rpc_timeout())
                         .connect_lazy();
                     channels.insert(worker.addr, channel.clone());
                     channel

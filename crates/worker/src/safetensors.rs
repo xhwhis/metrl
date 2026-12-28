@@ -16,6 +16,7 @@ impl View for TensorRef<'_> {
         match self.0.dtype() {
             DType::Float32 => Dtype::F32,
             DType::BFloat16 => Dtype::BF16,
+            DType::Int16 => Dtype::I16,
             DType::Int64 => Dtype::I64,
         }
     }
@@ -57,6 +58,7 @@ pub(crate) fn decode(file: &Bytes) -> Result<BTreeMap<String, Tensor>, Report<Wo
             let dtype = match view.dtype() {
                 Dtype::F32 => DType::Float32,
                 Dtype::BF16 => DType::BFloat16,
+                Dtype::I16 => DType::Int16,
                 Dtype::I64 => DType::Int64,
                 other => {
                     return Err(Report::new(WorkerError::failed())
@@ -130,6 +132,7 @@ mod tests {
             let expected_dtype = match tensor.dtype() {
                 DType::Float32 => "F32",
                 DType::BFloat16 => "BF16",
+                DType::Int16 => "I16",
                 DType::Int64 => "I64",
             };
             assert_eq!(entry["dtype"], expected_dtype, "{name} must keep its dtype");

@@ -10,15 +10,15 @@ use metrl_proto::worker::{
     CheckpointResponse, DescribeRequest, DescribeResponse, ExecuteRequest, ExecuteResponse,
     ReleaseRequest, ReleaseResponse, SampleRequest, SampleResponse,
 };
-use metrl_types::{RequestId, WorkerId};
+use metrl_types::{OrgId, RequestId, WorkerId};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::adapter::Downloads;
 use crate::gate::{self, Gate};
 use crate::sync::Mutex;
-use crate::training::Training;
-use crate::{Adapter, Sampler, Trainer, WorkerError};
+use crate::training::{Training, routing};
+use crate::{Adapter, SampleOutput, Sampler, Trainer, WorkerError};
 
 pub(crate) struct Worker<S, T> {
     pub(crate) id: WorkerId,
@@ -232,6 +232,7 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let tenant = gate::tenant(request.tenant.as_ref())
             .map_err(|report| span.in_scope(|| status(&report)))?;
+        let org = OrgId(tenant.org_id.clone());
         let (place, adapter) = self
             .acquire_sample_place(&request.adapter, tenant, &cancel, &span)
             .await?;
@@ -255,10 +256,26 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         if cancel.is_cancelled() {
             return Err(Status::cancelled("sample cancelled"));
         }
-        let response = result?;
+        let SampleOutput { response, routing } = result?;
         if let Err(reason) = validate_sample_response(&expected, &response) {
             let report = Report::new(WorkerError::failed()).attach(reason);
             return Err(span.in_scope(|| status(&report)));
+        }
+        if !routing.is_empty() && routing.len() != response.sequences.len() {
+            let report = Report::new(WorkerError::failed()).attach(format!(
+                "engine returned {} routing entries for {} sequences",
+                routing.len(),
+                response.sequences.len()
+            ));
+            return Err(span.in_scope(|| status(&report)));
+        }
+        if let Some(req_id) = request_id
+            && routing.iter().any(Option::is_some)
+        {
+            routing::upload_all(&self.object, &org, req_id, expected.prompt_len, routing)
+                .instrument(span.clone())
+                .await
+                .map_err(|report| span.in_scope(|| status(&report)))?;
         }
         Ok(Response::new(response))
     }
@@ -345,7 +362,7 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         .map(Response::new)
     }
 
-    async fn checkpoint(
+    async fn stage_checkpoint(
         &self, request: Request<CheckpointRequest>,
     ) -> Result<Response<CheckpointResponse>, Status> {
         use tracing::Instrument;
@@ -353,19 +370,50 @@ impl<S: Sampler, T: Trainer> WorkerService for Worker<S, T> {
         self.addressed(&request.worker_id)?;
         let span = tracing::info_span!(
             parent: None,
-            "checkpoint",
+            "stage_checkpoint",
             model_id = %request.model_id,
             generation = request.generation,
             seq = request.seq
         );
         metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
         let training = Arc::clone(&self.training);
-        // Runs to completion even if the server gives up, so the files are
-        // never written while a later task changes the state.
+        // Runs to completion even if the server gives up, so a retry finds the
+        // staged snapshot without calling the engine again.
         tokio::spawn(
             async move {
                 training
-                    .checkpoint(request)
+                    .stage_checkpoint(request)
+                    .await
+                    .map_err(|report| status(&report))
+            }
+            .instrument(span),
+        )
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(|()| Response::new(CheckpointResponse {}))
+    }
+
+    async fn flush_checkpoint(
+        &self, request: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointResponse>, Status> {
+        use tracing::Instrument;
+        let request = request.into_inner();
+        self.addressed(&request.worker_id)?;
+        let span = tracing::info_span!(
+            parent: None,
+            "flush_checkpoint",
+            model_id = %request.model_id,
+            generation = request.generation,
+            seq = request.seq
+        );
+        metrl_telemetry::trace::follow(&span, &metrl_telemetry::trace::current());
+        let training = Arc::clone(&self.training);
+        // Runs to completion even if the server gives up, so retries past the
+        // call timeout join the in-flight upload instead of restarting it.
+        tokio::spawn(
+            async move {
+                training
+                    .flush_checkpoint(request)
                     .await
                     .map_err(|report| status(&report))
             }

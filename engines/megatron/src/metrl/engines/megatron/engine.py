@@ -3,6 +3,7 @@
 
 import importlib
 import importlib.util
+import logging
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -14,7 +15,7 @@ from typing import Protocol, cast
 
 import torch
 from huggingface_hub import snapshot_download
-from metrl.engines.megatron.dist import ensure_initialized
+from metrl.engines.megatron.dist import DistContext, ensure_initialized
 from metrl.engines.megatron.fusions import install_non_gemm_fusions
 from metrl.engines.megatron.model import (
     ALPHA,
@@ -25,14 +26,25 @@ from metrl.engines.megatron.model import (
     probe_packed_thd,
     verify_wrappers_match_spec,
 )
+from metrl.engines.megatron.offload import install_chunked_moe_mlp
+from metrl.engines.megatron.qsa import install_qsa_fast_path
 from metrl.engines.megatron.qwen4 import (
     configure_qwen4_exp_config,
     install_ple_prefetcher,
     offload_frozen_ple_to_cpu,
     register_qwen4_moe,
+    share_frozen_ple_across_local_ranks,
 )
+from metrl.engines.megatron.recompute import install_adaptive_recompute
+from metrl.engines.megatron.routing import install_router_replay
 from metrl.engines.megatron.single_slot import install_single_slot_fast_path
+from metrl.engines.megatron.spmd.base_shard import install_base_sharding
+from metrl.engines.megatron.spmd.bus import SpmdBus
+from metrl.engines.megatron.spmd.cp import install_spmd_cp
+from metrl.engines.megatron.spmd.trainer import SpmdTrainer
 from metrl.engines.megatron.trainer import MegatronTrainer
+from metrl.engines.megatron.transient import clear_transient_caches, collect_transient_caches
+from metrl.engines.megatron.warmup import warmup_training
 from metrl.worker import (
     Adapter,
     BaseConfig,
@@ -46,8 +58,11 @@ from metrl.worker import (
     inspect_hf_base,
 )
 
+_LOG = logging.getLogger(__name__)
+
 _ALLOWED_SETTINGS = frozenset(
     {
+        "cp_min_tokens",
         "device",
         "dtype",
         "ep_size",
@@ -57,18 +72,20 @@ _ALLOWED_SETTINGS = frozenset(
         "pp_size",
         "recompute_activations",
         "score_chunk_size",
+        "shard_base",
         "tp_size",
         "unembed_lora",
     }
 )
 
-# Phase 1 trains in bfloat16 only; float16 requires dynamic loss scaling (GradScaler).
+# Trains in bfloat16 only; float16 requires dynamic loss scaling (GradScaler).
 _DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
     "bf16": torch.bfloat16,
 }
 
 _DEFAULT_GPU_SLOTS = 4
+_DEFAULT_CP_MIN_TOKENS = 65536
 # PyTorch CUDA `torch._grouped_mm` rejects `>= 1024` groups (`RuntimeError:
 # Can't process more than 1024 groups`), and `MultiLoRAGroupedExpertLinear`
 # creates `gpu_slots * (num_experts // ep_size)` groups per MoE layer.
@@ -85,6 +102,8 @@ class _Settings:
     recompute_activations: bool
     score_chunk_size: int
     pack_max_tokens: int
+    cp_min_tokens: int
+    shard_base: bool
     tp_size: int
     pp_size: int
     ep_size: int
@@ -125,15 +144,44 @@ async def load(
     ):
         await compute.run(_enable_deterministic_algorithms)
 
+    dist_ctx = await compute.run(
+        partial(
+            ensure_initialized,
+            device_index=parsed.device_index,
+            tp_size=parsed.tp_size,
+            pp_size=parsed.pp_size,
+            ep_size=parsed.ep_size,
+        )
+    )
     loaded_list = [
-        await compute.run(partial(_load_base, config, directory, spec, parsed))
+        await compute.run(partial(_load_base, config, directory, spec, parsed, dist_ctx))
         for config, directory, spec in inspected
     ]
     loaded = {item.spec.base.name: item for item in loaded_list}
+    base_descs = [item.spec.base for item in loaded_list]
+    if dist_ctx.world_size == 1:
+        single_trainer = MegatronTrainer(compute, loaded)
+        return Engine(
+            bases=base_descs,
+            trainer=single_trainer,
+            sampler=_UnsupportedSampler(),
+            close=single_trainer.close,
+        )
+
+    bus = await compute.run(partial(SpmdBus.connect, dist_ctx))
+    trainer = SpmdTrainer(compute, loaded, dist_ctx, bus)
+    if dist_ctx.rank == 0:
+        return Engine(
+            bases=base_descs,
+            trainer=trainer,
+            sampler=_UnsupportedSampler(),
+            close=trainer.close,
+        )
     return Engine(
-        bases=[item.spec.base for item in loaded_list],
-        trainer=MegatronTrainer(compute, loaded),
+        bases=base_descs,
+        trainer=trainer,
         sampler=_UnsupportedSampler(),
+        follower=trainer.run_follower,
     )
 
 
@@ -150,14 +198,14 @@ def _inspect_base(config: BaseConfig, settings: _Settings) -> tuple[BaseConfig, 
 
 
 def _load_base(
-    config: BaseConfig, directory: Path, spec: HFModelSpec, settings: _Settings
+    config: BaseConfig,
+    directory: Path,
+    spec: HFModelSpec,
+    settings: _Settings,
+    dist_ctx: DistContext,
 ) -> LoadedBase:
-    device = ensure_initialized(
-        device_index=settings.device_index,
-        tp_size=settings.tp_size,
-        pp_size=settings.pp_size,
-        ep_size=settings.ep_size,
-    )
+    device = dist_ctx.device
+    will_shard = dist_ctx.world_size > 1 and settings.shard_base and dist_ctx.dp_group is not None
     gpu_slots = _resolve_gpu_slots(spec, settings)
 
     _install_fla_compat()
@@ -199,16 +247,11 @@ def _load_base(
     except ModelConfigNotSupportedError:
         model_config = None
 
+    is_qwen4 = False
     if model_config is not None:
         cfg_source: object = model_config
         is_qwen4 = configure_qwen4_exp_config(model_config)
-        _configure_common(
-            model_config,
-            config,
-            spec,
-            settings,
-            allow_recompute=not is_qwen4,
-        )
+        _configure_common(model_config, config, spec, settings)
 
         if is_qwen4:
             # Move the 38 GiB frozen PLE table to host RAM before streaming HF
@@ -235,7 +278,7 @@ def _load_base(
     else:
         provider = bridge.to_megatron_provider(load_weights=True)
         cfg_source = provider
-        _configure_common(provider, config, spec, settings, allow_recompute=True)
+        _configure_common(provider, config, spec, settings)
         provider.register_pre_wrap_hook(lambda model: multi_lora(model, training=True))
         provider.finalize()
         chunks = cast(
@@ -308,27 +351,93 @@ def _load_base(
             single_slot.gpu_splits_moe_layers if single_slot is not None else frozenset()
         ),
     )
-    ple_prefetch = install_ple_prefetcher(chunks, device)
-    route_slots = None if single_slot is not None else gpu_slots
-    supports_chunked_head = probe_chunked_head(
-        chunks, device, spec.vocab_size, use_mrope=use_mrope, route_slots=route_slots
+    chunked_moe = install_chunked_moe_mlp(chunks) if single_slot is not None else {}
+    qsa_cp = install_qsa_fast_path(chunks, device)
+    share_frozen_ple_across_local_ranks(
+        chunks,
+        dist_ctx.dp_group,
+        rank=dist_ctx.rank,
+        world_size=dist_ctx.world_size,
     )
-    supports_packed_thd = (
-        probe_packed_thd(
+    ple_prefetch = install_ple_prefetcher(chunks, device)
+    router_replay = install_router_replay(chunks, device, layer_index_divisor=layer_index_divisor)
+    recompute = (
+        install_adaptive_recompute(
+            chunks,
+            device,
+            text_cfg,
+            local_world_size=dist_ctx.local_world_size,
+            chunked_moe=chunked_moe,
+        )
+        if settings.recompute_activations
+        else None
+    )
+    base_shard = (
+        install_base_sharding(
+            chunks,
+            device,
+            settings.dtype,
+            dist_ctx.dp_group,
+            rank=dist_ctx.rank,
+            world_size=dist_ctx.world_size,
+        )
+        if will_shard and dist_ctx.dp_group is not None
+        else None
+    )
+    transient_caches = collect_transient_caches(chunks)
+    route_slots = None if single_slot is not None else gpu_slots
+    sharded_probe = base_shard is not None
+    try:
+        supports_chunked_head = probe_chunked_head(
             chunks,
             device,
             spec.vocab_size,
             use_mrope=use_mrope,
-            check_chunked_head=supports_chunked_head,
             route_slots=route_slots,
-            single_slot=single_slot,
-            ple_prefetch=ple_prefetch,
+            fail_fast=sharded_probe,
         )
-        if settings.pack_max_tokens > 0
-        else False
+    finally:
+        if base_shard is not None:
+            base_shard.reshard_all()
+    if dist_ctx.world_size > 1 and dist_ctx.dp_group is not None:
+        flag = torch.tensor(1 if supports_chunked_head else 0, dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=dist_ctx.dp_group
+        )
+        supports_chunked_head = bool(flag.item())
+    cp_ctrl = (
+        install_spmd_cp(chunks, device, dist_ctx, qsa_cp, use_mrope=use_mrope)
+        if settings.cp_min_tokens > 0 and supports_chunked_head
+        else None
     )
+    try:
+        supports_packed_thd = (
+            probe_packed_thd(
+                chunks,
+                device,
+                spec.vocab_size,
+                use_mrope=use_mrope,
+                check_chunked_head=supports_chunked_head,
+                route_slots=route_slots,
+                single_slot=single_slot,
+                ple_prefetch=ple_prefetch,
+                fail_fast=sharded_probe,
+            )
+            if settings.pack_max_tokens > 0
+            else False
+        )
+    finally:
+        if base_shard is not None:
+            base_shard.reshard_all()
+    if dist_ctx.world_size > 1 and dist_ctx.dp_group is not None:
+        flag = torch.tensor(1 if supports_packed_thd else 0, dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=dist_ctx.dp_group
+        )
+        supports_packed_thd = bool(flag.item())
+    clear_transient_caches(transient_caches)
 
-    return LoadedBase(
+    base = LoadedBase(
         spec=spec,
         chunks=chunks,
         wrappers=wrappers,
@@ -348,9 +457,18 @@ def _load_base(
         gdn_beta_alpha_dim=gdn_beta_alpha_dim,
         single_slot=single_slot,
         ple_prefetch=ple_prefetch,
+        recompute=recompute,
+        router_replay=router_replay,
+        base_shard=base_shard,
+        cp=cp_ctrl,
+        cp_min_tokens=settings.cp_min_tokens,
         pack_max_tokens=settings.pack_max_tokens,
         supports_packed_thd=supports_packed_thd,
+        transient_caches=transient_caches,
     )
+    if device.type == "cuda":
+        warmup_training(base, dist_ctx)
+    return base
 
 
 class _DeterministicModule(Protocol):
@@ -369,8 +487,6 @@ def _configure_common(
     config: BaseConfig,
     spec: HFModelSpec,
     settings: _Settings,
-    *,
-    allow_recompute: bool,
 ) -> None:
     """Applies Metrl's deterministic single-GPU LoRA training settings to either
     a legacy `GPTModelProvider` or a builder-backed `ModelConfig`."""
@@ -420,10 +536,6 @@ def _configure_common(
 
         _enable_deterministic_algorithms()
         target.attention_backend = AttnBackend.flash
-    if settings.recompute_activations and allow_recompute:
-        target.recompute_granularity = "full"
-        target.recompute_method = "uniform"
-        target.recompute_num_layers = 1
 
 
 def _install_fla_compat() -> None:
@@ -468,6 +580,8 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
         recompute_activations=_bool(settings, "recompute_activations", True),
         score_chunk_size=_pos_int(settings, "score_chunk_size", 1024),
         pack_max_tokens=_nonneg_int(settings, "pack_max_tokens", 0),
+        cp_min_tokens=_nonneg_int(settings, "cp_min_tokens", _DEFAULT_CP_MIN_TOKENS),
+        shard_base=_bool(settings, "shard_base", True),
         tp_size=_pos_int(settings, "tp_size", 1),
         pp_size=_pos_int(settings, "pp_size", 1),
         ep_size=_pos_int(settings, "ep_size", 1),
@@ -578,9 +692,6 @@ class _ConfigurableModel(Protocol):
     moe_permute_fusion: bool
     moe_router_load_balancing_type: str
     moe_aux_loss_coeff: float
-    recompute_granularity: str | None
-    recompute_method: str | None
-    recompute_num_layers: int | None
     attention_backend: object
 
 

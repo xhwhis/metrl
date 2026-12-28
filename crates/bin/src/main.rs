@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use error_stack::{Report, ResultExt};
 use metrl_config::ServerConfig;
-use metrl_types::{KeyHash, ModelId, OrgId, Seq, ServerId};
+use metrl_types::{ClusterId, KeyHash, ModelId, OrgId, Seq, ServerId};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -307,6 +307,27 @@ async fn bind_and_join(
     })
 }
 
+/// Opens the object store, resolves this database's cluster id, and claims the
+/// store root before the server creates a replication slot or joins the
+/// cluster.
+async fn claim_object_store(
+    config: &metrl_config::ObjectConfig, store: &metrl_meta::Store,
+) -> Result<(ClusterId, metrl_object::Store), Report<ServerError>> {
+    let object = metrl_object::open(config)
+        .change_context(ServerError)
+        .attach_with(|| format!("open object store {config:?}"))?;
+    let cluster = store
+        .cluster_id(ClusterId(Uuid::now_v7()))
+        .await
+        .change_context(ServerError)?;
+    object
+        .claim(cluster)
+        .await
+        .change_context(ServerError)
+        .attach_with(|| format!("claim object store {config:?}"))?;
+    Ok((cluster, object))
+}
+
 async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Report<ServerError>> {
     use tracing::Instrument;
     let server = ServerId(Uuid::now_v7());
@@ -319,10 +340,14 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
         std::mem::forget(fail::FailScenario::setup());
     }
     check_peer_addr(&config)?;
+    let (cluster, object) = claim_object_store(&config.object, &store).await?;
     let mut cdc = metrl_meta::follow(store.clone(), server);
     cdc.ready().await;
     let view = cdc.view();
-    let workers = metrl_server::Workers::new(view.clone());
+    let workers = metrl_server::Workers::new(
+        view.clone(),
+        Duration::from_secs(config.worker_rpc_timeout.get()),
+    );
     // The API also ends its long polls on this token; the HTTP drain would
     // otherwise wait for them.
     let shutdown = CancellationToken::new();
@@ -344,9 +369,6 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
         )
         .instrument(tracing::info_span!("models", server_id = %server.0)),
     );
-    let object = metrl_object::open(&config.object)
-        .change_context(ServerError)
-        .attach_with(|| format!("open object store {:?}", config.object))?;
     let training = metrl_server::Training::new(
         store.clone(),
         view.clone(),
@@ -358,7 +380,12 @@ async fn serve(config: ServerConfig, store: metrl_meta::Store) -> Result<(), Rep
     background.spawn(
         drained
             .clone()
-            .run_until_cancelled_owned(metrl_server::sweep(config.sweep, store.clone(), object))
+            .run_until_cancelled_owned(metrl_server::sweep(
+                config.sweep,
+                cluster,
+                store.clone(),
+                object,
+            ))
             .instrument(tracing::info_span!("sweep", server_id = %server.0)),
     );
     let sessions = metrl_server::Sessions::new(store.clone());
@@ -495,7 +522,7 @@ fn new_key() -> Result<String, Report<ServerError>> {
 #[tokio::main]
 async fn main() -> Result<(), Report<ServerError>> {
     let args = Args::parse();
-    let config: ServerConfig = metrl_config::load(&args.config).change_context(ServerError)?;
+    let config = metrl_config::load_server(&args.config).change_context(ServerError)?;
     // Not for the health probe, which a database_url it cannot use must not
     // fail.
     let store = || metrl_meta::connect(&config.database_url).change_context(ServerError);

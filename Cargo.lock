@@ -1844,6 +1844,7 @@ dependencies = [
  "object_store",
  "serde_json",
  "thiserror 2.0.24",
+ "tokio",
  "url",
 ]
 

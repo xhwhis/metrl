@@ -7,7 +7,7 @@ heterogeneous multi-slot microbatches by stacking all `gpu_slots` adapter
 weights, running `torch.repeat_interleave` (which forces a per-layer CUDA
 stream sync), and sorting MoE expert tokens by `(slot, expert)` across
 `gpu_slots * num_local_experts` groups. On 256-expert MoE checkpoints at
-`max_lora_rank = 64`, that `torch.stack` alone overflows a 141 GiB GPU.
+`max_lora_rank = 64`, that `torch.stack` alone overflows single-GPU memory.
 
 In addition, Transformer Engine's default `TEGroupedLinear` stores `E` separate
 frozen `weight0..weight{E-1}` parameters and dispatches `E` per-expert cuBLASLt
@@ -16,9 +16,10 @@ layer-by-layer into contiguous `(E, out, in)` BF16 buffers (zero net VRAM delta)
 and dispatching grouped GEMMs directly via cuBLASLt (`TE grouped_tensor` without
 `Fp8Padding`) or `torch._grouped_mm` eliminates tens of thousands of small
 kernel launches per step with bit-exact parity:
-- Frozen base uses `TE grouped_tensor` at small per-expert token counts
-  (`<= 64` tokens/expert, where CUTLASS's fixed 128x128 tile underutilizes SM90)
-  and `torch._grouped_mm` above that threshold, sharing the same packed buffer.
+- Frozen base uses `TE grouped_tensor` up to `_TE_BASE_MAX_TOKENS_PER_EXPERT`
+  (`<= 1024` tokens/expert, where cuBLASLt's per-expert tile selection beats
+  CUTLASS's fixed 128x128 tile) and `torch._grouped_mm` above that
+  threshold, sharing the same packed buffer.
 - Active MoE LoRA (`A` and `B`) uses `TE grouped_tensor` (`~2.4x` faster than
   `torch._grouped_mm` on low-rank `r=16..64` because cuBLASLt picks narrow tiles).
 
@@ -49,9 +50,10 @@ import torch.nn.functional as F
 
 _LOG = logging.getLogger(__name__)
 _MAX_GROUPED_MM_GROUPS = 1023
-# Below ~64 tokens/expert, CUTLASS's 128x128 SM90 grouped-MM tile wastes half
-# its work and TE cuBLASLt grouped GEMM wins; above it, torch._grouped_mm edges ahead.
-_TE_BASE_MAX_TOKENS_PER_EXPERT = 64
+# TE cuBLASLt grouped GEMM beats CUTLASS `torch._grouped_mm` across skewed
+# 256-expert MoE packs (1.05x-1.29x faster through ~400+ tok/expert)
+# because cuBLASLt selects per-expert tiles instead of a fixed 128x128.
+_TE_BASE_MAX_TOKENS_PER_EXPERT = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +114,25 @@ def _make_grouped_act(
     )
 
 
+@dataclass(slots=True)
+class PackedWeightHolder:
+    """Mutable handle to a packed `(E, out, in)` frozen MoE weight buffer and
+    its derived TE `GroupedTensorStorage`. Lets frozen-base sharding release
+    and re-materialize the backing storage across forward and backward without
+    leaving stale pointers in autograd contexts."""
+
+    weight: torch.Tensor
+    te_ops: _TEGroupedOps | None
+    grouped: object | None = None
+
+    def refresh_grouped(self) -> None:
+        if self.te_ops is not None and self.weight.untyped_storage().nbytes() > 0:
+            self.grouped = _make_grouped_weight(self.te_ops, self.weight)
+
+    def clear_grouped(self) -> None:
+        self.grouped = None
+
+
 class _GradCtx(Protocol):
     needs_input_grad: Sequence[bool]
     saved_tensors: tuple[torch.Tensor, ...]
@@ -119,8 +140,12 @@ class _GradCtx(Protocol):
     def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
 
 
+class _FrozenGroupedCtx(_GradCtx, Protocol):
+    holder: PackedWeightHolder
+
+
 class _FrozenTECtx(_GradCtx, Protocol):
-    grouped_weight: object
+    holder: PackedWeightHolder
     in_f: int
     weight_dtype: torch.dtype
     te_ops: _TEGroupedOps
@@ -128,6 +153,7 @@ class _FrozenTECtx(_GradCtx, Protocol):
 
 class _TrainableTECtx(_GradCtx, Protocol):
     te_ops: _TEGroupedOps
+    has_accum: bool
 
 
 class _FrozenGroupedMM(torch.autograd.Function):
@@ -138,21 +164,24 @@ class _FrozenGroupedMM(torch.autograd.Function):
     def forward(
         ctx: object,
         x: torch.Tensor,
-        weight: torch.Tensor,
+        holder: PackedWeightHolder,
         offsets: torch.Tensor,
     ) -> torch.Tensor:
-        cast(_GradCtx, ctx).save_for_backward(weight, offsets)
-        return torch._grouped_mm(x, weight.transpose(-2, -1), offs=offsets)
+        g_ctx = cast(_FrozenGroupedCtx, ctx)
+        g_ctx.holder = holder
+        g_ctx.save_for_backward(offsets)
+        return torch._grouped_mm(x, holder.weight.transpose(-2, -1), offs=offsets)
 
     @staticmethod
     def backward(
         ctx: object,
         *grad_outputs: torch.Tensor,
     ) -> tuple[torch.Tensor | None, None, None]:
-        grad_ctx = cast(_GradCtx, ctx)
+        grad_ctx = cast(_FrozenGroupedCtx, ctx)
         if not grad_ctx.needs_input_grad[0]:
             return None, None, None
-        weight, offsets = grad_ctx.saved_tensors
+        (offsets,) = grad_ctx.saved_tensors
+        weight = grad_ctx.holder.weight
         grad_out = grad_outputs[0]
         if grad_out.dtype is not weight.dtype:
             grad_out = grad_out.to(dtype=weight.dtype)
@@ -170,7 +199,7 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
     def forward(
         ctx: object,
         x: torch.Tensor,
-        grouped_weight: object,
+        holder: PackedWeightHolder,
         split_sizes: torch.Tensor,
         in_offs: torch.Tensor,
         out_offs: torch.Tensor,
@@ -179,6 +208,8 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
         weight_dtype: torch.dtype,
         te_ops: _TEGroupedOps,
     ) -> torch.Tensor:
+        grouped_weight = holder.grouped
+        assert grouped_weight is not None, "grouped weight must be materialized before forward"
         out = torch.empty((int(x.shape[0]), out_f), dtype=x.dtype, device=x.device)
         te_ops.gemm(
             grouped_weight,
@@ -188,7 +219,7 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
             use_split_accumulator=False,
         )
         te_ctx = cast(_FrozenTECtx, ctx)
-        te_ctx.grouped_weight = grouped_weight
+        te_ctx.holder = holder
         te_ctx.in_f = in_f
         te_ctx.weight_dtype = weight_dtype
         te_ctx.te_ops = te_ops
@@ -203,6 +234,8 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
         te_ctx = cast(_FrozenTECtx, ctx)
         if not te_ctx.needs_input_grad[0]:
             return None, None, None, None, None, None, None, None, None
+        grouped_weight = te_ctx.holder.grouped
+        assert grouped_weight is not None, "grouped weight must be materialized before backward"
         split_sizes, in_offs, out_offs = te_ctx.saved_tensors
         grad_out = grad_outputs[0]
         if grad_out.dtype is not te_ctx.weight_dtype:
@@ -216,7 +249,7 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
         )
         te_ops = te_ctx.te_ops
         te_ops.gemm(
-            te_ctx.grouped_weight,
+            grouped_weight,
             _make_grouped_act(te_ops, grad_out, split_sizes, out_offs),
             _make_grouped_act(te_ops, grad_x, split_sizes, in_offs),
             layout="NN",
@@ -226,8 +259,9 @@ class _FrozenTEGroupedMM(torch.autograd.Function):
 
 
 class _TrainableTEGroupedMM(torch.autograd.Function):
-    """Trainable grouped BF16 linear (`y = x @ W^T`, `dX = dY @ W`,
-    `dW = dY^T @ x`) via TE cuBLASLt `grouped_tensor` for low-rank MoE LoRA."""
+    """Trainable grouped BF16 linear (`y = x @ W^T`, or `y = accum + x @ W^T`
+    when `accum_out` is passed as a freshly allocated unshared buffer;
+    `dX = dY @ W`, `dW = dY^T @ x`) via TE cuBLASLt `grouped_tensor`."""
 
     @staticmethod
     def forward(
@@ -238,22 +272,32 @@ class _TrainableTEGroupedMM(torch.autograd.Function):
         in_offs: torch.Tensor,
         out_offs: torch.Tensor,
         te_ops: _TEGroupedOps,
+        accum_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_contig = x if x.is_contiguous() else x.contiguous()
         w_contig = weight if weight.is_contiguous() else weight.contiguous()
         out_f = int(w_contig.shape[1])
-        out = torch.empty(
-            (int(x_contig.shape[0]), out_f), dtype=x_contig.dtype, device=x_contig.device
-        )
+        if accum_out is not None:
+            out = accum_out
+            accumulate = True
+        else:
+            out = torch.empty(
+                (int(x_contig.shape[0]), out_f), dtype=x_contig.dtype, device=x_contig.device
+            )
+            accumulate = False
         te_ops.gemm(
             _make_grouped_weight(te_ops, w_contig),
             _make_grouped_act(te_ops, x_contig, split_sizes, in_offs),
             _make_grouped_act(te_ops, out, split_sizes, out_offs),
             layout="TN",
+            accumulate=accumulate,
             use_split_accumulator=False,
         )
         te_ctx = cast(_TrainableTECtx, ctx)
         te_ctx.te_ops = te_ops
+        te_ctx.has_accum = accum_out is not None
+        if accum_out is not None:
+            cast(torch.autograd.function.FunctionCtx, ctx).mark_dirty(accum_out)
         # Save the original sliced parameter view (not `w_contig`) so forward
         # does not pin a contiguous copy across all layers when `rank < max_rank`.
         te_ctx.save_for_backward(x_contig, weight, split_sizes, in_offs, out_offs)
@@ -263,12 +307,21 @@ class _TrainableTEGroupedMM(torch.autograd.Function):
     def backward(
         ctx: object,
         *grad_outputs: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        None,
+        None,
+        None,
+        None,
+        torch.Tensor | None,
+    ]:
         te_ctx = cast(_TrainableTECtx, ctx)
+        grad_accum = grad_outputs[0] if (te_ctx.has_accum and te_ctx.needs_input_grad[6]) else None
         need_x = te_ctx.needs_input_grad[0]
         need_w = te_ctx.needs_input_grad[1]
         if not need_x and not need_w:
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, grad_accum
         x_contig, weight, split_sizes, in_offs, out_offs = te_ctx.saved_tensors
         num_experts = int(weight.shape[0])
         out_f = int(weight.shape[1])
@@ -305,7 +358,7 @@ class _TrainableTEGroupedMM(torch.autograd.Function):
                 layout="NT",
                 use_split_accumulator=False,
             )
-        return grad_x, grad_w, None, None, None, None
+        return grad_x, grad_w, None, None, None, None, grad_accum
 
 
 class _AdapterPair(Protocol):
@@ -424,6 +477,8 @@ class SingleSlotRoute:
     def clear(self) -> None:
         self.active = False
         self.enabled = frozenset()
+        self.thd_cu_seqlens = None
+        self.thd_total_tokens = None
 
     @contextlib.contextmanager
     def thd_context(
@@ -490,8 +545,7 @@ def install_single_slot_fast_path(
             module_names[id(mod)] = name
 
     moe_states: dict[int, _MoELayerState] = {}
-    packed_bases: dict[int, torch.Tensor] = {}
-    grouped_bases: dict[int, object] = {}
+    packed_holders: dict[int, PackedWeightHolder] = {}
     bypassed_dispatchers = 0
     gpu_splits_layers = 0
     gpu_splits_moe_ids: set[int] = set()
@@ -539,10 +593,13 @@ def install_single_slot_fast_path(
                 moe_states[id(layer)] = layer_state
                 packed = _pack_frozen_grouped_base(layer)
                 if packed is not None:
-                    packed_bases[id(layer)] = packed
+                    holder = PackedWeightHolder(weight=packed, te_ops=te_ops)
+                    holder.refresh_grouped()
+                    to_wrap = getattr(layer, "to_wrap", None)
+                    if isinstance(to_wrap, torch.nn.Module):
+                        to_wrap._metrl_packed_holder = holder
+                    packed_holders[id(layer)] = holder
                     packed_layer_ids.add(id(layer))
-                    if te_ops is not None:
-                        grouped_bases[id(layer)] = _make_grouped_weight(te_ops, packed)
                     has_packed_base = True
             experts._multi_lora_slot_routing_handle = experts.register_forward_pre_hook(
                 _make_moe_pre_hook(
@@ -567,10 +624,10 @@ def install_single_slot_fast_path(
                 gpu_splits_layers += 1
                 gpu_splits_moe_ids.add(id(module))
 
-    if packed_bases:
+    if packed_holders:
         _LOG.info(
             "packed %d frozen grouped MoE base linears (te_grouped=%s)",
-            len(packed_bases),
+            len(packed_holders),
             te_ops is not None,
         )
         torch.cuda.empty_cache()
@@ -599,8 +656,7 @@ def install_single_slot_fast_path(
                     name,
                     route,
                     layer_state,
-                    packed_bases.get(id(wrapper)),
-                    grouped_bases.get(id(wrapper)),
+                    packed_holders.get(id(wrapper)),
                     te_ops,
                 ),
                 wrapper,
@@ -989,6 +1045,12 @@ def _make_dense_forward(
         if x_flat.dtype is not a_w.dtype:
             x_flat = x_flat.to(dtype=a_w.dtype)
         mid = F.linear(x_flat, a_w)
+        if linear_output.dtype is b_w.dtype and linear_output.is_contiguous():
+            base_2d = linear_output.reshape(-1, linear_output.shape[-1])
+            return (
+                torch.addmm(base_2d, mid, b_w.T, alpha=route.scale).reshape(linear_output.shape),
+                bias,
+            )
         if route.scale != 1.0:
             mid = mid * route.scale
         out = F.linear(mid, b_w)
@@ -1001,8 +1063,7 @@ def _make_moe_forward(
     name: str,
     route: SingleSlotRoute,
     state: _MoELayerState,
-    packed_weight: torch.Tensor | None,
-    grouped_weight: object | None,
+    packed_holder: PackedWeightHolder | None,
     te_ops: _TEGroupedOps | None,
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None]]:
     def forward(
@@ -1010,7 +1071,9 @@ def _make_moe_forward(
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         in_offs: torch.Tensor | None = None
         out_offs: torch.Tensor | None = None
-        if packed_weight is not None:
+        base_out: torch.Tensor | None = None
+        if packed_holder is not None:
+            packed_weight = packed_holder.weight
             num_experts = int(packed_weight.shape[0])
             out_dim = int(packed_weight.shape[1])
             in_dim = int(packed_weight.shape[2])
@@ -1040,7 +1103,7 @@ def _make_moe_forward(
                 x_flat = x_flat.contiguous()
             if (
                 te_ops is not None
-                and grouped_weight is not None
+                and packed_holder.grouped is not None
                 and x_flat.shape[0] <= _TE_BASE_MAX_TOKENS_PER_EXPERT * num_experts
             ):
                 in_offs = base_offs * in_dim
@@ -1049,7 +1112,7 @@ def _make_moe_forward(
                     torch.Tensor,
                     _FrozenTEGroupedMM.apply(
                         x_flat,
-                        grouped_weight,
+                        packed_holder,
                         split_sizes,
                         in_offs,
                         out_offs,
@@ -1061,7 +1124,7 @@ def _make_moe_forward(
                 )
             else:
                 base_out = cast(
-                    torch.Tensor, _FrozenGroupedMM.apply(x_flat, packed_weight, offsets_i32)
+                    torch.Tensor, _FrozenGroupedMM.apply(x_flat, packed_holder, offsets_i32)
                 )
             linear_output = base_out.reshape(out_shape)
             bias: torch.Tensor | None = None
@@ -1114,6 +1177,18 @@ def _make_moe_forward(
             )
             if route.scale != 1.0:
                 mid = mid * route.scale
+            # When `packed_holder` ran `_FrozenTEGroupedMM` / `_FrozenGroupedMM`,
+            # `base_out` is a freshly allocated unshared 2-D buffer never saved
+            # for backward, so TE cuBLASLt accumulates `mid @ b_w^T` directly
+            # into it without a 400+ MiB temporary or separate BF16 add kernel.
+            if base_out is not None and base_out.is_contiguous() and base_out.dtype is mid.dtype:
+                fused = cast(
+                    torch.Tensor,
+                    _TrainableTEGroupedMM.apply(
+                        mid, b_w, split_sizes, r_offs, out_offs, te_ops, base_out
+                    ),
+                )
+                return fused.reshape(linear_output.shape), bias
             out = cast(
                 torch.Tensor,
                 _TrainableTEGroupedMM.apply(mid, b_w, split_sizes, r_offs, out_offs, te_ops),

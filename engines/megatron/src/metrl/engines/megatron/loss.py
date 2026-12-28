@@ -55,6 +55,19 @@ type Loss = CrossEntropy | ImportanceSampling | Ppo | Cispo | Dro | Gspo
 
 
 @dataclass(frozen=True, slots=True)
+class CpuExample:
+    """One validated datum held as plain NumPy arrays so rank 0 can validate
+    every datum and scatter only each rank's assigned examples across SPMD
+    processes without allocating GPU tensors or pickling PyO3 handles."""
+
+    tokens: np.ndarray
+    targets: np.ndarray
+    inputs: dict[str, np.ndarray]
+    active_tokens: np.ndarray
+    routed_experts: np.ndarray | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Example:
     """One validated datum materialized on the training device."""
 
@@ -68,6 +81,9 @@ class Example:
     # a non-zero loss gradient, avoiding per-chunk GPU `.item()` syncs during
     # chunked unembedding backward.
     active_tokens: np.ndarray
+    # Optional host `int16` `[length, num_layers, topk]` expert ids for MoE
+    # Rollout Routing Replay (R3).
+    routed_experts: torch.Tensor | None = None
 
 
 def parse(loss_fn: str, config: Mapping[str, float | str]) -> Loss:
@@ -94,16 +110,17 @@ def parse(loss_fn: str, config: Mapping[str, float | str]) -> Loss:
             raise ValueError(f"loss_fn {loss_fn} is not supported")
 
 
-def check_example(
+def check_example_cpu(
     vocab_size: int,
     spec: Loss,
     loss_fn: str,
     datum: Datum,
     index: int,
-    device: torch.device,
-) -> Example:
-    """Validates one datum against `vocab_size` and `spec`, returning tensors on
-    `device`."""
+    *,
+    routing_shape: tuple[int, int, int] | None = None,
+) -> CpuExample:
+    """Validates one datum against `vocab_size` and `spec` on CPU, returning
+    plain NumPy arrays."""
     tokens = datum.tokens
     if not tokens:
         raise ValueError(f"data[{index}]: model_input is empty")
@@ -121,15 +138,14 @@ def check_example(
         raw, index, loss_fn, length, allow_2d=isinstance(spec, CrossEntropy)
     )
     shape = target_tensor.shape
-    targets_np = np.frombuffer(target_tensor.view(), np.int64).reshape(shape)
+    targets_np = np.frombuffer(target_tensor.view(), np.int64).reshape(shape).copy()
     if targets_np.size > 0 and (int(targets_np.min()) < 0 or int(targets_np.max()) >= vocab_size):
         raise ValueError(f"data[{index}].target_tokens must be token ids below {vocab_size}")
 
-    inputs: dict[str, torch.Tensor] = {}
     raw_arrays: dict[str, np.ndarray] = {}
     for name in required:
         tensor = _float_input(raw, index, loss_fn, name, shape)
-        array = np.frombuffer(tensor.view(), np.float32).reshape(shape)
+        array = np.frombuffer(tensor.view(), np.float32).reshape(shape).copy()
         if name == "sequence_ratio_mask":
             if not bool(np.all(np.isfinite(array))):
                 raise ValueError(f"data[{index}]: gspo sequence_ratio_mask must be finite")
@@ -138,7 +154,6 @@ def check_example(
                     f"data[{index}]: gspo sequence_ratio_mask must mark at least one token"
                 )
         raw_arrays[name] = array
-        inputs[name] = torch.from_numpy(array.copy()).to(device=device, dtype=torch.float32)
 
     match spec:
         case CrossEntropy():
@@ -153,15 +168,74 @@ def check_example(
         case Gspo():
             active_tokens = np.ones(length, dtype=np.bool_)
 
-    tokens_cpu = torch.tensor(tokens, dtype=torch.long)
+    routed_np: np.ndarray | None = None
+    routed_tensor = datum.routed_experts
+    if routed_tensor is not None:
+        if routing_shape is None:
+            raise ValueError(f"data[{index}]: routing replay is not supported on non-MoE bases")
+        num_layers, topk, num_experts = routing_shape
+        expected_shape = (length, num_layers, topk)
+        if routed_tensor.dtype != "int16" or tuple(routed_tensor.shape) != expected_shape:
+            raise ValueError(
+                f"data[{index}].routed_experts must be int16 {expected_shape}, "
+                f"got {routed_tensor.dtype} {tuple(routed_tensor.shape)}"
+            )
+        routed_np = np.frombuffer(routed_tensor.view(), np.int16).reshape(expected_shape).copy()
+        if routed_np.size > 0 and (int(routed_np.min()) < 0 or int(routed_np.max()) >= num_experts):
+            raise ValueError(f"data[{index}].routed_experts ids must be in [0, {num_experts})")
+
+    return CpuExample(
+        tokens=np.asarray(tokens, dtype=np.int64),
+        targets=targets_np,
+        inputs=raw_arrays,
+        active_tokens=np.asarray(active_tokens, dtype=np.bool_),
+        routed_experts=routed_np,
+    )
+
+
+def _writable(arr: np.ndarray) -> np.ndarray:
+    return arr if arr.flags["W"] else arr.copy()
+
+
+def materialize_example(cpu_ex: CpuExample, device: torch.device) -> Example:
+    """Moves a validated `CpuExample` onto `device`."""
+    tokens_cpu = torch.from_numpy(_writable(cpu_ex.tokens)).to(dtype=torch.long)
     tokens_t = tokens_cpu.to(device=device)
-    targets_t = torch.from_numpy(targets_np.copy()).to(device=device, dtype=torch.long)
+    targets_t = torch.from_numpy(_writable(cpu_ex.targets)).to(device=device, dtype=torch.long)
+    inputs = {
+        name: torch.from_numpy(_writable(arr)).to(device=device, dtype=torch.float32)
+        for name, arr in cpu_ex.inputs.items()
+    }
+    routed_t = (
+        torch.from_numpy(_writable(cpu_ex.routed_experts))
+        if cpu_ex.routed_experts is not None
+        else None
+    )
     return Example(
         tokens=tokens_t,
         tokens_cpu=tokens_cpu,
         targets=targets_t,
         inputs=inputs,
-        active_tokens=np.asarray(active_tokens, dtype=np.bool_),
+        active_tokens=cpu_ex.active_tokens,
+        routed_experts=routed_t,
+    )
+
+
+def check_example(
+    vocab_size: int,
+    spec: Loss,
+    loss_fn: str,
+    datum: Datum,
+    index: int,
+    device: torch.device,
+    *,
+    routing_shape: tuple[int, int, int] | None = None,
+) -> Example:
+    """Validates one datum against `vocab_size` and `spec`, returning tensors on
+    `device`."""
+    return materialize_example(
+        check_example_cpu(vocab_size, spec, loss_fn, datum, index, routing_shape=routing_shape),
+        device,
     )
 
 
@@ -180,7 +254,7 @@ def evaluate(
             return -torch.where(active, safe_ratio * advantages, 0.0).sum(), zero
         case Ppo(low, high):
             return (
-                _clipped_surrogate(logprobs - inputs["logprobs"], inputs["advantages"], low, high),
+                clipped_surrogate(logprobs - inputs["logprobs"], inputs["advantages"], low, high),
                 zero,
             )
         case Cispo(low, high):
@@ -199,7 +273,7 @@ def evaluate(
                 / in_ratio.to(torch.float32).sum()
             )
             log_r = log_ratio + (logprobs - sg_logprobs)
-            return _clipped_surrogate(log_r, inputs["advantages"], low, high), log_ratio
+            return clipped_surrogate(log_r, inputs["advantages"], low, high), log_ratio
 
 
 def gather_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -213,7 +287,7 @@ def gather_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor
     return picked - lse
 
 
-def _clipped_surrogate(
+def clipped_surrogate(
     log_r: torch.Tensor, advantages: torch.Tensor, low: float, high: float
 ) -> torch.Tensor:
     """Evaluates the PPO/GSPO clipped surrogate in log-space so large clipped

@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -10,11 +10,18 @@ from metrl.worker.trainer import Trainer
 
 @dataclass(frozen=True, slots=True)
 class Engine:
-    """A loaded engine. `bases` has one entry per configured base, in order."""
+    """A loaded engine. `bases` has one entry per configured base, in order.
+
+    SPMD engines set `follower` on non-zero ranks (skipping `_core.serve` so
+    only rank 0 binds gRPC/health ports and registers with servers) and
+    optionally set `close` on rank 0 to shut down follower ranks when draining.
+    """
 
     bases: Sequence[Base]
     trainer: Trainer
     sampler: Sampler
+    follower: Callable[[], Awaitable[None]] | None = None
+    close: Callable[[], Awaitable[None]] | None = None
 
 
 class Load(Protocol):
