@@ -31,7 +31,9 @@ from metrl.worker.hf import (
     MOE_EXPERT_MODULES,
     UNEMBEDDING,
     HFModelSpec,
+    index_safetensors_shards,
     inspect_hf_base,
+    validate_kl0_base,
 )
 from metrl.worker.sampler import Sampler
 from metrl.worker.trainer import Trainer
@@ -67,6 +69,8 @@ __all__ = [
     "TopkLogprobs",
     "Trainer",
     "TrainingState",
+    "index_safetensors_shards",
     "inspect_hf_base",
     "uuid7",
+    "validate_kl0_base",
 ]

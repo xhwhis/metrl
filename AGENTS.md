@@ -16,9 +16,10 @@ Read ARCHITECTURE.md for the design and docs/decisions/ for why.
 - `crates/server`: wires api, scheduler, meta, and object; runs model actors and peers.
 - `crates/worker`: worker runtime driven from Python.
 - `crates/bin`: the `metrl-server` binary.
-- `crates/py`: `metrl-py` (`src/`, native `metrl._core` including `serve()`) and the
+- `crates/py`: `metrl-py` (`src/`, native `metrl._core` including `serve()`), the
   Python worker package (`metrl/worker/`: engine Protocols, `ComputeThread`,
-  `AdapterCache`, `hf.py`, and `metrl-worker`), built into the `metrl` wheel.
+  `AdapterCache`, `hf.py`, and `metrl-worker`), and shared bitwise-exact KL0 Triton
+  kernels (`metrl/kl0/`), built into the `metrl` wheel.
 - `engines/{megatron,mlx,mock,sglang}`: one package per engine, imported as `metrl.engines.<name>`.
 - `proto/`: all `.proto` files, flat. Each consuming crate compiles them in its `build.rs`.
 - `config/`: default config files and the Grafana dashboard.

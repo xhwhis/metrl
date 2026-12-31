@@ -47,6 +47,7 @@ from typing import Protocol, cast
 
 import torch
 import torch.nn.functional as F
+from metrl.engines.megatron.kl0_moe import frozen_kl0_grouped_mm, trainable_kl0_grouped_mm
 
 _LOG = logging.getLogger(__name__)
 _MAX_GROUPED_MM_GROUPS = 1023
@@ -455,6 +456,7 @@ class SingleSlotRoute:
     thd_cu_seqlens: torch.Tensor | None = None
     thd_total_tokens: int | None = None
     gpu_splits_moe_layers: frozenset[int] = frozenset()
+    kl0: bool = False
 
     def set_active(
         self,
@@ -512,6 +514,8 @@ def install_single_slot_fast_path(
     chunks: Sequence[torch.nn.Module],
     wrappers: Mapping[str, object],
     device: torch.device,
+    *,
+    kl0: bool = False,
 ) -> SingleSlotRoute:
     """Replaces the multi-slot `forward`, MoE routing pre-hook, and EP=1
     identity `sort_chunks_by_idxs` steps on this base's own modules for
@@ -536,7 +540,7 @@ def install_single_slot_fast_path(
 
         qsa_attn_cls = QwenSparseSelfAttention
 
-    route = SingleSlotRoute()
+    route = SingleSlotRoute(kl0=kl0)
     te_ops = _load_te_grouped_ops(device)
     module_names: dict[int, str] = {}
     for name, info in wrappers.items():
@@ -557,7 +561,7 @@ def install_single_slot_fast_path(
                 if _maybe_bypass_gdn_cu_seqlens(module, route):
                     bypassed_gdn += 1
                 continue
-            if qsa_attn_cls is not None and isinstance(module, qsa_attn_cls):
+            if not kl0 and qsa_attn_cls is not None and isinstance(module, qsa_attn_cls):
                 if _maybe_patch_qsa_thd_skip(module):
                     patched_qsa += 1
                 continue
@@ -651,12 +655,15 @@ def install_single_slot_fast_path(
                 raise RuntimeError(
                     f"MoE wrapper {name!r} is missing its BaseMoELayer experts pre-hook"
                 )
+            holder = packed_holders.get(id(wrapper))
+            if kl0 and holder is None:
+                raise ValueError(f"kl0=true requires packed frozen BF16 MoE weights on {name!r}")
             cast(_HasForward, wrapper).forward = types.MethodType(
                 _make_moe_forward(
                     name,
                     route,
                     layer_state,
-                    packed_holders.get(id(wrapper)),
+                    holder,
                     te_ops,
                 ),
                 wrapper,
@@ -1044,8 +1051,26 @@ def _make_dense_forward(
         b_w = cast(torch.Tensor, adapter.linear_out.weight)[:, :rank]
         if x_flat.dtype is not a_w.dtype:
             x_flat = x_flat.to(dtype=a_w.dtype)
+        # Bound no-grad long-context peak VRAM on wide projections (e.g. QKV at 1M tokens)
+        # by chunking LoRA A/B and accumulating in-place; batch-invariant `F.linear` makes
+        # every slice bit-identical to the full-sequence add.
+        if (
+            not torch.is_grad_enabled()
+            and int(x_flat.shape[0]) > 65536
+            and linear_output.dtype is b_w.dtype
+            and linear_output.is_contiguous()
+        ):
+            base_2d = linear_output.reshape(-1, linear_output.shape[-1])
+            for lo in range(0, int(x_flat.shape[0]), 32768):
+                hi = min(lo + 32768, int(x_flat.shape[0]))
+                mid_c = F.linear(x_flat[lo:hi], a_w)
+                if route.scale != 1.0:
+                    mid_c = mid_c * route.scale
+                base_2d[lo:hi].add_(F.linear(mid_c, b_w))
+            return linear_output, bias
         mid = F.linear(x_flat, a_w)
-        if linear_output.dtype is b_w.dtype and linear_output.is_contiguous():
+        # KL0 skips fused addmm so B projection dispatches through batch-invariant aten::mm.
+        if not route.kl0 and linear_output.dtype is b_w.dtype and linear_output.is_contiguous():
             base_2d = linear_output.reshape(-1, linear_output.shape[-1])
             return (
                 torch.addmm(base_2d, mid, b_w.T, alpha=route.scale).reshape(linear_output.shape),
@@ -1101,7 +1126,9 @@ def _make_moe_forward(
                 x_flat = x_flat.to(dtype=packed_weight.dtype)
             if not x_flat.is_contiguous():
                 x_flat = x_flat.contiguous()
-            if (
+            if route.kl0:
+                base_out = frozen_kl0_grouped_mm(x_flat, packed_weight, base_offs)
+            elif (
                 te_ops is not None
                 and packed_holder.grouped is not None
                 and x_flat.shape[0] <= _TE_BASE_MAX_TOKENS_PER_EXPERT * num_experts
@@ -1150,6 +1177,19 @@ def _make_moe_forward(
                 f"(rows={x_flat.shape[0]}, routed={state.num_tokens})"
             )
         adapter = cast(_AdapterPair, self.adapters[route.slot])
+        if route.kl0:
+            r = route.rank
+            a_w = cast(torch.Tensor, adapter.linear_in.weight)[:, :r, :]
+            b_w = cast(torch.Tensor, adapter.linear_out.weight)[:, :, :r]
+            if x_flat.dtype is not a_w.dtype:
+                x_flat = x_flat.to(dtype=a_w.dtype)
+            if not x_flat.is_contiguous():
+                x_flat = x_flat.contiguous()
+            mid = trainable_kl0_grouped_mm(x_flat, a_w, base_offs)
+            if route.scale != 1.0:
+                mid = mid * route.scale
+            out = trainable_kl0_grouped_mm(mid, b_w, base_offs)
+            return linear_output + out.reshape(linear_output.shape), bias
         ar = route.aligned_rank
         a_w = cast(torch.Tensor, adapter.linear_in.weight)[:, :ar, :]
         b_w = cast(torch.Tensor, adapter.linear_out.weight)[:, :, :ar]

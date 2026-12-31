@@ -82,9 +82,10 @@ ban-relative-imports = "all"
 python-version = "3.12"
 
 [tool.ty.src]
-# GPU engines install incompatible CUDA stacks in dedicated Python 3.12 venvs
+# GPU engines (and shared CUDA/Triton KL0 kernels under `crates/py/metrl/kl0`)
+# install incompatible CUDA stacks in dedicated Python 3.12 venvs
 # (`scripts/install_{megatron,sglang}.sh`) and are type-checked there directly.
-exclude = ["engines/megatron", "engines/sglang"]
+exclude = ["crates/py/metrl/kl0", "engines/megatron", "engines/sglang"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

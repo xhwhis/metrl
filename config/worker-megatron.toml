@@ -19,14 +19,18 @@ score_chunk_size = 1024
 pack_max_tokens = 0
 # Sequence length threshold above which SPMD workers switch a datum from DP to
 # dynamic contiguous Context Parallelism (`CP = WORLD_SIZE`) on supported
-# QSA + GDN + PLE models (0 disables dynamic CP).
-cp_min_tokens = 65536
+# QSA + GDN + PLE models (defaults to 65536 when kl0 = false, 0 when kl0 = true).
+# cp_min_tokens = 65536
 # Shard frozen decoder-layer base weights across DP ranks when launched via
 # `torchrun --standalone --nproc_per_node=N -m metrl.worker` (no-op on 1 GPU).
 shard_base = true
 tp_size = 1
 pp_size = 1
 ep_size = 1
+# Opt in to bitwise train-inference parity (KL0) using batch-invariant Triton
+# kernels and FA4 on dense, standard MoE, GDN hybrid, and Qwen4 BF16 Multi-LoRA
+# bases across 1-GPU or SPMD DP workers (requires tp=pp=ep=1 and cp_min_tokens=0).
+# kl0 = false
 
 # The secret key comes from METRL_OBJECT__SECRET_ACCESS_KEY.
 [object]

@@ -183,9 +183,10 @@ variables (`__` separates nested tables, for example
 | `recompute_activations` | `true` | Adaptive per-layer activation checkpointing from live VRAM, paired with host-RAM boundary offloading and token-chunked MoE MLP above 65,536 tokens; set `false` to disable recomputation |
 | `score_chunk_size` | `1024` | Chunk size for sync-free chunked unembedding forward/backward on long sequences |
 | `pack_max_tokens` | `0` | Per-rank token budget for variable-length THD microbatch packing (`0` disables packing; e.g. `4096–16384` on 1-GPU or `16384–24576` on sharded 4-GPU SPMD) |
-| `cp_min_tokens` | `65536` | Sequence length threshold above which SPMD workers switch a datum to dynamic contiguous `CP = WORLD_SIZE` on supported mRoPE QSA + GDN + PLE models (`0` disables dynamic CP; lowering to e.g. `32768` reduces single-rank stragglers on `32k–64k` datasets) |
+| `cp_min_tokens` | `65536` (`0` when `kl0 = true`) | Sequence length threshold above which SPMD workers switch a datum to dynamic contiguous `CP = WORLD_SIZE` on supported mRoPE QSA + GDN + PLE models (`0` disables dynamic CP; rejected if `> 0` when `kl0 = true`; lowering to e.g. `32768` reduces single-rank stragglers on `32k–64k` datasets) |
 | `shard_base` | `true` | On `WORLD_SIZE > 1` SPMD workers, shard frozen decoder-layer weights (including packed MoE base slabs) `1/W` across DP ranks with 1-layer overlapped `all_gather_into_tensor` prefetch; ignored on single-GPU workers |
 | `tp_size`, `pp_size`, `ep_size` | `1`, `1`, `1` | Supports `DP = WORLD_SIZE` and dynamic `CP = WORLD_SIZE` via `torchrun` with `tp = pp = ep = 1`; `tp/pp/ep > 1` is deferred |
+| `kl0` | `false` | Opt-in bitwise train-inference parity on dense, standard MoE, GDN hybrid, and Qwen4 BF16 bases across single-GPU and SPMD DP workers (`tp_size = pp_size = ep_size = 1`, `cp_min_tokens = 0`). Enables Megatron-Core batch-invariant Triton kernels, disables `@jit_fuser` / TorchDynamo, uses fixed-tile MoE grouped GEMMs, recurrent GDN kernels, unified `QG = 1` QSA kernels with tie-free top-k, FA4, unfused RoPE and SwiGLU, non-`addmm` dense LoRA, BF16 MoE router alignment (skipping R3 routing replay), and exact THD probes. |
 
 The server's `worker_rpc_timeout` (`config/server.toml`, or `METRL_WORKER_RPC_TIMEOUT`) caps how long a server waits for one worker call. Its default is `30`, and the minimum is `30`. Raise it for long-context evaluation or large checkpoint transfers, keeping `worker_rpc_timeout + 340` below `sweep.grace`.
 
@@ -203,8 +204,9 @@ forward/backward across tenants while the worker gate enforces per-org fairness)
 | `tp_size` | `1` | Tensor-parallel degree for the SGLang engine |
 | `dp_size` | `1` | Must stay `1` (SGLang 1.0 dynamic LoRA does not support DP replicas) |
 | `max_device_loras` | `8` | Active LoRA slots in GPU memory (`max_host_loras` stays unbounded so `SglangAdapterCache` owns eviction) |
-| `lora_backend` | `"csgmv"` | `"csgmv"` (default) or `"triton_v2"` (auto-pairs `moe_runner_backend = "lora_triton"` on MoE bases) |
+| `lora_backend` | `"csgmv"` | `"csgmv"` (default), `"triton_v2"` (auto-pairs `moe_runner_backend = "lora_triton"` on MoE bases), or `"torch_native"` (auto-selected when `kl0 = true`) |
 | `moe_runner_backend` | unset | Optional SGLang MoE runner override; must match `lora_backend` constraints |
+| `kl0` | `false` | Opt-in bitwise train-inference parity on dense, standard MoE, GDN hybrid, and Qwen4 BF16 bases with `tp_size = 1` and `dp_size = 1`. Enables SGLang deterministic inference, defaults `attention_backend = "fa4"` and `lora_backend = "torch_native"`, sets BF16 KV cache and QSA indexer dtypes on Qwen4, rejects `routing_replay = true` and custom `moe_runner_backend`, and loads `metrl.engines.sglang.kl0` subprocess hooks. |
 | `routing_replay` | `false` | Opt-in MoE Rollout Routing Replay (R3): enables SGLang `enable_return_routed_experts` on MoE bases and stores per-sequence `MRR1` `int16` expert indices under `orgs/{org_id}/routing/{sequence_id}.bin` (swept automatically after `sweep.grace`); harmlessly ignored on dense bases |
 | `mem_fraction_static` | unset | Optional SGLang KV-cache memory fraction (e.g. `0.85`) |
 | `attention_backend` | unset | Optional SGLang attention backend override |
@@ -283,18 +285,80 @@ task consumes provenance spans, Metrl persists its resolved batch routing snapsh
 covers `seq`) so trainer crash replay remains deterministic even after the original
 sequence object expires.
 
+### Bitwise train-inference parity (KL0)
+
+Set `kl0 = true` under both `[engine.megatron]` and `[engine.sglang]` to match Megatron
+and SGLang logprobs bit for bit with zero difference across dense, standard MoE, GDN
+hybrid (`Qwen3.5` / `Qwen3.8`), and Qwen4 BF16 models. Shared bitwise-exact Triton
+forward kernels (`moe`, `gdn`, `qsa`) live in `crates/py/metrl/kl0` (`metrl.kl0`) and
+startup architecture validation is shared via `metrl.worker.hf.validate_kl0_base`.
+
+On Megatron trainers, `kl0 = true` enables Megatron-Core batch-invariant Triton GEMMs
+and reductions, disables `@jit_fuser` / TorchDynamo before importing batch-invariant
+kernels so Inductor fast-math fusion never alters elementwise ops (such as gated
+attention output sigmoid), and selects FlashAttention 4 (`flash_attention_version = 4`).
+It disables fused RoPE, SwiGLU, GDN fusions, and MoE router fusion, skips fused
+`torch.addmm` in dense LoRA, runs standard MoE expert base and LoRA projections through
+the shared fixed-tile (`64x128x64`) batch-invariant Triton grouped GEMM (`kl0_moe.py` +
+`metrl.kl0.moe`), runs Gated DeltaNet layers through the shared fixed-order
+4-tap FP32 causal conv1d, L2 norm, and FP32-state recurrent delta-rule kernels
+(`kl0_gdn.py` + `metrl.kl0.gdn`) restoring exact HF `linear_attn.norm.weight`
+and FP32 `A_log`, runs Qwen4 QSA layers (`qsa.py` + `metrl.kl0.qsa`) through
+tie-free `int64` top-k block selection and a unified `QG = 1` fixed-tile Triton forward
+kernel, aligns MoE router precision to BF16 logits with FP32 softmax and BF16
+probabilities, skips R3 routing replay hooks, defaults `cp_min_tokens` to `0` (rejecting
+explicit `cp_min_tokens > 0`), and requires zero drift in packed THD probes. Multi-GPU
+`torchrun` SPMD data parallelism (`WORLD_SIZE > 1` with `shard_base = true` and
+`tp_size = pp_size = ep_size = 1`) works directly under `kl0 = true`.
+
+On SGLang samplers, `kl0 = true` turns on `enable_deterministic_inference`, defaults
+`attention_backend` to `"fa4"` and `lora_backend` to `"torch_native"`, forces FP32
+Mamba/GDN recurrent state on linear-attention bases and BF16 KV cache and QSA indexer
+dtypes on Qwen4 bases, and rejects `routing_replay = true` because KL0 produces
+identical expert routing without R3 overhead. It loads `metrl.engines.sglang.kl0`
+through `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang's scheduler subprocess installs parity
+hooks before model creation and CUDA graph capture. Those hooks align BF16 residual
+addition, RMSNorm / GemmaRMSNorm, native RoPE and M-RoPE, native SwiGLU, gated full
+attention (`kl0/hooks.py`), max-rank-spaced batch-invariant `torch_native` LoRA across
+eager prefill, decode CUDA graphs, and pruned/chunked `lm_head` passes (`kl0/lora.py`),
+MoE layers (`kl0/moe.py` + `metrl.kl0.moe`, including gated shared experts),
+Gated DeltaNet layers (`kl0/gdn.py` + `metrl.kl0.gdn`), and Qwen4 layers
+(`kl0/qwen4.py` + `metrl.kl0.qsa`: HyperConnections grouped RMSNorm and eager
+`GatedResidual`, PLE grouped RMSNorm and 4-tap FP32 dilated causal conv, tie-free `int64`
+QSA indexer top-k, and the unified `QG = 1` QSA forward kernel).
+
+KL0 supports dense, bias-free SiLU softmax MoE (including `qwen2_moe` with gated shared
+experts), GDN hybrid (`qwen3_5*`), and Qwen4 (`qwen4*`) BF16 models with
+`tp_size = pp_size = ep_size = 1` and `cp_min_tokens = 0` on Megatron (1-GPU or SPMD DP)
+and `tp_size = 1`, `dp_size = 1` on SGLang. Both engines reject quantized checkpoints,
+MLA, logit softcapping, active sliding-window attention, non-SiLU activations, grouped
+MoE routing (`> 1`), non-softmax MoE scoring, router or expert bias, non-4-tap or biased
+GDN convs, and multi-KV-head QSA indexers at startup via `validate_kl0_base` when
+`kl0 = true`.
+
 ## GPU End-to-End Tests
 
-`just test-gpu` runs `tests/gpu/` through the real Tinker SDK:
+`just test-gpu` runs discovered engine unit tests (`engines/megatron/tests` and
+`engines/sglang/tests`) followed by `tests/gpu/` through the real Tinker SDK
+(CPU-only KL0 validation and safetensors-index tests run under `just test` in
+`tests/test_registry.py`):
 
-- `tests/gpu/test_disaggregated.py`: disaggregated `metrl-server` + 1-GPU Megatron trainer
-  + SGLang sampler (LoRA training, all RL losses, trainer/sampler logprob parity,
+- `tests/gpu/test_disaggregated.py`: disaggregated `metrl-server` + 1-GPU Megatron trainer +
+  SGLang sampler (LoRA training, all RL losses, trainer/sampler logprob parity,
   concurrent multi-tenant adapters, and cooperative cancellation).
 - `tests/gpu/test_spmd.py`: N-GPU `torchrun` SPMD Megatron trainer (`shard_base = true`)
   vs 1-GPU reference (same-pack and mixed-batch numerical parity, bidirectional 1-GPU <->
   N-GPU `save_state`/`load_state` and `load_adapter` portability, multi-RPC accumulation
   with dummy waves, partial `lora_layers`, `gspo` zero-chunk lockstep, and multi-tenant
   LRU slot + optimizer offload).
+- `tests/gpu/test_kl0.py`: disaggregated Megatron trainer and SGLang sampler with
+  `kl0 = true` across dense (`Qwen/Qwen3-0.6B`), standard MoE (`Qwen3MoeForCausalLM`),
+  GDN hybrid MoE (`Qwen3_5MoeForCausalLM`), Qwen4 (`Qwen4ExpForConditionalGeneration`
+  with HyperConnections, PLE, GDN, and block-sparse QSA above budget), and 2-GPU
+  `torchrun` SPMD DP (`shard_base = true`). Verifies exact zero-diff logprob parity
+  across bare base, trained multi-LoRA, 2-D top-K cross-entropy, odd-rank and
+  layer-toggle adapters, concurrent mixed-adapter CUDA-graph decode, variable-length
+  THD packing, and 2,200-token sequences.
 
 ```sh
 # Default: Qwen/Qwen3-0.6B on GPUs 0..3
@@ -308,10 +372,16 @@ METRL_PACK_MAX_TOKENS=16384 \
 just test-gpu
 ```
 
-Engine-level unit and 2-GPU distributed tests under `engines/megatron/tests/` run
-separately inside `.venv-megatron`:
+Engine-level unit and 2-GPU distributed tests under `engines/megatron/tests/` and
+`engines/sglang/tests/` can also be run directly (1-GPU unit tests also run under
+`just test-gpu`, honoring `METRL_MEGATRON_VENV`, `METRL_SGLANG_VENV`, `METRL_TRAINER_GPU`,
+and `METRL_SAMPLER_GPU`; 2-GPU `torchrun` SPMD tests run separately):
 
 ```sh
+# KL0 kernel and hook unit tests (1 GPU)
+CUDA_VISIBLE_DEVICES=0 .venv-megatron/bin/python -m unittest engines/megatron/tests/test_kl0.py -v
+CUDA_VISIBLE_DEVICES=0 .venv-sglang/bin/python -m unittest engines/sglang/tests/test_kl0.py -v
+
 # QSA Triton kernels, fusions, and boundary offload parity (1 GPU)
 CUDA_VISIBLE_DEVICES=0 .venv-megatron/bin/python -m unittest engines/megatron/tests/test_qsa.py -v
 
@@ -327,10 +397,16 @@ Key test environment variables:
 | --- | --- | --- |
 | `METRL_GPU_BASE` | `Qwen/Qwen3-0.6B` | Advertised base model name |
 | `METRL_GPU_BASE_PATH` | unset | Local checkpoint directory (avoids Hub download) |
+| `METRL_GPU_MOE_BASE` | `Qwen/Qwen3-MoE-KL0-Test` | Advertised standard MoE base name for `test_kl0.py` |
+| `METRL_GPU_MOE_BASE_PATH` | unset | Optional local standard MoE checkpoint directory (synthesizes a 4-layer `Qwen3MoeForCausalLM` checkpoint when unset) |
+| `METRL_GPU_QWEN35_MOE_BASE` | `Qwen/Qwen3.5-MoE-KL0-Test` | Advertised GDN hybrid MoE base name for `test_kl0.py` |
+| `METRL_GPU_QWEN35_MOE_BASE_PATH` | unset | Optional local GDN hybrid MoE checkpoint directory (synthesizes a 4-layer `Qwen3_5MoeForCausalLM` checkpoint when unset) |
+| `METRL_GPU_QWEN4_BASE` | `Qwen/Qwen4-KL0-Test` | Advertised Qwen4 base name for `test_kl0.py` |
+| `METRL_GPU_QWEN4_BASE_PATH` | unset | Optional local Qwen4 checkpoint directory (synthesizes a 4-layer `Qwen4ExpForConditionalGeneration` checkpoint with GDN, QSA, PLE, and HyperConnections when unset) |
 | `METRL_MEGATRON_VENV` | `.venv-megatron` | Trainer virtualenv path |
 | `METRL_SGLANG_VENV` | `.venv-sglang` | Sampler virtualenv path |
-| `METRL_TRAINER_GPU` / `METRL_SAMPLER_GPU` | `0` / `1` | CUDA device IDs for `test_disaggregated.py` |
-| `METRL_SPMD_GPUS` | first 4 GPUs | Comma-separated CUDA device IDs for `test_spmd.py` |
+| `METRL_TRAINER_GPU` / `METRL_SAMPLER_GPU` | `0` / `1` | CUDA device IDs for `test_disaggregated.py` and `test_kl0.py` |
+| `METRL_SPMD_GPUS` | first 4 GPUs | Comma-separated CUDA device IDs for `test_spmd.py` and SPMD cases in `test_kl0.py` |
 | `METRL_PACK_MAX_TOKENS` | `4096` | Megatron THD packing budget during tests |
 | `METRL_SGLANG_LORA_BACKEND` | `csgmv` | SGLang LoRA backend (`csgmv` or `triton_v2`) |
 | `METRL_SGLANG_MOE_RUNNER_BACKEND` | unset | Optional SGLang MoE runner override |
@@ -349,6 +425,10 @@ Key test environment variables:
 - **SGLang token-id `stop` lists**: SGLang 1.0 keeps the base model's EOS tokens as stops
   even when explicit `stop` token IDs are supplied (`ignore_eos` also disables
   `stop_token_ids` in SGLang 1.0).
-- **Exact train/inference KL = 0 and FP8 frozen-base GEMMs**: Rollout Routing Replay
-  (R3) closes MoE router divergence to dense BF16 parity; bitwise KL = 0 across engines
-  and FP8 frozen-base GEMMs remain deferred.
+- **Model-parallel / CP KL = 0 and FP8 frozen-base GEMMs.** KL0 (`kl0 = true`) provides
+  bitwise logprob parity on dense, standard MoE, GDN hybrid, and Qwen4 BF16 bases with
+  `tp_size = pp_size = ep_size = 1` and `cp_min_tokens = 0` (including multi-GPU SPMD DP
+  with `shard_base = true`). Rollout Routing Replay closes non-KL0 MoE router divergence
+  to dense BF16 parity. Bitwise KL = 0 under context parallelism (`cp_min_tokens > 0`),
+  `tp_size > 1`, MLA, sliding-window attention, grouped/biased MoE, and FP8 frozen-base
+  GEMMs remains deferred.

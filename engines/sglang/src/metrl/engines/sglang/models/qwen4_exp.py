@@ -91,6 +91,10 @@ class Qwen4ExpForConditionalGeneration(_UpstreamQwen4ExpForConditionalGeneration
         for layer in layers:
             if getattr(layer, "kv_fp4_quant", False):
                 layer.kv_fp4_quant = False
+            # Keep `alt_stream = None` so `_apply_qk_norm` never writes `k` on a
+            # secondary stream without `record_stream` during CUDA graph capture.
+            if hasattr(layer, "alt_stream"):
+                layer.alt_stream = None
             mlp = getattr(layer, "mlp", None)
             gate = getattr(mlp, "gate", None)
             if mlp is None or not isinstance(gate, torch.nn.Module):

@@ -16,7 +16,13 @@ unembed_lora = true
 tp_size = 1
 dp_size = 1
 max_device_loras = 8
-lora_backend = "csgmv"
+# Defaults to "csgmv" when kl0 = false, or "torch_native" when kl0 = true.
+# lora_backend = "csgmv"
+# Opt-in KL0 mode for bitwise Megatron-SGLang parity on dense, standard MoE,
+# GDN hybrid, and Qwen4 BF16 single-GPU sampler bases (defaults
+# attention_backend = "fa4", lora_backend = "torch_native"; incompatible with
+# routing_replay = true).
+# kl0 = false
 # Opt-in MoE Rollout Routing Replay (R3) capture for Tinker provenance spans.
 # Ignored on dense bases; recorded objects expire via server sweep.grace.
 # routing_replay = false

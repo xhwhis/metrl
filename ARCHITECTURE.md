@@ -49,7 +49,7 @@ crates/
   server            actors, leases, peers, sampling   ◀── api, bin
   worker            worker gRPC runtime, WRR gate     ◀── py
   bin               metrl-server binary
-  py                metrl-py (src/ → metrl._core) + metrl/worker/ → metrl wheel
+  py                metrl-py (src/ → metrl._core) + metrl/{worker,kl0}/ → metrl wheel
 engines/{megatron,mlx,mock,sglang}   metrl.engines.<name>
 proto/              worker.proto, server.proto, peer.proto, tinker.proto
 config/             server.toml, worker*.toml, grafana-dashboard.json
@@ -456,12 +456,16 @@ Rust worker handles encoding, safetensors, object storage, and fencing.
   MLP (`offload.py`), alongside `single_slot.py` (`TE grouped_tensor` /
   `torch._grouped_mm`, `EP=1` dispatcher bypass, sync-free GDN/QSA THD paths held across
   backward recomputation, async PLE
-  prefetch and Linux `memfd_create` PLE sharing in `qwen4.py`), `fusions.py`
+  prefetch and Linux `memfd_create` PLE sharing plus `Qwen4ChunkedOps` explicit
+  `inplace_no_grad()` / CP-bypass chunking in `qwen4.py`), `fusions.py`
   (Megatron/TE built-in fusions, 64-bit Triton kernels for Qwen4 HyperConnection `_inject`
   and grouped RMSNorm, plus startup-warmed `@torch.compile` non-GEMM kernels), `qsa.py`
   (sync-free Qwen4 QSA block selection and deterministic `O(L * budget)` Triton
   block-sparse attention), `routing.py` (MoE R3 `RouterReplay` under `REPLAY_FORWARD`
-  with separated replayed/plain THD packs), and `warmup.py` (startup kernel and
+  with separated replayed/plain THD packs), `kl0_moe.py` / `kl0_gdn.py` (opt-in `kl0 = true`
+  bitwise train-inference parity sharing Triton grouped GEMM, GDN, and QSA forward kernels
+  from `metrl.kl0` and base validation from `metrl.worker.hf.validate_kl0_base`), and
+  `warmup.py` (startup kernel and
   collective warmup before `/ready`), supports optional THD packing (`pack_max_tokens`)
   and sync-free chunked unembedding, and exchanges PEFT `AdapterWeights` in `bfloat16`
   (keeping `save_state` / `load_state` in FP32). Launching via
@@ -482,7 +486,9 @@ Rust worker handles encoding, safetensors, object storage, and fencing.
   `lora_backend = "csgmv"` (auto-pairing `moe_runner_backend = "lora_triton"` with
   `triton_v2`), adds Qwen4 external LoRA + FP32 router parity, supports opt-in MoE R3
   expert recording (`routing_replay = true`, persisted to
-  `orgs/{org_id}/routing/{sequence_id}.bin`), aborts requests via
+  `orgs/{org_id}/routing/{sequence_id}.bin`) and opt-in bitwise train-inference parity
+  (`kl0 = true`, via `kl0/{hooks,lora,moe,gdn,qwen4}.py` sharing `metrl.kl0` Triton
+  kernels and `metrl.worker.hf.validate_kl0_base`), aborts requests via
   `await ctx.wait_cancelled()`, and supports prompt/sample/top-K/target prompt logprobs
   (up to 256 unique targets; `prompt_alt_tokens_k > 0` returns a user error).
 
@@ -558,7 +564,9 @@ both images on `ubuntu-latest`.
 and the Python Tinker SDK E2E and chaos suite (per-test cloned Postgres DB + isolated
 RustFS prefix, injecting faults via Rust `fail` points and `METRL_MOCK_FAULT`; seeded
 failures print `METRL_TEST_SEED`). `just test-mlx` runs Apple silicon MLX E2E,
-`just test-gpu` runs disaggregated and SPMD Megatron + SGLang E2E on CUDA (`tests/gpu/`, [docs/gpu.md](docs/gpu.md)),
+`just test-gpu` runs engine unit tests (`engines/megatron/tests`,
+`engines/sglang/tests`) plus disaggregated, SPMD, and KL0 E2E on CUDA (`tests/gpu/`,
+[docs/gpu.md](docs/gpu.md)),
 and `just specs` checks all TLA+ protocol specs with `everystate`.
 
 ## Observability
@@ -659,4 +667,3 @@ freed pages across 21–23 arenas, whereas jemalloc returned freed pages after 1
   models) to later phases; `engines/sglang`
   rejects `prompt_alt_tokens_k > 0` and keeps base EOS tokens active even when explicit
   token-ID `stop` lists are provided. See [docs/gpu.md](docs/gpu.md).
-

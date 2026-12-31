@@ -3,6 +3,7 @@ import json
 import os
 import struct
 import subprocess
+import tomllib
 import uuid
 from collections import Counter
 from contextlib import ExitStack
@@ -22,8 +23,8 @@ from conftest import (
     spawn,
     wait_for,
 )
-from metrl._core import BaseConfig, Config
-from metrl.worker import inspect_hf_base
+from metrl._core import Base, BaseConfig, Config, LoraModule
+from metrl.worker import HFModelSpec, index_safetensors_shards, inspect_hf_base, validate_kl0_base
 from training import create, outcome, run, submit
 
 
@@ -513,12 +514,16 @@ def _make_hf_checkpoint(
 
 
 def _moe_config(
-    *, hidden_size: int = 32, num_experts: int | None = 4, vlm: bool = False
+    *,
+    hidden_size: int = 32,
+    num_experts: int | None = 4,
+    num_layers: int = 1,
+    vlm: bool = False,
 ) -> dict[str, object]:
     text: dict[str, object] = {
         "vocab_size": 128,
         "hidden_size": hidden_size,
-        "num_hidden_layers": 1,
+        "num_hidden_layers": num_layers,
         "max_position_embeddings": 2048,
     }
     if num_experts is not None:
@@ -551,6 +556,31 @@ def _valid_moe_tensors(
         tensors[f"{embed_prefix}.embed_tokens.weight"] = [128, hidden_size]
     else:
         tensors["lm_head.weight"] = [128, hidden_size]
+    return tensors
+
+
+def _valid_unpacked_moe_tensors(
+    *,
+    prefix: str = "model.layers.0",
+    experts: int = 4,
+    hidden_size: int = 32,
+    inter: int = 12,
+    shared_expert: bool = False,
+) -> dict[str, list[int]]:
+    tensors: dict[str, list[int]] = {
+        f"{prefix}.self_attn.q_proj.weight": [48, hidden_size],
+        f"{prefix}.mlp.gate.weight": [experts, hidden_size],
+        "lm_head.weight": [128, hidden_size],
+    }
+    for expert_id in range(experts):
+        tensors[f"{prefix}.mlp.experts.{expert_id}.gate_proj.weight"] = [inter, hidden_size]
+        tensors[f"{prefix}.mlp.experts.{expert_id}.up_proj.weight"] = [inter, hidden_size]
+        tensors[f"{prefix}.mlp.experts.{expert_id}.down_proj.weight"] = [hidden_size, inter]
+    if shared_expert:
+        tensors[f"{prefix}.mlp.shared_expert.gate_proj.weight"] = [inter, hidden_size]
+        tensors[f"{prefix}.mlp.shared_expert.up_proj.weight"] = [inter, hidden_size]
+        tensors[f"{prefix}.mlp.shared_expert.down_proj.weight"] = [hidden_size, inter]
+        tensors[f"{prefix}.mlp.shared_expert_gate.weight"] = [1, hidden_size]
     return tensors
 
 
@@ -621,21 +651,194 @@ def test_inspect_packed_3d_moe_vlm_checkpoint(
     )
 
 
-# Catches accepting unsupported MoE layouts (per-expert unpacked 2-D, unfused
-# 3-D gate/up, non-3-D expert tensors, `num_experts < 2`, plural
-# `shared_experts`, missing partner tensor, intermediate-dim mismatch, or
-# per-layer / cross-layer expert-count mismatch).
+@pytest.mark.parametrize("shared_expert", [False, True])
+def test_inspect_unpacked_per_expert_moe_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_expert: bool
+) -> None:
+    tensors = {
+        **_valid_unpacked_moe_tensors(
+            prefix="model.layers.0",
+            experts=4,
+            hidden_size=32,
+            inter=12,
+            shared_expert=shared_expert,
+        ),
+        **_valid_unpacked_moe_tensors(
+            prefix="model.layers.1",
+            experts=4,
+            hidden_size=32,
+            inter=12,
+            shared_expert=shared_expert,
+        ),
+    }
+    ckpt = _make_hf_checkpoint(
+        tmp_path,
+        config=_moe_config(hidden_size=32, num_experts=4, num_layers=2),
+        shards={"model.safetensors": tensors},
+    )
+    base_cfg = _hf_base_config(tmp_path, ckpt, monkeypatch)
+    spec = inspect_hf_base(base_cfg, ckpt, max_lora_rank=16, unembed_lora=True)
+
+    assert spec.layer_prefix == "model.layers"
+    modules = spec.base.lora_modules
+    expected_keys = {"lm_head"}
+    for layer in (0, 1):
+        expected_keys.update(
+            {
+                f"model.layers.{layer}.self_attn.q_proj",
+                f"model.layers.{layer}.mlp.experts.gate_up_proj",
+                f"model.layers.{layer}.mlp.experts.down_proj",
+            }
+        )
+        if shared_expert:
+            expected_keys.update(
+                {
+                    f"model.layers.{layer}.mlp.shared_expert.gate_proj",
+                    f"model.layers.{layer}.mlp.shared_expert.up_proj",
+                    f"model.layers.{layer}.mlp.shared_expert.down_proj",
+                }
+            )
+    assert set(modules) == expected_keys
+    for layer in (0, 1):
+        gate_up = modules[f"model.layers.{layer}.mlp.experts.gate_up_proj"]
+        assert (gate_up.input_dims, gate_up.output_dims, gate_up.group, gate_up.num_experts) == (
+            32,
+            24,
+            "mlp",
+            4,
+        )
+        down = modules[f"model.layers.{layer}.mlp.experts.down_proj"]
+        assert (down.input_dims, down.output_dims, down.group, down.num_experts) == (
+            12,
+            32,
+            "mlp",
+            4,
+        )
+        if shared_expert:
+            shared_down = modules[f"model.layers.{layer}.mlp.shared_expert.down_proj"]
+            assert (
+                shared_down.input_dims,
+                shared_down.output_dims,
+                shared_down.group,
+                shared_down.num_experts,
+            ) == (12, 32, "mlp", 0)
+
+
 @pytest.mark.parametrize(
     ("config", "tensors", "match"),
     [
         (
             _moe_config(num_experts=4),
             {
+                key: value
+                for key, value in _valid_unpacked_moe_tensors(experts=4).items()
+                if key != "model.layers.0.mlp.experts.2.up_proj.weight"
+            },
+            r"expert 2 is missing projection\(s\): up_proj",
+        ),
+        (
+            _moe_config(num_experts=None),
+            {
                 "model.layers.0.self_attn.q_proj.weight": [48, 32],
                 "model.layers.0.mlp.experts.0.gate_proj.weight": [12, 32],
+                "model.layers.0.mlp.experts.0.up_proj.weight": [12, 32],
+                "model.layers.0.mlp.experts.0.down_proj.weight": [32, 12],
+                "model.layers.0.mlp.experts.2.gate_proj.weight": [12, 32],
+                "model.layers.0.mlp.experts.2.up_proj.weight": [12, 32],
+                "model.layers.0.mlp.experts.2.down_proj.weight": [32, 12],
                 "lm_head.weight": [128, 32],
             },
-            "unpacked per-expert MoE",
+            "non-contiguous expert IDs",
+        ),
+        (
+            _moe_config(num_experts=None),
+            _valid_unpacked_moe_tensors(experts=1),
+            "expected >= 2",
+        ),
+        (
+            _moe_config(num_experts=8),
+            _valid_unpacked_moe_tensors(experts=4),
+            "has 4 experts, expected 8",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4, inter=12),
+                "model.layers.0.mlp.experts.1.up_proj.weight": [16, 32],
+            },
+            "mismatched expert intermediate dims",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4, hidden_size=32, inter=12),
+                "model.layers.0.mlp.experts.0.gate_proj.weight": [32, 12],
+            },
+            r"expected \[inter, hidden_size=32\]",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4, hidden_size=32, inter=12),
+                "model.layers.0.mlp.experts.0.down_proj.weight": [12, 32],
+            },
+            r"expected \[hidden_size=32, inter\]",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4),
+                "model.layers.0.mlp.experts.0.gate_proj": [12, 32],
+            },
+            "unsupported unpacked MoE tensor",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4),
+                "model.layers.0.mlp.experts.0.gate_proj.weight": [1, 12, 32],
+            },
+            "expected 2-D",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4),
+                "model.layers.0.mlp.experts.0.w1.weight": [12, 32],
+            },
+            "unsupported unpacked MoE tensor",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4),
+                "model.layers.0.mlp.experts.0.gate_proj.bias": [12],
+            },
+            "unsupported unpacked MoE tensor",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_unpacked_moe_tensors(experts=4),
+                "model.layers.0.mlp.experts.00.gate_proj.weight": [12, 32],
+            },
+            "invalid unpacked MoE expert id",
+        ),
+        (
+            _moe_config(num_experts=4),
+            {
+                **_valid_moe_tensors(experts=4),
+                **_valid_unpacked_moe_tensors(experts=4),
+            },
+            "mixes packed 3-D and unpacked per-expert tensors",
+        ),
+        (
+            _moe_config(num_experts=None, num_layers=2),
+            {
+                **_valid_moe_tensors(prefix="model.layers.0", experts=4),
+                **_valid_unpacked_moe_tensors(prefix="model.layers.1", experts=8),
+            },
+            "mixes MoE expert counts across layers",
         ),
         (
             _moe_config(num_experts=4),
@@ -821,6 +1024,268 @@ def test_inspect_rejects_duplicate_modules_and_tensors(
     multi_cfg = _hf_base_config(multi_shard_dir, ckpt_multi, monkeypatch)
     with pytest.raises(ValueError, match="duplicate tensor"):
         inspect_hf_base(multi_cfg, ckpt_multi, max_lora_rank=16, unembed_lora=True)
+
+
+def _kl0_spec(
+    *,
+    arch: str = "qwen3",
+    lora_modules: dict[str, LoraModule] | None = None,
+    text_config: dict[str, object] | None = None,
+    raw_config: dict[str, object] | None = None,
+) -> HFModelSpec:
+    modules = (
+        lora_modules
+        if lora_modules is not None
+        else {
+            "model.layers.0.self_attn.q_proj": LoraModule(1024, 1024, "attn"),
+            "model.layers.0.mlp.gate_proj": LoraModule(1024, 3072, "mlp"),
+            "lm_head": LoraModule(1024, 151936, "unembed"),
+        }
+    )
+    text: dict[str, object] = (
+        text_config
+        if text_config is not None
+        else {
+            "model_type": arch,
+            "vocab_size": 151936,
+            "hidden_size": 1024,
+            "num_hidden_layers": 28,
+            "use_sliding_window": False,
+            "sliding_window": 4096,
+            "hidden_act": "silu",
+        }
+    )
+    raw = raw_config if raw_config is not None else text
+    base = Base(
+        name="Qwen/Test",
+        revision="rev",
+        arch=arch,
+        tokenizer_id="Qwen/Test",
+        max_context_length=4096,
+        max_lora_rank=64,
+        lora_modules=modules,
+    )
+    return HFModelSpec(
+        base=base,
+        path=Path("/tmp/test"),
+        vocab_size=151936,
+        hidden_size=1024,
+        num_layers=28,
+        tie_word_embeddings=True,
+        layer_prefix="model.layers",
+        config=raw,
+        text_config=text,
+    )
+
+
+def test_validate_kl0_base_accepts_supported_families() -> None:
+    validate_kl0_base(_kl0_spec())
+    validate_kl0_base(_kl0_spec(text_config={"use_sliding_window": True, "sliding_window": None}))
+    validate_kl0_base(
+        _kl0_spec(
+            arch="qwen3_moe",
+            lora_modules={
+                "model.layers.0.mlp.experts.gate_up_proj": LoraModule(
+                    1024, 2048, "mlp", num_experts=8
+                ),
+            },
+            text_config={
+                "n_group": 1,
+                "topk_group": 1,
+                "scoring_func": "SoftMax",
+                "hidden_act": "SiLU",
+            },
+        )
+    )
+    validate_kl0_base(
+        _kl0_spec(
+            arch="qwen4_moe_text",
+            lora_modules={
+                "model.layers.0.linear_attn.in_proj_qkv": LoraModule(1024, 2048, "attn"),
+                "model.layers.0.mlp.experts.gate_up_proj": LoraModule(
+                    1024, 2048, "mlp", num_experts=8
+                ),
+            },
+            text_config={
+                "linear_conv_kernel_dim": 4,
+                "linear_conv_bias": False,
+                "indexer_kv_heads": 1,
+                "layer_types": ["linear_attention", "indexed_attention"],
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "pattern"),
+    [
+        (_kl0_spec(raw_config={"quantization_config": {"quant_method": "fp8"}}), "quantized"),
+        (
+            _kl0_spec(
+                raw_config={"quantization_config": {"quant_method": "fp8"}},
+                text_config={"quantization_config": {}},
+            ),
+            "quantized",
+        ),
+        (_kl0_spec(text_config={"qk_nope_head_dim": 128}), "MLA"),
+        (_kl0_spec(text_config={"attn_logit_softcapping": 50.0}), "attn_logit_softcapping"),
+        (_kl0_spec(text_config={"final_logit_softcapping": 30.0}), "final_logit_softcapping"),
+        (_kl0_spec(arch="mistral", text_config={"sliding_window": 4096}), "sliding-window"),
+        (
+            _kl0_spec(
+                arch="gemma3",
+                text_config={"layer_types": ["sliding_attention", "full_attention"]},
+            ),
+            "sliding-window",
+        ),
+        (
+            _kl0_spec(arch="gemma2", text_config={"hidden_activation": "gelu_pytorch_tanh"}),
+            "SiLU",
+        ),
+        (_kl0_spec(text_config={"hidden_act": "gelu"}), "SiLU"),
+        (
+            _kl0_spec(
+                arch="qwen3_moe",
+                lora_modules={
+                    "model.layers.0.mlp.experts.gate_up_proj": LoraModule(
+                        1024, 2048, "mlp", num_experts=8
+                    ),
+                },
+                text_config={"n_group": 4},
+            ),
+            "grouped MoE routing",
+        ),
+        (
+            _kl0_spec(
+                arch="qwen3_moe",
+                lora_modules={
+                    "model.layers.0.mlp.experts.gate_up_proj": LoraModule(
+                        1024, 2048, "mlp", num_experts=8
+                    ),
+                },
+                text_config={"scoring_func": "sigmoid"},
+            ),
+            "scoring_func",
+        ),
+        (
+            _kl0_spec(
+                arch="qwen3_moe",
+                lora_modules={
+                    "model.layers.0.mlp.experts.gate_up_proj": LoraModule(
+                        1024, 2048, "mlp", num_experts=8
+                    ),
+                },
+                text_config={"use_expert_bias": True},
+            ),
+            "bias",
+        ),
+        (
+            _kl0_spec(
+                arch="qwen3_5_moe_text",
+                lora_modules={
+                    "model.layers.0.linear_attn.in_proj_qkv": LoraModule(1024, 2048, "attn"),
+                },
+                text_config={"linear_conv_kernel_dim": 3},
+            ),
+            "linear_conv_kernel_dim=4",
+        ),
+        (
+            _kl0_spec(
+                arch="qwen3_5_moe_text",
+                lora_modules={
+                    "model.layers.0.linear_attn.in_proj_qkv": LoraModule(1024, 2048, "attn"),
+                },
+                text_config={"linear_conv_bias": True},
+            ),
+            "conv bias",
+        ),
+        (
+            _kl0_spec(
+                arch="qwen3_5_moe_text",
+                lora_modules={"model.layers.0.self_attn.q_proj": LoraModule(1024, 1024, "attn")},
+                text_config={"linear_conv_kernel_dim": 3},
+            ),
+            "linear_conv_kernel_dim=4",
+        ),
+        (_kl0_spec(arch="qwen4_moe", text_config={"indexer_kv_heads": 2}), "indexer_kv_heads=1"),
+        (_kl0_spec(arch="qwen4_moe", text_config={"index_n_kv_heads": 2}), "index_n_kv_heads=1"),
+    ],
+)
+def test_validate_kl0_base_rejects_unsupported_configs(spec: HFModelSpec, pattern: str) -> None:
+    with pytest.raises(ValueError, match=pattern):
+        validate_kl0_base(spec)
+
+
+def test_index_safetensors_shards_supports_unindexed_and_indexed_layouts(tmp_path: Path) -> None:
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    _write_safetensors(unindexed / "weights-a.safetensors", {"a.weight": [4, 4]})
+    _write_safetensors(unindexed / "weights-b.safetensors", {"b.weight": [4, 4]})
+    assert index_safetensors_shards(unindexed) == {
+        "a.weight": unindexed / "weights-a.safetensors",
+        "b.weight": unindexed / "weights-b.safetensors",
+    }
+
+    indexed = tmp_path / "indexed"
+    indexed.mkdir()
+    _write_safetensors(indexed / "shard-00001.safetensors", {"w.weight": [4, 4]})
+    (indexed / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w.weight": "shard-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert index_safetensors_shards(indexed) == {"w.weight": indexed / "shard-00001.safetensors"}
+
+    # HF Hub snapshot layout: leaf symlink pointing to `../../blobs/<sha256>` is allowed.
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    blob_file = blobs / "deadbeef"
+    _write_safetensors(blob_file, {"hub.weight": [4, 4]})
+    hub_snap = tmp_path / "snapshots" / "rev1"
+    hub_snap.mkdir(parents=True)
+    hub_link = hub_snap / "model-00001-of-00001.safetensors"
+    hub_link.symlink_to(blob_file)
+    (hub_snap / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"hub.weight": "model-00001-of-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert index_safetensors_shards(hub_snap) == {"hub.weight": hub_link}
+
+    # Path traversal via `..`, absolute paths, or symlinked parent directory must fail.
+    outside = tmp_path / "outside.safetensors"
+    _write_safetensors(outside, {"x.weight": [4, 4]})
+    for name, bad_rel in (
+        ("dotdot", "../outside.safetensors"),
+        ("abs", str(outside)),
+    ):
+        bad_dir = tmp_path / f"bad_{name}"
+        bad_dir.mkdir()
+        (bad_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x.weight": bad_rel}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="outside"):
+            index_safetensors_shards(bad_dir)
+
+    escape_target = tmp_path / "escape_dir"
+    escape_target.mkdir()
+    _write_safetensors(escape_target / "s.safetensors", {"e.weight": [4, 4]})
+    bad_sym = tmp_path / "bad_symdir"
+    bad_sym.mkdir()
+    (bad_sym / "sub").symlink_to(escape_target)
+    (bad_sym / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"e.weight": "sub/s.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes"):
+        index_safetensors_shards(bad_sym)
+
+
+def test_shipped_gpu_worker_configs_do_not_pin_kl0_incompatible_defaults() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    megatron_cfg = tomllib.loads((repo_root / "config/worker-megatron.toml").read_text())
+    sglang_cfg = tomllib.loads((repo_root / "config/worker-sglang.toml").read_text())
+    assert "cp_min_tokens" not in megatron_cfg["engine"]["megatron"]
+    assert "lora_backend" not in sglang_cfg["engine"]["sglang"]
 
 
 def _org_files(root: Path) -> set[Path]:

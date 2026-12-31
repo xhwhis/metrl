@@ -783,7 +783,9 @@ def run_cp_shard(
             route_slot(base, slot, local_len)
 
             if not backward:
-                with torch.no_grad():
+                with torch.no_grad(), contextlib.ExitStack() as eval_stack:
+                    if base.qwen4_ops is not None:
+                        eval_stack.enter_context(base.qwen4_ops.inplace_no_grad())
                     hidden = _forward_hidden_cp(
                         base.chunks,
                         shard_ex.tokens,
@@ -821,7 +823,9 @@ def run_cp_shard(
                     ple_lead=ple_lead,
                 )
             else:
-                with torch.no_grad():
+                with torch.no_grad(), contextlib.ExitStack() as body_stack:
+                    if base.qwen4_ops is not None:
+                        body_stack.enter_context(base.qwen4_ops.inplace_no_grad())
                     hidden = _forward_hidden_cp(
                         base.chunks,
                         shard_ex.tokens,

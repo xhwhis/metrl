@@ -13,19 +13,22 @@ import concurrent.futures
 import contextlib
 import gc
 import logging
+import math
 import mmap
 import os
 import socket
+import types
 import warnings
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Self, cast
+from typing import ClassVar, Protocol, Self, cast
 
 import torch
 import torch.distributed
 import torch.nn.functional as F
+from metrl.kl0.qsa import kl0_mix_streams
 
 _LOG = logging.getLogger(__name__)
 
@@ -665,3 +668,470 @@ def _bridge_registered(architecture: str) -> bool:
     except NotImplementedError:
         return False
     return True
+
+
+_QWEN4_CHUNK_TOKENS = 32768
+_QWEN4_NO_GRAD_CHUNK_TRIGGER = 65536
+
+
+class _PleConfigLike(Protocol):
+    sequence_parallel: bool
+
+
+class _TpGroupLike(Protocol):
+    def size(self) -> int: ...
+
+
+class _PleConv1dLike(Protocol):
+    weight: torch.Tensor
+
+
+class _PleNormLike(Protocol):
+    weight: torch.Tensor
+
+
+class _PleModuleLike(Protocol):
+    config: _PleConfigLike
+    tp_group: _TpGroupLike
+    halo: int
+    conv_kernel_size: int
+    conv_dilation: int
+    conv1d: _PleConv1dLike
+    n: int
+    hidden_size: int
+    norm_eps: float
+    _ngram_ids: torch.Tensor | None
+    ple_embedding: Callable[[torch.Tensor], torch.Tensor]
+    key_proj: Callable[[torch.Tensor], torch.Tensor]
+    value_proj: Callable[[torch.Tensor], torch.Tensor]
+    norm_key: _PleNormLike
+    norm_query: _PleNormLike
+    norm_conv: _PleNormLike
+    _causal_dilated_conv: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    forward: Callable[[torch.Tensor], torch.Tensor]
+
+    def _local_positions(self, s_local: int) -> torch.Tensor: ...
+
+
+class _GatedResidualLike(Protocol):
+    _mix: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]
+    _inject: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int], torch.Tensor
+    ]
+
+
+class _GatedResidualMathModule(Protocol):
+    _mix_reference: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
+    _mix_eager: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
+
+
+class _AttnOutputGateLike(Protocol):
+    _apply_output_gate: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+
+
+class _Qwen4LayerLike(Protocol):
+    per_layer_embedding: torch.nn.Module | None
+    _forward_attention: Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
+
+
+class _ChunkedOpMarker(Protocol):
+    _metrl_qwen4_chunked: bool
+
+
+@dataclass(slots=True)
+class Qwen4ChunkedOps:
+    """Per-base controller for long-context chunked Qwen4 PLE/HC ops.
+
+    In-place residual/stream updates are only enabled inside `inplace_no_grad()`
+    (pure `forward_pack`). Activation-checkpointed passes run under
+    `torch.no_grad()` outside `inplace_no_grad()` and therefore stay out-of-place
+    so saved layer inputs and async D2H offload buffers are never mutated.
+    """
+
+    patched: int = 0
+    allow_inplace: bool = False
+
+    @contextlib.contextmanager
+    def inplace_no_grad(self) -> Generator[None, None, None]:
+        prev = self.allow_inplace
+        self.allow_inplace = True
+        try:
+            yield
+        finally:
+            self.allow_inplace = prev
+
+
+def _ple_conv_window(
+    x_win: torch.Tensor,
+    positions_chunk: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    halo: int,
+    kernel_size: int,
+    dilation: int,
+) -> torch.Tensor:
+    c_len = int(positions_chunk.shape[0])
+    acc = x_win.new_zeros((c_len, int(x_win.shape[1]), int(x_win.shape[2])), dtype=torch.float32)
+    for tap in range(kernel_size):
+        offset = (kernel_size - 1 - tap) * dilation
+        src = x_win[halo - offset : halo - offset + c_len]
+        valid = (positions_chunk >= offset).unsqueeze(-1)
+        acc = acc + torch.where(valid, src.float(), 0.0) * weight[:, tap].float()
+    return acc.to(x_win.dtype)
+
+
+def install_chunked_qwen4_ops(
+    chunks: Sequence[torch.nn.Module],
+    *,
+    kl0: bool = False,
+    cp_active: Callable[[], bool] | None = None,
+    chunk_tokens: int = _QWEN4_CHUNK_TOKENS,
+    no_grad_trigger: int = _QWEN4_NO_GRAD_CHUNK_TRIGGER,
+) -> Qwen4ChunkedOps:
+    """Bounds peak activation memory of Qwen4 PLE dilated conv1d and no-grad
+    long-context PLE / GatedResidual passes by slicing along the sequence axis
+    while preserving bit-exact FP32/BF16 arithmetic.
+
+    Skips chunked PLE whenever `cp_active()` is True so dynamic Context
+    Parallelism's cross-rank halo exchange stays intact, and only mutates
+    residual/hidden tensors in-place when `Qwen4ChunkedOps.inplace_no_grad()` is
+    entered."""
+    controller = Qwen4ChunkedOps()
+    try:
+        from megatron.bridge.models.qwen import modeling_qwen4_exp
+    except ModuleNotFoundError:
+        return controller
+    _ = modeling_qwen4_exp
+    from megatron.bridge.models.qwen.modeling_qwen4_exp import gated_residual_math
+    from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import (
+        GatedResidualHyperConnection,
+        gated_residual_group_rmsnorm,
+    )
+    from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpTransformerLayer
+    from megatron.bridge.models.qwen.modeling_qwen4_exp.per_layer_embedding import (
+        PerLayerEmbedding,
+    )
+    from megatron.core.transformer.attention import Attention
+
+    if kl0:
+        # Avoid batch_invariant_ops non-last-dim `mean(-2)` transpose/scalar launch
+        # while keeping a fixed FP32 stream sum matching SGLang KL0 bit for bit.
+        math_mod = cast(_GatedResidualMathModule, gated_residual_math)
+        math_mod._mix_reference = kl0_mix_streams
+        math_mod._mix_eager = cast(
+            Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor],
+            torch.compiler.disable(kl0_mix_streams),
+        )
+
+    def _is_cp() -> bool:
+        return cp_active is not None and cp_active()
+
+    def _run_chunked_ple(
+        ple: _PleModuleLike,
+        hidden_states: torch.Tensor,
+        *,
+        add_residual: bool,
+        inplace: bool,
+    ) -> torch.Tensor:
+        if ple._ngram_ids is None:
+            raise RuntimeError("PerLayerEmbedding.prepare() must be called before forward().")
+        s_local, batch_size, hc_hidden_size = (
+            int(hidden_states.shape[0]),
+            int(hidden_states.shape[1]),
+            int(hidden_states.shape[2]),
+        )
+        n, width = ple.n, ple.hidden_size
+        dtype = hidden_states.dtype
+        inv_sqrt_c = math.sqrt(width)
+        embeddings = ple.ple_embedding(ple._ngram_ids).to(dtype)
+        positions = ple._local_positions(s_local)
+        weight = ple.conv1d.weight.squeeze(1).to(dtype)
+        halo = ple.halo
+        kernel_size = ple.conv_kernel_size
+        dilation = ple.conv_dilation
+
+        out = hidden_states if inplace else torch.empty_like(hidden_states)
+        prev_normed = (
+            hidden_states.new_zeros((halo, batch_size, hc_hidden_size)) if halo > 0 else None
+        )
+        for lo in range(0, s_local, chunk_tokens):
+            hi = min(lo + chunk_tokens, s_local)
+            c_len = hi - lo
+            emb_c = embeddings[lo:hi]
+            hs_c = hidden_states[lo:hi]
+            key = gated_residual_group_rmsnorm(
+                ple.key_proj(emb_c), ple.norm_key.weight, n, ple.norm_eps
+            )
+            value = ple.value_proj(emb_c)
+            query = gated_residual_group_rmsnorm(hs_c, ple.norm_query.weight, n, ple.norm_eps)
+            gate = (
+                key.view(c_len, batch_size, n, width) * query.view(c_len, batch_size, n, width)
+            ).sum(dim=-1, keepdim=True) / inv_sqrt_c
+            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+            gated_value = (
+                (torch.sigmoid(gate) * value.unsqueeze(-2))
+                .to(dtype)
+                .view(c_len, batch_size, hc_hidden_size)
+            )
+            gated_normed = gated_residual_group_rmsnorm(
+                gated_value, ple.norm_conv.weight, n, ple.norm_eps
+            )
+            x_win = (
+                torch.cat([prev_normed, gated_normed], dim=0)
+                if prev_normed is not None
+                else gated_normed
+            )
+            conv_out = _ple_conv_window(
+                x_win,
+                positions[lo:hi],
+                weight,
+                halo=halo,
+                kernel_size=kernel_size,
+                dilation=dilation,
+            )
+            update = gated_value + F.silu(conv_out)
+            if inplace:
+                out[lo:hi].add_(update)
+            elif add_residual:
+                out[lo:hi].copy_(hs_c + update)
+            else:
+                out[lo:hi].copy_(update)
+            if prev_normed is not None:
+                prev_normed = x_win[-halo:].clone()
+        return out
+
+    patched = 0
+    for chunk in chunks:
+        for module in chunk.modules():
+            if isinstance(module, PerLayerEmbedding):
+                ple = cast(_PleModuleLike, module)
+                if getattr(ple.forward, "_metrl_qwen4_chunked", False):
+                    continue
+                orig_conv = ple._causal_dilated_conv
+                orig_fwd = ple.forward
+
+                def _chunked_conv(
+                    self: _PleModuleLike,
+                    x: torch.Tensor,
+                    positions: torch.Tensor,
+                    *,
+                    _orig: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = orig_conv,
+                ) -> torch.Tensor:
+                    s_local = int(x.shape[0])
+                    if (
+                        s_local <= chunk_tokens
+                        or _is_cp()
+                        or (
+                            self.halo > 0
+                            and self.config.sequence_parallel
+                            and self.tp_group.size() > 1
+                        )
+                    ):
+                        return _orig(x, positions)
+                    weight = self.conv1d.weight.squeeze(1).to(x.dtype)
+                    halo = self.halo
+                    kernel_size = self.conv_kernel_size
+                    dilation = self.conv_dilation
+                    grad_enabled = torch.is_grad_enabled()
+                    out = None if grad_enabled else torch.empty_like(x)
+                    parts: list[torch.Tensor] = []
+                    for lo in range(0, s_local, chunk_tokens):
+                        hi = min(lo + chunk_tokens, s_local)
+                        need_start = lo - halo
+                        x_win = (
+                            F.pad(x[0:hi], (0, 0, 0, 0, -need_start, 0))
+                            if need_start < 0
+                            else x[need_start:hi]
+                        )
+                        conv_c = _ple_conv_window(
+                            x_win,
+                            positions[lo:hi],
+                            weight,
+                            halo=halo,
+                            kernel_size=kernel_size,
+                            dilation=dilation,
+                        )
+                        if out is not None:
+                            out[lo:hi].copy_(conv_c)
+                        else:
+                            parts.append(conv_c)
+                    return out if out is not None else torch.cat(parts, dim=0)
+
+                def _chunked_ple_forward(
+                    self: _PleModuleLike,
+                    hidden_states: torch.Tensor,
+                    *,
+                    _orig: Callable[[torch.Tensor], torch.Tensor] = orig_fwd,
+                ) -> torch.Tensor:
+                    s_local = int(hidden_states.shape[0])
+                    if (
+                        torch.is_grad_enabled()
+                        or s_local <= no_grad_trigger
+                        or _is_cp()
+                        or (self.config.sequence_parallel and self.tp_group.size() > 1)
+                    ):
+                        return _orig(hidden_states)
+                    return _run_chunked_ple(self, hidden_states, add_residual=False, inplace=False)
+
+                cast(_ChunkedOpMarker, _chunked_ple_forward)._metrl_qwen4_chunked = True
+                ple._causal_dilated_conv = types.MethodType(_chunked_conv, ple)
+                ple.forward = types.MethodType(_chunked_ple_forward, ple)
+                patched += 1
+            elif isinstance(module, Qwen4ExpTransformerLayer) and isinstance(
+                module.per_layer_embedding, PerLayerEmbedding
+            ):
+                layer = cast(_Qwen4LayerLike, module)
+                if getattr(layer._forward_attention, "_metrl_qwen4_chunked", False):
+                    continue
+                orig_fwd_attn = layer._forward_attention
+                ple_mod = cast(_PleModuleLike, module.per_layer_embedding)
+
+                def _chunked_layer_fwd_attn(
+                    self: _Qwen4LayerLike,
+                    hidden_states: torch.Tensor,
+                    *args: object,
+                    _orig: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] = orig_fwd_attn,
+                    _ple: _PleModuleLike = ple_mod,
+                    **kwargs: object,
+                ) -> tuple[torch.Tensor, torch.Tensor | None]:
+                    s_local = int(hidden_states.shape[0])
+                    if (
+                        torch.is_grad_enabled()
+                        or s_local <= no_grad_trigger
+                        or _is_cp()
+                        or (_ple.config.sequence_parallel and _ple.tp_group.size() > 1)
+                    ):
+                        return _orig(hidden_states, *args, **kwargs)
+                    can_inplace = controller.allow_inplace and hidden_states.is_contiguous()
+                    updated = _run_chunked_ple(
+                        _ple, hidden_states, add_residual=True, inplace=can_inplace
+                    )
+                    super_fwd = cast(
+                        Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
+                        super(
+                            Qwen4ExpTransformerLayer, cast(Qwen4ExpTransformerLayer, self)
+                        )._forward_attention,
+                    )
+                    return super_fwd(updated, *args, **kwargs)
+
+                cast(_ChunkedOpMarker, _chunked_layer_fwd_attn)._metrl_qwen4_chunked = True
+                layer._forward_attention = types.MethodType(_chunked_layer_fwd_attn, layer)
+                patched += 1
+            elif isinstance(module, GatedResidualHyperConnection):
+                gr = cast(_GatedResidualLike, module)
+                if getattr(gr._mix, "_metrl_qwen4_chunked", False):
+                    continue
+                orig_mix = gr._mix
+                orig_inject = gr._inject
+
+                def _chunked_mix(
+                    _self: _GatedResidualLike,
+                    hidden_states: torch.Tensor,
+                    *,
+                    _orig: Callable[
+                        [torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]
+                    ] = orig_mix,
+                ) -> tuple[torch.Tensor, torch.Tensor | None]:
+                    seq_len = int(hidden_states.shape[0])
+                    if torch.is_grad_enabled() or seq_len <= no_grad_trigger:
+                        return _orig(hidden_states)
+                    first_bi, first_inj = _orig(hidden_states[0:chunk_tokens])
+                    block_input = torch.empty(
+                        (seq_len, *first_bi.shape[1:]),
+                        dtype=first_bi.dtype,
+                        device=first_bi.device,
+                    )
+                    block_input[0 : int(first_bi.shape[0])].copy_(first_bi)
+                    inject: torch.Tensor | None = None
+                    if first_inj is not None:
+                        inject = torch.empty(
+                            (seq_len, *first_inj.shape[1:]),
+                            dtype=first_inj.dtype,
+                            device=first_inj.device,
+                        )
+                        inject[0 : int(first_inj.shape[0])].copy_(first_inj)
+                    for lo in range(chunk_tokens, seq_len, chunk_tokens):
+                        hi = min(lo + chunk_tokens, seq_len)
+                        bi_c, inj_c = _orig(hidden_states[lo:hi])
+                        block_input[lo:hi].copy_(bi_c)
+                        if inject is not None and inj_c is not None:
+                            inject[lo:hi].copy_(inj_c)
+                    return block_input, inject
+
+                def _chunked_inject(
+                    residual: torch.Tensor,
+                    inject: torch.Tensor,
+                    x: torch.Tensor,
+                    bias: torch.Tensor | None,
+                    n: int,
+                    *,
+                    _orig: Callable[
+                        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int],
+                        torch.Tensor,
+                    ] = orig_inject,
+                ) -> torch.Tensor:
+                    seq_len = int(residual.shape[0])
+                    # Megatron's `bias_dropout_add_exec_handler` enters `torch.enable_grad()`
+                    # even inside `torch.no_grad()`, so inspect operand `requires_grad` rather
+                    # than global grad mode alone.
+                    needs_grad = torch.is_grad_enabled() and (
+                        residual.requires_grad
+                        or inject.requires_grad
+                        or x.requires_grad
+                        or (bias is not None and bias.requires_grad)
+                    )
+                    if needs_grad or seq_len <= no_grad_trigger:
+                        return _orig(residual, inject, x, bias, n)
+                    can_inplace = controller.allow_inplace and residual.is_contiguous()
+                    out = residual if can_inplace else torch.empty_like(residual)
+                    with torch.no_grad():
+                        for lo in range(0, seq_len, chunk_tokens):
+                            hi = min(lo + chunk_tokens, seq_len)
+                            out[lo:hi].copy_(
+                                _orig(residual[lo:hi], inject[lo:hi], x[lo:hi], bias, n)
+                            )
+                    return out
+
+                cast(_ChunkedOpMarker, _chunked_mix)._metrl_qwen4_chunked = True
+                gr._mix = types.MethodType(_chunked_mix, gr)
+                gr._inject = _chunked_inject
+                patched += 1
+            elif isinstance(module, Attention) and getattr(
+                module.config, "attention_output_gate", False
+            ):
+                attn = cast(_AttnOutputGateLike, module)
+                if getattr(attn._apply_output_gate, "_metrl_qwen4_chunked", False):
+                    continue
+                orig_gate = attn._apply_output_gate
+
+                def _chunked_output_gate(
+                    _self: _AttnOutputGateLike,
+                    x: torch.Tensor,
+                    gate: torch.Tensor,
+                    *,
+                    _orig: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = orig_gate,
+                ) -> torch.Tensor:
+                    seq_len = int(x.shape[0])
+                    if (
+                        torch.is_grad_enabled()
+                        or seq_len <= no_grad_trigger
+                        or int(gate.shape[0]) != seq_len
+                        or not x.is_contiguous()
+                    ):
+                        return _orig(x, gate)
+                    x_dtype = x.dtype
+                    out = x if controller.allow_inplace else torch.empty_like(x)
+                    for lo in range(0, seq_len, chunk_tokens):
+                        hi = min(lo + chunk_tokens, seq_len)
+                        x_c = x[lo:hi]
+                        g_c = gate[lo:hi].contiguous().view(*x_c.shape)
+                        out[lo:hi].copy_((x_c * torch.sigmoid(g_c.float())).to(x_dtype))
+                    return out
+
+                cast(_ChunkedOpMarker, _chunked_output_gate)._metrl_qwen4_chunked = True
+                attn._apply_output_gate = types.MethodType(_chunked_output_gate, attn)
+                patched += 1
+    controller.patched = patched
+    if patched:
+        _LOG.info("enabled chunked long-context Qwen4 PLE/HC ops on %d module(s)", patched)
+    return controller

@@ -91,6 +91,8 @@ test-mlx: up _wheel
 # Disaggregated and SPMD GPU E2E on Megatron trainer + SGLang sampler; Linux CUDA only, outside `check`
 test-gpu:
     cargo build -p metrl-bin --bin metrl-server --features failpoints
+    CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${METRL_TRAINER_GPU:-0}}" "${METRL_MEGATRON_VENV:-.venv-megatron}/bin/python" -m unittest discover -s engines/megatron/tests -p "test_*.py" -v
+    CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${METRL_SAMPLER_GPU:-1}}" "${METRL_SGLANG_VENV:-.venv-sglang}/bin/python" -m unittest discover -s engines/sglang/tests -p "test_*.py" -v
     uv run --no-sync pytest -q tests/gpu
 
 # Everything CI checks except the stable toolchain, image build, and macOS MLX job

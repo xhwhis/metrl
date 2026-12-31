@@ -39,9 +39,11 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
   (preserving `model.language_model.layers.*` keys verbatim via `layer_prefix`,
   falling back from `lm_head` to tied `embed_tokens.weight`, covering Gated DeltaNet
   `linear_attn` projections `in_proj_qkv`/`in_proj_z`/`out_proj`, shared MoE experts
-  `mlp.shared_expert.*`, and 3-D packed routed MoE expert projections
-  `mlp.experts.{gate_up_proj,down_proj}` with `num_experts` alongside standard attention
-  and MLP modules).
+  `mlp.shared_expert.*`, and routed MoE expert projections (both 3-D packed
+  `mlp.experts.{gate_up_proj,down_proj}` and contiguous unpacked per-expert 2-D
+  `mlp.experts.{0..E-1}.{gate_proj,up_proj,down_proj}.weight`, normalized into canonical
+  3-D `mlp.experts.{gate_up_proj,down_proj}` descriptors with `num_experts`) alongside
+  standard attention and MLP modules).
   Both `engines/megatron` and `engines/sglang` call `inspect_hf_base` so trainers and
   samplers advertise byte-identical `Base` descriptors (ADR 0013).
 - In `engines/megatron`:
@@ -294,6 +296,44 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     restoring all state in `finally:`. Keep replayed and plain datums in separate THD
     packs (`packs.py` and `spmd/plan.py`) so mixed batches never drop or corrupt replay
     indices, and reject `routed_experts` on non-MoE bases.
+  - Support opt-in bitwise train-inference parity (`kl0 = true`, default `false`) on
+    dense, bias-free SiLU softmax MoE, GDN hybrid (`Qwen3.5`/`Qwen3.8`), and Qwen4 BF16
+    bases across 1-GPU and SPMD DP (`WORLD_SIZE > 1`, `shard_base = true`) workers with
+    `tp_size = pp_size = ep_size = 1` and `cp_min_tokens = 0`. Shared bitwise-exact Triton
+    forward kernels (`moe`, `gdn`, `qsa`) live in `crates/py/metrl/kl0` (`metrl.kl0`) so
+    Megatron and SGLang stay bit-for-bit aligned without duplicating kernels, and both
+    engines call `metrl.worker.hf.validate_kl0_base` at startup (rejecting quantized
+    checkpoints, MLA, logit softcapping, active sliding-window attention, non-SiLU
+    activations, grouped MoE routing `> 1`, non-softmax MoE scoring, router or expert
+    bias, non-4-tap or biased GDN convs, and multi-KV-head QSA indexers; Megatron also
+    rejects explicit `cp_min_tokens > 0` and capacity-dropped MoE). Before importing
+    `batch_invariant_kernels` or initializing CUDA/cuBLASLt, `kl0 = true` disables
+    Megatron `@jit_fuser` and TorchDynamo (preventing Inductor fast-math fusion on gated
+    attention output sigmoid and elementwise ops) and enables Megatron-Core
+    batch-invariant Triton mode (`enable_batch_invariant_mode(backend="triton")`) and
+    deterministic CUDA algorithms. It selects FlashAttention 4 (`AttnBackend.flash` with
+    `flash_attention_version = 4`), disables `bias_activation_fusion`,
+    `apply_rope_fusion`, `moe_router_fusion`, GDN fusions, and post-wrap non-GEMM
+    fusions, sets `moe_router_dtype = None` (BF16 router GEMM, FP32 softmax, BF16 probs),
+    and skips `install_router_replay` because routing is bitwise identical. In
+    `single_slot.py`, dense LoRA skips `torch.addmm` so `lora_B` dispatches through
+    batch-invariant `F.linear` and a BF16 add, and MoE base and LoRA projections dispatch
+    through `kl0_moe.py` (delegating forward and `dX` to `metrl.kl0.moe`'s
+    fixed-tile `64x128x64` batch-invariant Triton grouped GEMM with exact active-rank
+    slicing without 8-alignment padding, plus a deterministic Triton `dW` kernel across
+    all ranks). On hybrid Gated DeltaNet layers, `kl0_gdn.py` restores exact HF
+    `linear_attn.norm.weight` and FP32 `A_log` via `metrl.worker.hf.index_safetensors_shards`
+    and runs `metrl.kl0.gdn` forward kernels with 2-pass deterministic backward
+    kernels (supporting both `silu` and Qwen4 `sigmoid` output gates). On Qwen4 QSA
+    layers, `qsa.py` disables indexer skipping and dense fallbacks under `kl0 = true` and
+    delegates tie-free packed `int64` top-k block selection and the unified `QG = 1`
+    fixed-tile forward kernel to `metrl.kl0.qsa`, while `qwen4.py` gates in-place
+    chunked PLE/HC/output-gate reuse behind per-base `Qwen4ChunkedOps.inplace_no_grad()`
+    (entered only by `packs.forward_pack`) and bypasses zero-halo chunked PLE whenever CP
+    is active. In `loss.py`, 2-D `gather_logprobs` uses `F.log_softmax` to match 1-D
+    `-F.cross_entropy` bit for bit. At load time, `probe_chunked_head` runs with
+    `fail_fast = True` and `probe_packed_thd` runs with `fail_fast = True` and
+    `exact = True`, rejecting any non-zero packed-THD drift at startup.
 - In `engines/sglang`:
   - Run `SglangSampler.sample` directly on the worker's `uvloop` event loop (not on
     `ComputeThread`) so SGLang continuously batches across orgs while Rust's worker
@@ -355,6 +395,33 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
     beside `input.pb` (`routing.bin`, retained with `retained.tasks`) so crash replay
     survives expiration of `orgs/{org_id}/routing/`. On non-MoE bases, `routing_replay =
     true` is ignored harmlessly.
+  - Support opt-in bitwise train-inference parity (`kl0 = true`, default `false`) on
+    dense, bias-free SiLU softmax MoE, GDN hybrid (`Qwen3.5`/`Qwen3.8`), and Qwen4 BF16
+    bases with `tp_size = 1` and `dp_size = 1`. Startup validation delegates architecture
+    checks to `metrl.worker.hf.validate_kl0_base` and also rejects FP16, `tp_size > 1`,
+    `routing_replay = true`, explicit `moe_runner_backend`, and conflicting backend
+    overrides. Enabling `kl0` sets `enable_deterministic_inference = True`, defaults
+    `attention_backend` to `"fa4"` and `lora_backend` to `"torch_native"`, sets
+    `mamba_ssm_dtype = "float32"` on GDN hybrids, and forces `kv_cache_dtype = "bfloat16"`
+    and `qsa_indexer_dtype = "bfloat16"` on Qwen4. Startup scopes
+    `SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM = "0"`,
+    `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = "0"`,
+    `SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION = "0"`, GDN unfused-decode/FP32-state
+    env flags, and `SGLANG_EXTERNAL_MODEL_PACKAGE = "metrl.engines.sglang.kl0"` around
+    `sglang.Engine` so scheduler subprocesses load `kl0/hooks.py`, `kl0/lora.py`,
+    `kl0/moe.py`, `kl0/gdn.py`, and `kl0/qwen4.py` before model setup and CUDA graph
+    capture. Those hooks align BF16 residual addition, RMSNorm and GemmaRMSNorm, native
+    RoPE and M-RoPE (disabling fused RoPE-KV store and `alt_stream` Q/K norm races),
+    native SwiGLU, gated attention output FP32 sigmoid, max-rank-spaced
+    `TorchNativeLoRABackend` dense LoRA (`kl0/lora.py`) across eager prefill, decode CUDA
+    graphs, and pruned/chunked `lm_head` passes, MoE layers (`kl0/moe.py` +
+    `metrl.kl0.moe`, including gated shared experts), GDN layers (`kl0/gdn.py` +
+    `metrl.kl0.gdn`, across extend, RadixCache tracking, and CUDA-graph decode),
+    and Qwen4 layers (`kl0/qwen4.py` + `metrl.kl0.qsa`:
+    `Qwen4ExpForConditionalGeneration` with BF16 router and `alt_stream = None`,
+    HyperConnections grouped RMSNorm and eager `GatedResidual`, PLE grouped RMSNorm and
+    4-tap FP32 dilated causal conv, tie-free `int64` QSA indexer top-k, and the unified
+    `QG = 1` QSA forward kernel).
 
 ## Alternatives
 
@@ -371,7 +438,8 @@ silicon. Production RL training and sampling on NVIDIA GPUs needs:
 - Operators run disaggregated GPU workers (`config/worker-megatron.toml` and
   `config/worker-sglang.toml`) in separate venvs or containers; CPU CI and macOS MLX
   builds remain completely unaffected.
-- `tests/gpu/` (`test_disaggregated.py` and `test_spmd.py`, invoked by `just test-gpu`)
-  exercises both disaggregated 1-GPU trainer + sampler flows and multi-GPU `torchrun`
-  SPMD data-parallel parity, portability, and multi-tenant offload against `metrl-server`
-  on real NVIDIA GPUs.
+- `tests/gpu/` (`test_disaggregated.py`, `test_spmd.py`, and `test_kl0.py`, invoked by
+  `just test-gpu`) exercises disaggregated 1-GPU trainer and sampler flows, multi-GPU
+  `torchrun` SPMD parity and portability, and dense, standard MoE, GDN hybrid MoE,
+  Qwen4, and SPMD DP KL0 bitwise logprob parity against `metrl-server` on real NVIDIA
+  GPUs.

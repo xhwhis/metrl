@@ -242,6 +242,8 @@ def forward_pack(base: LoadedBase, slot: int, pack: Pack, spec: loss.Loss) -> li
     try:
         with torch.no_grad(), contextlib.ExitStack() as stack:
             _enter_pack_replay(stack, base, pack)
+            if base.qwen4_ops is not None:
+                stack.enter_context(base.qwen4_ops.inplace_no_grad())
             if base.supports_chunked_head and total_tokens > base.score_chunk_size:
                 hidden = _forward_hidden_pack(base, pack)
                 per_ex_lps = _score_pack_hidden_chunked(base, slot, hidden, pack, spans)
@@ -316,7 +318,9 @@ def _backward_pack_chunked(
         if need_body:
             hidden = _forward_hidden_pack(base, pack, thd_stack=thd_stack)
         else:
-            with torch.no_grad():
+            with torch.no_grad(), contextlib.ExitStack() as body_stack:
+                if base.qwen4_ops is not None:
+                    body_stack.enter_context(base.qwen4_ops.inplace_no_grad())
                 hidden = _forward_hidden_pack(base, pack, thd_stack=thd_stack)
 
         hidden_detached = hidden.detach()

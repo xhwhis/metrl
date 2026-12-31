@@ -31,6 +31,11 @@ from dataclasses import dataclass
 from typing import Protocol, cast
 
 import torch
+from metrl.kl0.qsa import (
+    kl0_qsa_fwd,
+    kl0_qsa_indexer_scores_prefill,
+    topk_nonneg_tie_free,
+)
 
 _LOG = logging.getLogger(__name__)
 _LOG2E = 1.4426950408889634
@@ -381,71 +386,6 @@ class _QsaSelfAttentionProto(Protocol):
 
 
 if _HAVE_TRITON:
-
-    @triton.jit(do_not_specialize=["N_Q", "N_B", "Q_OFFSET"])
-    def _qsa_indexer_scores_kernel(
-        q_ptr: tl.tensor,
-        k_ptr: tl.tensor,
-        out_ptr: tl.tensor,
-        stride_qt: int,
-        stride_qh: int,
-        stride_qd: int,
-        stride_kb: int,
-        stride_kd: int,
-        stride_out_t: int,
-        stride_out_b: int,
-        N_Q: int,
-        N_B: int,
-        Q_OFFSET: int,
-        R: tl.constexpr,
-        H: tl.constexpr,
-        D: tl.constexpr,
-        BM: tl.constexpr,
-        BN: tl.constexpr,
-    ) -> None:
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        offs_m = pid_m * BM + tl.arange(0, BM)
-        offs_n = pid_n * BN + tl.arange(0, BN)
-        offs_d = tl.arange(0, D)
-
-        max_vis_tile = (Q_OFFSET + tl.minimum((pid_m + 1) * BM, N_Q)) // R
-        if pid_n * BN >= max_vis_tile:
-            m_o = (offs_m[:, None] < N_Q) & (offs_n[None, :] < N_B)
-            tl.store(
-                out_ptr + offs_m[:, None] * stride_out_t + offs_n[None, :] * stride_out_b,
-                float("-inf"),
-                mask=m_o,
-            )
-            return
-
-        m_m = offs_m < N_Q
-        m_n = offs_n < N_B
-        k = tl.load(
-            k_ptr + offs_n[:, None] * stride_kb + offs_d[None, :] * stride_kd,
-            mask=m_n[:, None],
-            other=0.0,
-        )
-        k_t = tl.trans(k)
-
-        acc_sum = tl.zeros([BM, BN], dtype=tl.float32)
-        for h in tl.static_range(0, H):
-            q = tl.load(
-                q_ptr + offs_m[:, None] * stride_qt + h * stride_qh + offs_d[None, :] * stride_qd,
-                mask=m_m[:, None],
-                other=0.0,
-            )
-            dot = tl.dot(q, k_t, out_dtype=tl.float32)
-            acc_sum += tl.maximum(dot, 0.0)
-
-        vis = (Q_OFFSET + offs_m + 1) // R
-        valid = (offs_n[None, :] < vis[:, None]) & m_m[:, None] & m_n[None, :]
-        out_val = tl.where(valid, acc_sum, float("-inf"))
-        tl.store(
-            out_ptr + offs_m[:, None] * stride_out_t + offs_n[None, :] * stride_out_b,
-            out_val,
-            mask=(offs_m[:, None] < N_Q) & (offs_n[None, :] < N_B),
-        )
 
     @triton.jit(do_not_specialize=["M"])
     def _qsa_scatter_heads_kernel(
@@ -899,6 +839,27 @@ def _build_qgroup_union(
     assert total_tokens_kv < _MAX_PACKED_TOKENS, "token count must fit in packed int32 block keys"
     device = block_starts.device
     slots = int(block_starts.shape[1])
+    sent = total_tokens_kv + 1
+    if qg == 1:
+        # Each query's selected blocks are strictly distinct, so `qg == 1` only
+        # needs sorted ascending starts with `-1` pushed right; chunking keeps
+        # peak workspace small at 1M tokens.
+        max_u = min(slots, max(1, num_blocks))
+        union_starts = torch.empty((total_tokens_q, max_u), dtype=torch.int32, device=device)
+        union_qmask = torch.empty((total_tokens_q, max_u), dtype=torch.uint8, device=device)
+        union_lens = torch.empty((total_tokens_q,), dtype=torch.int32, device=device)
+        for lo in range(0, total_tokens_q, 65536):
+            hi = min(lo + 65536, total_tokens_q)
+            bs_c = block_starts[lo:hi]
+            safe_c = torch.where(bs_c >= 0, bs_c, sent)
+            sorted_c, _ = torch.sort(safe_c, dim=-1)
+            trimmed = sorted_c[:, :max_u]
+            valid_c = trimmed < sent
+            union_starts[lo:hi].copy_(torch.where(valid_c, trimmed, -1))
+            union_qmask[lo:hi].copy_(valid_c.to(torch.uint8))
+            union_lens[lo:hi].copy_(valid_c.sum(dim=-1, dtype=torch.int32))
+        return union_starts, union_qmask, union_lens
+
     n_qgroups = (total_tokens_q + qg - 1) // qg
     padded_t = n_qgroups * qg
     if padded_t > total_tokens_q:
@@ -907,7 +868,6 @@ def _build_qgroup_union(
     else:
         bs_pad = block_starts
 
-    sent = total_tokens_kv + 1
     bs_3d = bs_pad.view(n_qgroups, qg, slots)
     bs_safe = torch.where(bs_3d >= 0, bs_3d, sent)
     qi = torch.arange(qg, dtype=torch.int32, device=device).view(1, qg, 1)
@@ -1073,12 +1033,13 @@ class _QsaSparseAttentionFn(torch.autograd.Function):
         compress_ratio: int,
         scale: float,
         q_offset: int,
+        kl0: bool,
     ) -> torch.Tensor:
         total_tokens_q, hq, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
         total_tokens_kv, hkv = int(k.shape[0]), int(k.shape[1])
         num_blocks = int(gb_tok_start.shape[0])
         group = hq // hkv
-        qg = max(1, min(4, 32 // group))
+        qg = 1 if kl0 else max(1, min(4, 32 // group))
         brows = max(16, triton.next_power_of_2(qg * group))
         bd = max(16, triton.next_power_of_2(head_dim))
         bpt = max(1, 32 // compress_ratio)
@@ -1088,41 +1049,60 @@ class _QsaSparseAttentionFn(torch.autograd.Function):
         )
         n_qgroups = int(union_lens.shape[0])
 
-        out = torch.empty_like(q)
-        lse = torch.empty((total_tokens_q, hq), dtype=torch.float32, device=q.device)
-        _qsa_fwd_grouped_kernel[(n_qgroups, hkv)](
-            q,
-            k,
-            v,
-            out,
-            lse,
-            union_starts,
-            union_qmask,
-            union_lens,
-            scale * _LOG2E,
-            q.stride(0),
-            q.stride(1),
-            k.stride(0),
-            k.stride(1),
-            v.stride(0),
-            v.stride(1),
-            out.stride(0),
-            out.stride(1),
-            lse.stride(0),
-            union_starts.stride(0),
-            total_tokens_q,
-            total_tokens_kv,
-            q_offset,
-            G=group,
-            QG=qg,
-            BROWS=brows,
-            R=compress_ratio,
-            BLOCKS_PER_TILE=bpt,
-            D=head_dim,
-            BD=bd,
-            num_warps=4,
-            num_stages=2,
-        )
+        if kl0:
+            req_to_token = torch.arange(
+                total_tokens_kv, dtype=torch.int32, device=q.device
+            ).unsqueeze(0)
+            row_req = torch.zeros(total_tokens_q, dtype=torch.int32, device=q.device)
+            q_pos = torch.arange(total_tokens_q, dtype=torch.int32, device=q.device) + q_offset
+            out, lse = kl0_qsa_fwd(
+                q,
+                k,
+                v,
+                req_to_token,
+                row_req,
+                q_pos,
+                union_starts,
+                union_lens,
+                scale=scale,
+                compress_ratio=compress_ratio,
+            )
+        else:
+            out = torch.empty_like(q)
+            lse = torch.empty((total_tokens_q, hq), dtype=torch.float32, device=q.device)
+            _qsa_fwd_grouped_kernel[(n_qgroups, hkv)](
+                q,
+                k,
+                v,
+                out,
+                lse,
+                union_starts,
+                union_qmask,
+                union_lens,
+                scale * _LOG2E,
+                q.stride(0),
+                q.stride(1),
+                k.stride(0),
+                k.stride(1),
+                v.stride(0),
+                v.stride(1),
+                out.stride(0),
+                out.stride(1),
+                lse.stride(0),
+                union_starts.stride(0),
+                total_tokens_q,
+                total_tokens_kv,
+                q_offset,
+                G=group,
+                QG=qg,
+                BROWS=brows,
+                R=compress_ratio,
+                BLOCKS_PER_TILE=bpt,
+                D=head_dim,
+                BD=bd,
+                num_warps=4,
+                num_stages=2,
+            )
         grad_ctx = cast(_QsaSparseAttnCtx, ctx)
         grad_ctx.save_for_backward(
             q,
@@ -1147,7 +1127,19 @@ class _QsaSparseAttentionFn(torch.autograd.Function):
     def backward(
         ctx: object,
         *grad_outputs: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None, None, None, None]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]:
         grad_ctx = cast(_QsaSparseAttnCtx, ctx)
         (
             q,
@@ -1281,7 +1273,7 @@ class _QsaSparseAttentionFn(torch.autograd.Function):
         if num_splits > 1:
             dk = dk_part.sum(dim=0).to(k.dtype)
             dv = dv_part.sum(dim=0).to(v.dtype)
-        return dq, dk, dv, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None
 
 
 def qsa_sparse_attention(
@@ -1291,6 +1283,7 @@ def qsa_sparse_attention(
     selection: QsaIndexedSelection,
     *,
     scale: float,
+    kl0: bool = False,
 ) -> torch.Tensor:
     """Runs deterministic O(L * budget) grouped Triton block-sparse attention on
     flattened `[T_q, H, D]` queries and `[T_kv, H_kv, D]` keys/values."""
@@ -1307,6 +1300,7 @@ def qsa_sparse_attention(
             selection.compress_ratio,
             scale,
             selection.q_offset,
+            kl0,
         ),
     )
 
@@ -1321,6 +1315,8 @@ def _select_qsa_blocks(
     block_topk: int,
     q_offset: int = 0,
     q_len: int | None = None,
+    kl0: bool = False,
+    need_block_ids: bool = True,
 ) -> QsaIndexedSelection:
     """Computes exact FP32 QSA top-k block indices and disjoint tail slots
     without materializing bitsets or issuing GPU-to-CPU syncs."""
@@ -1360,7 +1356,11 @@ def _select_qsa_blocks(
         gb_tok_start = torch.empty(0, dtype=torch.int32, device=device)
         gb_tok_end = torch.empty(0, dtype=torch.int32, device=device)
 
-    block_ids = torch.full((total_tokens_q, total_slots), -1, dtype=torch.int32, device=device)
+    block_ids = (
+        torch.full((total_tokens_q, total_slots), -1, dtype=torch.int32, device=device)
+        if need_block_ids
+        else torch.empty((0, 0), dtype=torch.int32, device=device)
+    )
     block_starts = torch.full((total_tokens_q, total_slots), -1, dtype=torch.int32, device=device)
 
     inv_sqrt_d = 1.0 / math.sqrt(head_dim)
@@ -1392,7 +1392,8 @@ def _select_qsa_blocks(
                 )
                 valid = blk_ids_1d.unsqueeze(0) < vis.unsqueeze(1)
                 blk_i32 = blk_ids_1d.to(torch.int32).unsqueeze(0)
-                block_ids[q_st:q_en, :n_comp] = torch.where(valid, gb_base + blk_i32, -1)
+                if need_block_ids:
+                    block_ids[q_st:q_en, :n_comp] = torch.where(valid, gb_base + blk_i32, -1)
                 block_starts[q_st:q_en, :n_comp] = torch.where(
                     valid, st + blk_i32 * compress_ratio, -1
                 )
@@ -1429,42 +1430,34 @@ def _select_qsa_blocks(
                             continue
                         q_chunk = q_flat[q_st + start : q_st + end]
                         scores = score_buf[: rows_chunk * max_vis].view(rows_chunk, max_vis)
-                        _qsa_indexer_scores_kernel[
-                            (triton.cdiv(rows_chunk, 64), triton.cdiv(max_vis, 256))
-                        ](
+                        kl0_qsa_indexer_scores_prefill(
                             q_chunk,
-                            k_doc,
-                            scores,
-                            q_chunk.stride(0),
-                            q_chunk.stride(1),
-                            q_chunk.stride(2),
-                            k_doc.stride(0),
-                            k_doc.stride(1),
-                            scores.stride(0),
-                            scores.stride(1),
-                            rows_chunk,
-                            max_vis,
-                            q_base_off + start,
-                            R=compress_ratio,
-                            H=n_heads,
-                            D=head_dim,
-                            BM=64,
-                            BN=256,
-                            num_warps=8,
-                            num_stages=3,
+                            k_doc[:max_vis],
+                            compress_ratio=compress_ratio,
+                            q_offset=q_base_off + start,
+                            out=scores,
                         )
                         k_eff = min(k_slots, max_vis)
-                        values, selected = scores.topk(k_eff, dim=-1, sorted=True)
-                        keep = torch.isfinite(values)
-                        sel_i32 = selected.to(torch.int32)
-                        block_ids[q_st + start : q_st + end, :k_eff] = torch.where(
-                            keep, gb_base + sel_i32, -1
-                        )
+                        if kl0:
+                            sel_i32 = topk_nonneg_tie_free(scores, k_eff)
+                            keep = sel_i32 >= 0
+                        else:
+                            values, selected = scores.topk(k_eff, dim=-1, sorted=True)
+                            keep = torch.isfinite(values)
+                            sel_i32 = selected.to(torch.int32)
+                        if need_block_ids:
+                            block_ids[q_st + start : q_st + end, :k_eff] = torch.where(
+                                keep, gb_base + sel_i32, -1
+                            )
                         block_starts[q_st + start : q_st + end, :k_eff] = torch.where(
                             keep, st + sel_i32 * compress_ratio, -1
                         )
                     del score_buf
                 else:
+                    if kl0 and max_vis_doc > 0:
+                        raise ValueError(
+                            "kl0=true QSA indexer requires CUDA BF16/FP16 Triton score kernel"
+                        )
                     keys_f32 = pooled[d_idx, :n_comp].float()
                     chunk = max(1, _WORKSPACE_BYTES // max(1, n_heads * max(1, max_vis_doc) * 4))
                     for start in range(0, rows_d, chunk):
@@ -1485,16 +1478,18 @@ def _select_qsa_blocks(
                         values, selected = scores.topk(k_eff, dim=-1)
                         keep = torch.isfinite(values)
                         sel_i32 = selected.to(torch.int32)
-                        block_ids[q_st + start : q_st + end, :k_eff] = torch.where(
-                            keep, gb_base + sel_i32, -1
-                        )
+                        if need_block_ids:
+                            block_ids[q_st + start : q_st + end, :k_eff] = torch.where(
+                                keep, gb_base + sel_i32, -1
+                            )
                         block_starts[q_st + start : q_st + end, :k_eff] = torch.where(
                             keep, st + sel_i32 * compress_ratio, -1
                         )
 
         has_tail = ((pos_d + 1) % compress_ratio) != 0
         tail_blk = torch.div(pos_d, compress_ratio, rounding_mode="floor")
-        block_ids[q_st:q_en, k_slots] = torch.where(has_tail, gb_base + tail_blk, -1)
+        if need_block_ids:
+            block_ids[q_st:q_en, k_slots] = torch.where(has_tail, gb_base + tail_blk, -1)
         block_starts[q_st:q_en, k_slots] = torch.where(has_tail, st + tail_blk * compress_ratio, -1)
 
     return QsaIndexedSelection(
@@ -1641,6 +1636,8 @@ def _make_fast_indexer_forward(
     orig_forward: Callable[..., object],
     cp_holder: QsaCpHolder,
     layer_slot: int,
+    *,
+    kl0: bool = False,
 ) -> Callable[..., object]:
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import (
         apply_rotary_pos_emb_absolute as _apply_rope_abs,
@@ -1663,6 +1660,13 @@ def _make_fast_indexer_forward(
             or indexer.config.sequence_parallel
             or core_attn.sparse_backend == "dense_masked"
         ):
+            if kl0:
+                raise RuntimeError(
+                    "KL0 QSA requires non-SP rotary_pos_emb and sparse_backend!='dense_masked', "
+                    f"got rotary={rotary_pos_emb is not None}, "
+                    f"sp={indexer.config.sequence_parallel}, "
+                    f"sparse_backend={core_attn.sparse_backend!r}"
+                )
             return orig_forward(hidden_states, rotary_pos_emb, packed_seq_params)
         rope = rotary_pos_emb[0] if isinstance(rotary_pos_emb, tuple) else rotary_pos_emb
         is_thd = (
@@ -1768,10 +1772,15 @@ def _make_fast_indexer_forward(
         n_docs = len(doc_lens_host)
         max_doc_len = max(doc_lens_host, default=0)
         max_complete_blocks = max_doc_len // r
-        if max_complete_blocks <= indexer.block_topk and not indexer.config.qsa_force_sparse:
+        if (
+            not kl0
+            and max_complete_blocks <= indexer.block_topk
+            and not indexer.config.qsa_force_sparse
+        ):
             empty = torch.empty(0, dtype=torch.int32, device=device)
             return QsaIndexedSelection(empty, empty, empty, empty, r, all_selected=True)
 
+        outer_grad = torch.is_grad_enabled()
         with torch.no_grad():
             qk, _ = indexer.index_qk_proj(hidden_states)
             q, raw_keys = torch.split(
@@ -1867,6 +1876,8 @@ def _make_fast_indexer_forward(
                 doc_lens_host,
                 compress_ratio=r,
                 block_topk=indexer.block_topk,
+                kl0=kl0,
+                need_block_ids=outer_grad,
             )
 
     return _forward
@@ -1876,6 +1887,8 @@ def _make_fast_core_attention_forward(
     core_attn: _QsaCoreAttentionProto,
     orig_forward: Callable[..., torch.Tensor],
     cp_holder: QsaCpHolder,
+    *,
+    kl0: bool = False,
 ) -> Callable[..., torch.Tensor]:
     def _forward(
         _self: object,
@@ -1892,6 +1905,12 @@ def _make_fast_core_attention_forward(
             not isinstance(selection, QsaIndexedSelection)
             or core_attn.sparse_backend == "dense_masked"
         ):
+            if kl0:
+                raise RuntimeError(
+                    "KL0 QSA core attention requires QsaIndexedSelection and "
+                    f"sparse_backend!='dense_masked', got selection={type(selection).__name__}, "
+                    f"sparse_backend={core_attn.sparse_backend!r}"
+                )
             return orig_forward(
                 query,
                 key,
@@ -1903,7 +1922,12 @@ def _make_fast_core_attention_forward(
             )
         try:
             cp = cp_holder.active
-            if selection.all_selected and cp is None and not core_attn.config.qsa_force_sparse:
+            if (
+                not kl0
+                and selection.all_selected
+                and cp is None
+                and not core_attn.config.qsa_force_sparse
+            ):
                 return core_attn.dense_core_attention(
                     query,
                     key,
@@ -1931,6 +1955,7 @@ def _make_fast_core_attention_forward(
                     value.contiguous(),
                     selection,
                     scale=core_attn.softmax_scale,
+                    kl0=kl0,
                 )
                 return out.reshape(total_tokens, hq * head_dim)
 
@@ -1950,7 +1975,12 @@ def _make_fast_core_attention_forward(
                     _AllGatherKVFn.apply(k_flat, v_flat, cp.group),
                 )
             out = qsa_sparse_attention(
-                q_flat, k_flat, v_flat, selection, scale=core_attn.softmax_scale
+                q_flat,
+                k_flat,
+                v_flat,
+                selection,
+                scale=core_attn.softmax_scale,
+                kl0=kl0,
             )
             return out.view(b, s, hq * head_dim).transpose(0, 1).contiguous()
         finally:
@@ -1959,14 +1989,14 @@ def _make_fast_core_attention_forward(
     return _forward
 
 
-def _make_cp_can_skip_indexer(
+def _make_can_skip_indexer(
     orig_can_skip: Callable[[torch.Tensor], bool],
     cp_holder: QsaCpHolder,
+    *,
+    kl0: bool = False,
 ) -> Callable[[object, torch.Tensor], bool]:
     def _can_skip(_self: object, hidden_states: torch.Tensor) -> bool:
-        if cp_holder.active is not None:
-            # Always invoke the indexer under CP so global keys are gathered and
-            # causal block selection runs against global sequence positions.
+        if kl0 or cp_holder.active is not None:
             return False
         return orig_can_skip(hidden_states)
 
@@ -1974,7 +2004,10 @@ def _make_cp_can_skip_indexer(
 
 
 def install_qsa_fast_path(
-    chunks: Sequence[torch.nn.Module], device: torch.device
+    chunks: Sequence[torch.nn.Module],
+    device: torch.device,
+    *,
+    kl0: bool = False,
 ) -> QsaCpHolder | None:
     """Replaces `QSAIndexer` and `QSACoreAttention` forward passes on Qwen4
     sparse-attention layers with sync-free block selection and deterministic
@@ -2001,12 +2034,37 @@ def install_qsa_fast_path(
             indexer = qsa_mod.indexer
             core_attn = qsa_mod.core_attention
             if not (isinstance(indexer, QSAIndexer) and isinstance(core_attn, QSACoreAttention)):
+                if kl0:
+                    raise ValueError(
+                        "kl0=true requires QSAIndexer and QSACoreAttention on every QSA layer"
+                    )
                 continue
             if not _is_power_of_two(indexer.compress_ratio):
+                if kl0:
+                    raise ValueError(
+                        f"kl0=true QSA requires power-of-two compress_ratio, "
+                        f"got {indexer.compress_ratio}"
+                    )
                 continue
             if indexer.kv_heads != 1:
+                if kl0:
+                    raise ValueError(
+                        f"kl0=true QSA requires indexer kv_heads=1, got {indexer.kv_heads}"
+                    )
                 continue
+            if kl0 and not (
+                1 <= indexer.n_heads <= 16
+                and 16 <= indexer.head_dim <= 256
+                and _is_power_of_two(indexer.head_dim)
+            ):
+                raise ValueError(
+                    f"kl0=true QSA requires indexer n_heads in [1, 16] and power-of-two "
+                    f"head_dim in [16, 256], got n_heads={indexer.n_heads}, "
+                    f"head_dim={indexer.head_dim}"
+                )
             if bool(getattr(qsa_mod.config, "sequence_parallel", False)):
+                if kl0:
+                    raise ValueError("kl0=true QSA does not support sequence_parallel=True")
                 continue
             kv_channels = getattr(qsa_mod.config, "kv_channels", None)
             num_q = getattr(qsa_mod.config, "num_attention_heads", None)
@@ -2020,25 +2078,34 @@ def install_qsa_fast_path(
                 and num_q % num_kv == 0
                 and _is_power_of_two(num_q // num_kv)
             ):
+                if kl0:
+                    raise ValueError(
+                        f"kl0=true QSA requires head_dim in [16, 256] and power-of-two GQA group "
+                        f"size, got kv_channels={kv_channels}, num_q={num_q}, num_kv={num_kv}"
+                    )
                 continue
 
             indexer.forward = types.MethodType(
                 _make_fast_indexer_forward(
-                    indexer, core_attn, indexer.forward, cp_holder, len(patched_ids)
+                    indexer, core_attn, indexer.forward, cp_holder, len(patched_ids), kl0=kl0
                 ),
                 indexer,
             )
             core_attn.forward = types.MethodType(
-                _make_fast_core_attention_forward(core_attn, core_attn.forward, cp_holder),
+                _make_fast_core_attention_forward(core_attn, core_attn.forward, cp_holder, kl0=kl0),
                 core_attn,
             )
             orig_skip = getattr(module, "_can_skip_indexer", None)
             if callable(orig_skip):
                 module._can_skip_indexer = types.MethodType(
-                    _make_cp_can_skip_indexer(
-                        cast(Callable[[torch.Tensor], bool], orig_skip), cp_holder
+                    _make_can_skip_indexer(
+                        cast(Callable[[torch.Tensor], bool], orig_skip), cp_holder, kl0=kl0
                     ),
                     module,
+                )
+            elif kl0:
+                raise RuntimeError(
+                    f"kl0=true QSA expected callable _can_skip_indexer on {type(module).__name__}"
                 )
             patched_ids.append(id(module))
 

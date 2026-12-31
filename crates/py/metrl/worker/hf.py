@@ -21,7 +21,6 @@ ATTN_MODULES: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
 # LoRA (`in_proj_b` and `in_proj_a` have no LoRA support in SGLang 1.0).
 LINEAR_ATTN_MODULES: tuple[str, ...] = ("in_proj_qkv", "in_proj_z", "out_proj")
 MLP_MODULES: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
-# Packed 3-D routed MoE expert projections (`[num_experts, out, in]`).
 MOE_EXPERT_MODULES: tuple[str, ...] = ("gate_up_proj", "down_proj")
 UNEMBEDDING: str = "lm_head"
 
@@ -128,30 +127,133 @@ def inspect_hf_base(
     )
 
 
-def _discover_shards(directory: Path) -> list[Path]:
+def validate_kl0_base(spec: HFModelSpec) -> None:
+    """Rejects Hugging Face base architectures and config flags unsupported by
+    KL0 so Megatron and SGLang fail fast with identical rules."""
+    name = spec.base.name
+    raw_cfg = spec.config
+    text_cfg = spec.text_config
+
+    def pick(key: str) -> object:
+        val = text_cfg.get(key)
+        return raw_cfg.get(key) if val is None else val
+
+    if bool(text_cfg.get("quantization_config")) or bool(raw_cfg.get("quantization_config")):
+        raise ValueError(f"base {name!r}: kl0=true does not support quantized models")
+    if bool(pick("qk_nope_head_dim")):
+        raise ValueError(f"base {name!r}: kl0=true does not support MLA models")
+    for cap_key in ("attn_logit_softcapping", "final_logit_softcapping"):
+        cap = pick(cap_key)
+        if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap != 0:
+            raise ValueError(f"base {name!r}: kl0=true does not support {cap_key}")
+    sliding_window = pick("sliding_window")
+    use_sliding_window = pick("use_sliding_window")
+    layer_types = pick("layer_types")
+    has_sliding_layer = isinstance(layer_types, list) and any(
+        isinstance(lt, str) and "sliding" in lt.lower() for lt in layer_types
+    )
+    if has_sliding_layer or (sliding_window is not None and use_sliding_window is not False):
+        raise ValueError(
+            f"base {name!r}: kl0=true does not support sliding-window attention models"
+        )
+    for act_key in ("hidden_act", "hidden_activation"):
+        act = pick(act_key)
+        if act is not None and (not isinstance(act, str) or act.lower() not in ("silu", "swish")):
+            raise ValueError(
+                f"base {name!r}: kl0=true requires SiLU activation, got {act_key}={act!r}"
+            )
+    is_moe = (
+        any(mod.num_experts > 0 for mod in spec.base.lora_modules.values())
+        or (_configured_num_experts(raw_cfg, text_cfg) or 0) > 0
+    )
+    if is_moe:
+        if any(
+            isinstance(val, int) and not isinstance(val, bool) and val > 1
+            for key in ("n_group", "topk_group", "num_groups", "group_topk")
+            for val in (pick(key),)
+        ):
+            raise ValueError(f"base {name!r}: kl0=true does not support grouped MoE routing")
+        scoring_func = pick("scoring_func")
+        if scoring_func is not None and (
+            not isinstance(scoring_func, str) or scoring_func.lower() != "softmax"
+        ):
+            raise ValueError(
+                f"base {name!r}: kl0=true requires softmax MoE scoring_func, got {scoring_func!r}"
+            )
+        if any(bool(pick(key)) for key in ("router_bias", "moe_router_bias", "use_expert_bias")):
+            raise ValueError(f"base {name!r}: kl0=true does not support MoE router or expert bias")
+    is_gdn = (
+        any(".linear_attn." in mod_name for mod_name in spec.base.lora_modules)
+        or (
+            isinstance(layer_types, list)
+            and any(isinstance(lt, str) and "linear" in lt.lower() for lt in layer_types)
+        )
+        or pick("linear_conv_kernel_dim") is not None
+        or bool(pick("linear_conv_bias"))
+        or pick("linear_num_key_heads") is not None
+    )
+    if is_gdn:
+        conv_k = pick("linear_conv_kernel_dim")
+        if isinstance(conv_k, int) and not isinstance(conv_k, bool) and conv_k != 4:
+            raise ValueError(
+                f"base {name!r}: kl0=true requires GDN linear_conv_kernel_dim=4, got {conv_k}"
+            )
+        if bool(pick("linear_conv_bias")):
+            raise ValueError(f"base {name!r}: kl0=true does not support GDN conv bias")
+    for idx_kv_key in ("indexer_kv_heads", "index_n_kv_heads"):
+        idx_kv = pick(idx_kv_key)
+        if isinstance(idx_kv, int) and not isinstance(idx_kv, bool) and idx_kv != 1:
+            raise ValueError(f"base {name!r}: kl0=true requires QSA {idx_kv_key}=1, got {idx_kv}")
+
+
+def index_safetensors_shards(directory: Path) -> dict[str, Path]:
+    """Maps every safetensors tensor name under `directory` to its validated
+    shard path, handling both indexed and unindexed checkpoint layouts."""
+    indexed = _load_index_weight_map(directory)
+    if indexed is not None:
+        return indexed
+    tensor_to_shard: dict[str, Path] = {}
+    for shard in _discover_shards(directory):
+        for name, entry in _read_shard_header(shard).items():
+            if name == "__metadata__" or not isinstance(entry, dict):
+                continue
+            key = str(name)
+            if key in tensor_to_shard:
+                raise ValueError(f"{shard}: duplicate tensor {key!r}")
+            tensor_to_shard[key] = shard
+    return tensor_to_shard
+
+
+def _load_index_weight_map(directory: Path) -> dict[str, Path] | None:
     index_path = directory / "model.safetensors.index.json"
-    if index_path.is_file():
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        weight_map = index.get("weight_map") if isinstance(index, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError(f"{index_path}: missing weight_map")
-        names = sorted({str(shard) for shard in weight_map.values()})
-        root_resolved = directory.resolve()
-        shards: list[Path] = []
-        for name in names:
-            rel = Path(name)
-            # Validate lexically and ensure parent directories stay inside
-            # `directory`, without resolving the leaf symlink (HF Hub snapshot
-            # directories symlink each shard to `../../blobs/<sha256>`).
-            if not name or rel.is_absolute() or ".." in rel.parts:
-                raise ValueError(f"{index_path}: invalid shard path {name!r}")
-            shard = directory / rel
-            if not shard.parent.resolve().is_relative_to(root_resolved):
-                raise ValueError(f"{index_path}: shard parent escapes {directory}: {name!r}")
-            if not shard.is_file():
-                raise ValueError(f"{index_path}: shard {name!r} does not exist under {directory}")
-            shards.append(shard)
-        return shards
+    if not index_path.is_file():
+        return None
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"{index_path}: missing weight_map")
+    root_resolved = directory.resolve()
+    validated: dict[str, Path] = {}
+    for name in sorted({str(shard) for shard in weight_map.values()}):
+        rel = Path(name)
+        # Validate lexically and ensure parent directories stay inside
+        # `directory`, without resolving the leaf symlink (HF Hub snapshot
+        # directories symlink each shard to `../../blobs/<sha256>`).
+        if not name or rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"{index_path}: invalid shard path {name!r}")
+        shard = directory / rel
+        if not shard.parent.resolve().is_relative_to(root_resolved):
+            raise ValueError(f"{index_path}: shard parent escapes {directory}: {name!r}")
+        if not shard.is_file():
+            raise ValueError(f"{index_path}: shard {name!r} does not exist under {directory}")
+        validated[name] = shard
+    return {str(tensor): validated[str(shard)] for tensor, shard in weight_map.items()}
+
+
+def _discover_shards(directory: Path) -> list[Path]:
+    indexed = _load_index_weight_map(directory)
+    if indexed is not None:
+        return sorted(set(indexed.values()))
     single = directory / "model.safetensors"
     if single.is_file():
         return [single]
@@ -186,20 +288,24 @@ def _compute_revision(raw_config: Mapping[str, object], directory: Path, shards:
     return digest.hexdigest()
 
 
+def _read_shard_header(shard: Path) -> dict[str, object]:
+    with shard.open("rb") as handle:
+        raw_len = handle.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"{shard}: truncated safetensors header")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        if header_len == 0 or header_len > _MAX_HEADER_BYTES:
+            raise ValueError(f"{shard}: invalid safetensors header size {header_len}")
+        header = json.loads(handle.read(header_len).decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"{shard}: safetensors header is not a JSON object")
+    return header
+
+
 def _read_tensor_shapes(shards: list[Path]) -> dict[str, list[int]]:
     shapes: dict[str, list[int]] = {}
     for shard in shards:
-        with shard.open("rb") as handle:
-            raw_len = handle.read(8)
-            if len(raw_len) != 8:
-                raise ValueError(f"{shard}: truncated safetensors header")
-            (header_len,) = struct.unpack("<Q", raw_len)
-            if header_len == 0 or header_len > _MAX_HEADER_BYTES:
-                raise ValueError(f"{shard}: invalid safetensors header size {header_len}")
-            header = json.loads(handle.read(header_len).decode("utf-8"))
-        if not isinstance(header, dict):
-            raise ValueError(f"{shard}: safetensors header is not a JSON object")
-        for name, entry in header.items():
+        for name, entry in _read_shard_header(shard).items():
             if name == "__metadata__" or not isinstance(entry, dict):
                 continue
             shape = entry.get("shape")
@@ -239,6 +345,7 @@ def _discover_lora_modules(
     modules: dict[str, LoraModule] = {}
     prefixes: set[str] = set()
     moe_layers: dict[str, set[str]] = {}
+    unpacked_moe: dict[str, dict[int, dict[str, int]]] = {}
     for name in sorted(shapes):
         shape = shapes[name]
         if any(dim <= 0 for dim in shape):
@@ -250,49 +357,71 @@ def _discover_lora_modules(
             continue
         prefix, layer_key, rest = parsed
         module: LoraModule | None = None
-        if len(rest) == 3 and rest[0] == "mlp" and rest[1] == "experts":
-            leaf = rest[2]
-            if leaf.isdigit():
-                raise ValueError(
-                    f"unpacked per-expert MoE tensor {name!r} is not supported; "
-                    "only 3-D packed expert weights are supported"
-                )
-            if leaf in ("gate_proj", "up_proj"):
-                raise ValueError(
-                    f"unfused 3-D MoE tensor {name!r} is not supported; "
-                    "only fused 3-D mlp.experts.{gate_up_proj,down_proj} are supported"
-                )
-            if leaf in _MOE_EXPERT_SET:
-                if len(shape) != 3:
+        if len(rest) >= 3 and rest[0] == "mlp" and rest[1] == "experts":
+            if rest[2].isdigit():
+                if not rest[2].isascii() or (len(rest[2]) > 1 and rest[2].startswith("0")):
+                    raise ValueError(f"invalid unpacked MoE expert id in tensor {name!r}")
+                if len(rest) != 4 or rest[3] not in _MLP_SET or not has_weight:
                     raise ValueError(
-                        f"packed MoE tensor {name!r} has shape {shape}, expected 3-D [E, out, in]"
+                        f"unsupported unpacked MoE tensor {name!r}; "
+                        "expected mlp.experts.<id>.{gate_proj,up_proj,down_proj}.weight"
                     )
-                if shape[0] < 2:
+                if len(shape) != 2:
                     raise ValueError(
-                        f"packed MoE tensor {name!r} has {shape[0]} experts, expected >= 2"
+                        f"unpacked MoE tensor {name!r} has shape {shape}, expected 2-D [out, in]"
                     )
-                if expected_experts is not None and shape[0] != expected_experts:
+                leaf = rest[3]
+                if leaf == "down_proj":
+                    if shape[0] != hidden_size:
+                        raise ValueError(
+                            f"unpacked MoE tensor {name!r} has shape {shape}, "
+                            f"expected [hidden_size={hidden_size}, inter]"
+                        )
+                    inter = shape[1]
+                else:
+                    if shape[1] != hidden_size:
+                        raise ValueError(
+                            f"unpacked MoE tensor {name!r} has shape {shape}, "
+                            f"expected [inter, hidden_size={hidden_size}]"
+                        )
+                    inter = shape[0]
+                expert_id = int(rest[2])
+                unpacked_moe.setdefault(layer_key, {}).setdefault(expert_id, {})[leaf] = inter
+                prefixes.add(prefix)
+            elif len(rest) == 3:
+                leaf = rest[2]
+                if leaf in ("gate_proj", "up_proj"):
                     raise ValueError(
-                        f"packed MoE tensor {name!r} has {shape[0]} experts, "
-                        f"expected {expected_experts}"
+                        f"unfused 3-D MoE tensor {name!r} is not supported; "
+                        "only fused 3-D mlp.experts.{gate_up_proj,down_proj} are supported"
                     )
-                if leaf == "gate_up_proj" and shape[2] != hidden_size:
-                    raise ValueError(
-                        f"packed MoE tensor {name!r} has shape {shape}, "
-                        f"expected [E, out, hidden_size={hidden_size}]"
-                    )
-                if leaf == "down_proj" and shape[1] != hidden_size:
-                    raise ValueError(
-                        f"packed MoE tensor {name!r} has shape {shape}, "
-                        f"expected [E, hidden_size={hidden_size}, in]"
-                    )
-                module = LoraModule(shape[2], shape[1], "mlp", num_experts=shape[0])
-                moe_layers.setdefault(layer_key, set()).add(leaf)
-        elif len(rest) >= 3 and rest[0] == "mlp" and rest[1] == "experts" and rest[2].isdigit():
-            raise ValueError(
-                f"unpacked per-expert MoE tensor {name!r} is not supported; "
-                "only 3-D packed expert weights are supported"
-            )
+                if leaf in _MOE_EXPERT_SET:
+                    if len(shape) != 3:
+                        raise ValueError(
+                            f"packed MoE tensor {name!r} has shape {shape}, "
+                            "expected 3-D [E, out, in]"
+                        )
+                    if shape[0] < 2:
+                        raise ValueError(
+                            f"packed MoE tensor {name!r} has {shape[0]} experts, expected >= 2"
+                        )
+                    if expected_experts is not None and shape[0] != expected_experts:
+                        raise ValueError(
+                            f"packed MoE tensor {name!r} has {shape[0]} experts, "
+                            f"expected {expected_experts}"
+                        )
+                    if leaf == "gate_up_proj" and shape[2] != hidden_size:
+                        raise ValueError(
+                            f"packed MoE tensor {name!r} has shape {shape}, "
+                            f"expected [E, out, hidden_size={hidden_size}]"
+                        )
+                    if leaf == "down_proj" and shape[1] != hidden_size:
+                        raise ValueError(
+                            f"packed MoE tensor {name!r} has shape {shape}, "
+                            f"expected [E, hidden_size={hidden_size}, in]"
+                        )
+                    module = LoraModule(shape[2], shape[1], "mlp", num_experts=shape[0])
+                    moe_layers.setdefault(layer_key, set()).add(leaf)
         elif has_weight and len(shape) == 2:
             if len(rest) == 2:
                 parent, leaf = rest
@@ -315,6 +444,12 @@ def _discover_lora_modules(
                 raise ValueError(f"duplicate LoRA module {module_path!r} from tensor {name!r}")
             modules[module_path] = module
             prefixes.add(prefix)
+
+    mixed_layers = sorted(moe_layers.keys() & unpacked_moe.keys())
+    if mixed_layers:
+        raise ValueError(
+            f"MoE layer {mixed_layers[0]!r} mixes packed 3-D and unpacked per-expert tensors"
+        )
 
     layer_experts: set[int] = set()
     for layer_key, seen in sorted(moe_layers.items()):
@@ -339,15 +474,56 @@ def _discover_lora_modules(
             )
         layer_experts.add(gate_up.num_experts)
 
+    for layer_key, experts_by_id in sorted(unpacked_moe.items()):
+        num_experts = len(experts_by_id)
+        sorted_ids = sorted(experts_by_id)
+        if sorted_ids != list(range(num_experts)):
+            raise ValueError(
+                f"unpacked MoE layer {layer_key!r} has non-contiguous expert IDs: "
+                f"{sorted_ids}, expected 0..{num_experts - 1}"
+            )
+        if num_experts < 2:
+            raise ValueError(
+                f"unpacked MoE layer {layer_key!r} has {num_experts} experts, expected >= 2"
+            )
+        if expected_experts is not None and num_experts != expected_experts:
+            raise ValueError(
+                f"unpacked MoE layer {layer_key!r} has {num_experts} experts, "
+                f"expected {expected_experts}"
+            )
+        inters: set[int] = set()
+        for expert_id in sorted_ids:
+            projs = experts_by_id[expert_id]
+            missing = _MLP_SET - projs.keys()
+            if missing:
+                raise ValueError(
+                    f"unpacked MoE layer {layer_key!r} expert {expert_id} is missing "
+                    f"projection(s): {', '.join(sorted(missing))}"
+                )
+            inters.update(projs.values())
+        if len(inters) != 1:
+            raise ValueError(
+                f"unpacked MoE layer {layer_key!r} has mismatched expert intermediate dims: "
+                f"{sorted(inters)}"
+            )
+        inter = next(iter(inters))
+        modules[f"{layer_key}.mlp.experts.gate_up_proj"] = LoraModule(
+            hidden_size, 2 * inter, "mlp", num_experts=num_experts
+        )
+        modules[f"{layer_key}.mlp.experts.down_proj"] = LoraModule(
+            inter, hidden_size, "mlp", num_experts=num_experts
+        )
+        layer_experts.add(num_experts)
+
     if len(layer_experts) > 1:
         raise ValueError(
             f"checkpoint mixes MoE expert counts across layers: {sorted(layer_experts)}"
         )
 
-    if expected_experts is not None and not moe_layers:
+    if expected_experts is not None and not moe_layers and not unpacked_moe:
         raise ValueError(
-            f"checkpoint configures {expected_experts} experts but has no supported 3-D packed "
-            "mlp.experts.{gate_up_proj,down_proj} tensors"
+            f"checkpoint configures {expected_experts} experts but has no supported "
+            "mlp.experts tensors"
         )
     if len(prefixes) > 1:
         raise ValueError(f"checkpoint mixes multiple language layer prefixes: {sorted(prefixes)}")

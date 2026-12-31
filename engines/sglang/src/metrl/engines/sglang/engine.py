@@ -31,6 +31,7 @@ from metrl.worker import (
     LoraLayers,
     TrainingState,
     inspect_hf_base,
+    validate_kl0_base,
 )
 
 _ALLOWED_SETTINGS = frozenset(
@@ -41,6 +42,7 @@ _ALLOWED_SETTINGS = frozenset(
         "dp_size",
         "dtype",
         "enable_lora_overlap_loading",
+        "kl0",
         "lora_backend",
         "max_device_loras",
         "max_lora_rank",
@@ -54,8 +56,9 @@ _ALLOWED_SETTINGS = frozenset(
     }
 )
 
-_QWEN4_ARCHS = frozenset({"qwen4_moe", "qwen4_exp", "qwen4"})
+_QWEN4_ARCHS = frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4"})
 _EXTERNAL_MODELS_PKG = "metrl.engines.sglang.models"
+_KL0_HOOKS_PKG = "metrl.engines.sglang.kl0"
 
 _DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
@@ -84,6 +87,7 @@ class _Settings:
     dtype_name: str
     dtype: torch.dtype
     cuda_home: str | None
+    kl0: bool
 
 
 async def load(
@@ -139,6 +143,8 @@ def _load_base(
         max_lora_rank=settings.max_lora_rank,
         unembed_lora=settings.unembed_lora,
     )
+    if settings.kl0:
+        validate_kl0_base(spec)
 
     import sglang
 
@@ -148,7 +154,8 @@ def _load_base(
         for name in MOE_EXPERT_MODULES:
             if name not in targets:
                 targets.append(name)
-    if any(".linear_attn." in name for name in spec.base.lora_modules):
+    has_linear_attn = any(".linear_attn." in name for name in spec.base.lora_modules)
+    if has_linear_attn:
         # SGLang 1.0 expects `in_proj_qkvz` (fused q/k/v/z) and `out_proj` for
         # hybrid Gated DeltaNet layers.
         targets.extend(("in_proj_qkvz", "out_proj"))
@@ -196,6 +203,13 @@ def _load_base(
         kwargs["context_length"] = config.max_context_length
     if settings.mem_fraction_static is not None:
         kwargs["mem_fraction_static"] = settings.mem_fraction_static
+    if settings.kl0:
+        kwargs["enable_deterministic_inference"] = True
+        if has_linear_attn:
+            kwargs["mamba_ssm_dtype"] = "float32"
+        if spec.base.arch in _QWEN4_ARCHS:
+            kwargs["kv_cache_dtype"] = "bfloat16"
+            kwargs["qsa_indexer_dtype"] = "bfloat16"
     if settings.attention_backend is not None:
         kwargs["attention_backend"] = settings.attention_backend
     if settings.sampling_backend is not None:
@@ -206,12 +220,28 @@ def _load_base(
         routing_config = _read_routing_config(directory)
         kwargs["enable_return_routed_experts"] = True
 
-    external_pkg = (
-        _qwen4_external_model_package()
-        if spec.base.arch in _QWEN4_ARCHS
-        else contextlib.nullcontext()
-    )
-    with external_pkg:
+    if settings.kl0:
+        kl0_env = {
+            "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0",
+            "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS": "0",
+            "SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION": "0",
+            "SGLANG_EXTERNAL_MODEL_PACKAGE": _KL0_HOOKS_PKG,
+        }
+        if has_linear_attn:
+            kl0_env["SGLANG_MAMBA_SSM_DTYPE"] = "float32"
+            kl0_env["SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV"] = "0"
+        scoped_env: contextlib.AbstractContextManager[None] = _scoped_engine_env(
+            kl0_env,
+            register_model_pkg=_KL0_HOOKS_PKG,
+        )
+    elif spec.base.arch in _QWEN4_ARCHS:
+        scoped_env = _scoped_engine_env(
+            {"SGLANG_EXTERNAL_MODEL_PACKAGE": _EXTERNAL_MODELS_PKG},
+            register_model_pkg=_EXTERNAL_MODELS_PKG,
+        )
+    else:
+        scoped_env = contextlib.nullcontext()
+    with scoped_env:
         engine = cast(SglangLoraBackend, sglang.Engine(**kwargs))
     atexit.register(_shutdown_engine, engine)
     adapters = SglangAdapterCache(engine, compute, cached_adapters, dtype=settings.dtype)
@@ -250,29 +280,35 @@ def _read_routing_config(directory: Path) -> RoutingConfig:
 
 
 @contextlib.contextmanager
-def _qwen4_external_model_package() -> Generator[None, None, None]:
-    """Scopes `SGLANG_EXTERNAL_MODEL_PACKAGE` around `sglang.Engine` startup so
-    spawned scheduler subprocesses load Metrl's `Qwen4ExpForConditionalGeneration`
-    subclass (adding the LoRA hooks for upstream SGLang #59505) without leaking
-    the environment variable across other bases in the same worker."""
-    previous = os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE")
-    if previous is not None and previous.strip() and previous != _EXTERNAL_MODELS_PKG:
-        raise ValueError(
-            f"SGLANG_EXTERNAL_MODEL_PACKAGE is already set to {previous!r}; "
-            f"cannot register {_EXTERNAL_MODELS_PKG!r}"
-        )
-    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = _EXTERNAL_MODELS_PKG
+def _scoped_engine_env(
+    env_overrides: Mapping[str, str],
+    *,
+    register_model_pkg: str | None = None,
+) -> Generator[None, None, None]:
+    """Scopes process environment overrides and optional external model package
+    registration around `sglang.Engine` startup so spawned scheduler subprocesses
+    inherit them without leaking across other bases in the same worker."""
+    if register_model_pkg is not None:
+        previous_pkg = os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE")
+        if previous_pkg is not None and previous_pkg.strip() and previous_pkg != register_model_pkg:
+            raise ValueError(
+                f"SGLANG_EXTERNAL_MODEL_PACKAGE is already set to {previous_pkg!r}; "
+                f"cannot register {register_model_pkg!r}"
+            )
+    previous = {key: os.environ.get(key) for key in env_overrides}
+    os.environ.update(env_overrides)
     try:
-        if "sglang.srt.models.registry" in sys.modules:
+        if register_model_pkg is not None and "sglang.srt.models.registry" in sys.modules:
             from sglang.srt.models.registry import ModelRegistry
 
-            ModelRegistry.register(_EXTERNAL_MODELS_PKG, overwrite=True)
+            ModelRegistry.register(register_model_pkg, overwrite=True)
         yield
     finally:
-        if previous is None:
-            os.environ.pop("SGLANG_EXTERNAL_MODEL_PACKAGE", None)
-        else:
-            os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = previous
+        for key, old in previous.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
 
 
 def _shutdown_engine(engine: SglangLoraBackend) -> None:
@@ -289,14 +325,45 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
     if dtype is None:
         raise ValueError(f"sglang dtype must be one of {sorted(_DTYPES)}, got {dtype_raw!r}")
     dtype_name = "bfloat16" if dtype is torch.bfloat16 else "float16"
+    tp_size = _pos_int(settings, "tp_size", 1)
     dp_size = _pos_int(settings, "dp_size", 1)
     if dp_size != 1:
         raise ValueError(
             f"sglang dynamic LoRA loading requires dp_size=1, got {dp_size}; "
             "scale out by running multiple sampler workers"
         )
-    lora_backend = _opt_str(settings, "lora_backend") or "csgmv"
+    kl0 = _bool(settings, "kl0", False)
+    routing_replay = _bool(settings, "routing_replay", False)
+    raw_lora_backend = _opt_str(settings, "lora_backend")
+    attention_backend = _opt_str(settings, "attention_backend")
     moe_runner_backend = _opt_str(settings, "moe_runner_backend")
+    if kl0:
+        if dtype is not torch.bfloat16:
+            raise ValueError(f"sglang kl0=true requires dtype='bfloat16', got {dtype_raw!r}")
+        if tp_size != 1:
+            raise ValueError(f"sglang kl0=true requires tp_size=1, got {tp_size}")
+        if routing_replay:
+            raise ValueError(
+                "sglang kl0=true guarantees bitwise-identical MoE routing without R3 "
+                "overhead; set routing_replay=false"
+            )
+        if moe_runner_backend is not None:
+            raise ValueError(
+                "sglang kl0=true uses built-in batch-invariant MoE hooks and rejects "
+                f"moe_runner_backend={moe_runner_backend!r}"
+            )
+        if attention_backend is not None and attention_backend != "fa4":
+            raise ValueError(
+                f"sglang kl0=true requires attention_backend='fa4', got {attention_backend!r}"
+            )
+        attention_backend = "fa4"
+        if raw_lora_backend is not None and raw_lora_backend != "torch_native":
+            raise ValueError(
+                f"sglang kl0=true requires lora_backend='torch_native', got {raw_lora_backend!r}"
+            )
+        lora_backend = "torch_native"
+    else:
+        lora_backend = raw_lora_backend or "csgmv"
     if (
         moe_runner_backend is not None
         and moe_runner_backend.startswith("lora_")
@@ -315,21 +382,22 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
     return _Settings(
         max_lora_rank=_pos_int(settings, "max_lora_rank", 64),
         unembed_lora=_bool(settings, "unembed_lora", True),
-        tp_size=_pos_int(settings, "tp_size", 1),
+        tp_size=tp_size,
         dp_size=dp_size,
         max_device_loras=_pos_int(settings, "max_device_loras", 8),
         mem_fraction_static=_opt_fraction(settings, "mem_fraction_static"),
         lora_backend=lora_backend,
         moe_runner_backend=moe_runner_backend,
-        attention_backend=_opt_str(settings, "attention_backend"),
+        attention_backend=attention_backend,
         sampling_backend=_opt_str(settings, "sampling_backend"),
-        routing_replay=_bool(settings, "routing_replay", False),
+        routing_replay=routing_replay,
         enable_lora_overlap_loading=enable_lora_overlap_loading,
         disable_cuda_graph=_bool(settings, "disable_cuda_graph", False),
         trust_remote_code=_bool(settings, "trust_remote_code", False),
         dtype_name=dtype_name,
         dtype=dtype,
         cuda_home=_opt_str(settings, "cuda_home"),
+        kl0=kl0,
     )
 
 

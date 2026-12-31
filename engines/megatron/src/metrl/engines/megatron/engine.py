@@ -6,7 +6,7 @@ import importlib.util
 import logging
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -17,6 +17,7 @@ import torch
 from huggingface_hub import snapshot_download
 from metrl.engines.megatron.dist import DistContext, ensure_initialized
 from metrl.engines.megatron.fusions import install_non_gemm_fusions
+from metrl.engines.megatron.kl0_gdn import install_kl0_gdn
 from metrl.engines.megatron.model import (
     ALPHA,
     AdapterPair,
@@ -30,6 +31,7 @@ from metrl.engines.megatron.offload import install_chunked_moe_mlp
 from metrl.engines.megatron.qsa import install_qsa_fast_path
 from metrl.engines.megatron.qwen4 import (
     configure_qwen4_exp_config,
+    install_chunked_qwen4_ops,
     install_ple_prefetcher,
     offload_frozen_ple_to_cpu,
     register_qwen4_moe,
@@ -56,6 +58,7 @@ from metrl.worker import (
     SampleResponse,
     SamplingParams,
     inspect_hf_base,
+    validate_kl0_base,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -67,6 +70,7 @@ _ALLOWED_SETTINGS = frozenset(
         "dtype",
         "ep_size",
         "gpu_slots",
+        "kl0",
         "max_lora_rank",
         "pack_max_tokens",
         "pp_size",
@@ -107,6 +111,7 @@ class _Settings:
     tp_size: int
     pp_size: int
     ep_size: int
+    kl0: bool
 
 
 async def load(
@@ -139,7 +144,12 @@ async def load(
         torch.set_num_threads(min(torch.get_num_threads(), max(4, min(per_gpu, 8))))
 
     inspected = [await compute.run(partial(_inspect_base, config, parsed)) for config in bases]
-    if parsed.pack_max_tokens > 0 or any(
+    if parsed.kl0:
+        for _, _, spec in inspected:
+            validate_kl0_base(spec)
+        await compute.run(_enable_batch_invariant_mode)
+        await compute.run(_enable_deterministic_algorithms)
+    elif parsed.pack_max_tokens > 0 or any(
         mod.num_experts > 0 for _, _, spec in inspected for mod in spec.base.lora_modules.values()
     ):
         await compute.run(_enable_deterministic_algorithms)
@@ -316,6 +326,58 @@ def _load_base(
     use_mrope = getattr(cfg_source, "position_embedding_type", None) == "mrope" or bool(
         getattr(cfg_source, "qwen4_mrope", False)
     )
+    if settings.kl0:
+        unsupported: list[str] = []
+        if getattr(cfg_source, "num_moe_experts", None):
+            score_fn = getattr(cfg_source, "moe_router_score_function", None)
+            num_groups = getattr(cfg_source, "moe_router_num_groups", None)
+            group_topk = getattr(cfg_source, "moe_router_group_topk", None)
+            unsupported.extend(
+                label
+                for flag, label in (
+                    (bool(getattr(cfg_source, "add_bias_linear", False)), "MoE linear bias"),
+                    (
+                        bool(getattr(cfg_source, "moe_router_enable_expert_bias", False)),
+                        "MoE router expert bias",
+                    ),
+                    (
+                        (isinstance(num_groups, int) and num_groups > 1)
+                        or (isinstance(group_topk, int) and group_topk > 1),
+                        "grouped MoE routing",
+                    ),
+                    (
+                        score_fn is not None and str(score_fn).lower() != "softmax",
+                        "non-softmax MoE router scoring",
+                    ),
+                    (
+                        getattr(cfg_source, "moe_expert_capacity_factor", None) is not None,
+                        "MoE expert capacity factor",
+                    ),
+                    (
+                        bool(getattr(cfg_source, "moe_apply_probs_on_input", False)),
+                        "MoE input probability scaling",
+                    ),
+                    (
+                        getattr(cfg_source, "moe_mlp_glu_interleave_size", None) is not None,
+                        "interleaved MoE GLU",
+                    ),
+                    (
+                        getattr(cfg_source, "activation_func_clamp_value", None) is not None
+                        or getattr(cfg_source, "activation_func_tanh_clamp_scale", None)
+                        is not None,
+                        "clamped MoE activation",
+                    ),
+                    (
+                        float(getattr(cfg_source, "glu_linear_offset", 0.0) or 0.0) != 0.0,
+                        "non-zero MoE GLU linear offset",
+                    ),
+                )
+                if flag
+            )
+        if unsupported:
+            raise ValueError(
+                f"base {config.name!r}: kl0=true does not support {', '.join(unsupported)}"
+            )
     gdn_qkv_dim: int | None = None
     gdn_qkvz_dim: int | None = None
     gdn_beta_alpha_dim: int | None = None
@@ -340,19 +402,37 @@ def _load_base(
     )
 
     single_slot = (
-        install_single_slot_fast_path(chunks, wrappers, device)
+        install_single_slot_fast_path(chunks, wrappers, device, kl0=settings.kl0)
         if settings.tp_size == 1 and settings.ep_size == 1
         else None
     )
-    install_non_gemm_fusions(
-        chunks,
-        device,
-        permute_fusion_layers=(
-            single_slot.gpu_splits_moe_layers if single_slot is not None else frozenset()
-        ),
-    )
+    if settings.kl0 and has_linear_attn:
+        gdn_patched = install_kl0_gdn(
+            chunks,
+            directory,
+            spec.layer_prefix,
+            layer_index_divisor=layer_index_divisor,
+        )
+        if gdn_patched == 0:
+            raise RuntimeError(
+                f"base {config.name!r}: kl0=true detected linear_attn weights "
+                "but patched 0 GatedDeltaNet layers"
+            )
+    if not settings.kl0:
+        install_non_gemm_fusions(
+            chunks,
+            device,
+            permute_fusion_layers=(
+                single_slot.gpu_splits_moe_layers if single_slot is not None else frozenset()
+            ),
+        )
     chunked_moe = install_chunked_moe_mlp(chunks) if single_slot is not None else {}
-    qsa_cp = install_qsa_fast_path(chunks, device)
+    qsa_cp = install_qsa_fast_path(chunks, device, kl0=settings.kl0)
+    qwen4_ops = install_chunked_qwen4_ops(
+        chunks,
+        kl0=settings.kl0,
+        cp_active=(lambda: qsa_cp.active is not None) if qsa_cp is not None else None,
+    )
     share_frozen_ple_across_local_ranks(
         chunks,
         dist_ctx.dp_group,
@@ -360,7 +440,11 @@ def _load_base(
         world_size=dist_ctx.world_size,
     )
     ple_prefetch = install_ple_prefetcher(chunks, device)
-    router_replay = install_router_replay(chunks, device, layer_index_divisor=layer_index_divisor)
+    router_replay = (
+        None
+        if settings.kl0
+        else install_router_replay(chunks, device, layer_index_divisor=layer_index_divisor)
+    )
     recompute = (
         install_adaptive_recompute(
             chunks,
@@ -394,7 +478,7 @@ def _load_base(
             spec.vocab_size,
             use_mrope=use_mrope,
             route_slots=route_slots,
-            fail_fast=sharded_probe,
+            fail_fast=sharded_probe or settings.kl0,
         )
     finally:
         if base_shard is not None:
@@ -421,7 +505,8 @@ def _load_base(
                 route_slots=route_slots,
                 single_slot=single_slot,
                 ple_prefetch=ple_prefetch,
-                fail_fast=sharded_probe,
+                fail_fast=sharded_probe or settings.kl0,
+                exact=settings.kl0,
             )
             if settings.pack_max_tokens > 0
             else False
@@ -457,6 +542,7 @@ def _load_base(
         gdn_beta_alpha_dim=gdn_beta_alpha_dim,
         single_slot=single_slot,
         ple_prefetch=ple_prefetch,
+        qwen4_ops=qwen4_ops if qwen4_ops.patched > 0 else None,
         recompute=recompute,
         router_replay=router_replay,
         base_shard=base_shard,
@@ -473,6 +559,76 @@ def _load_base(
 
 class _DeterministicModule(Protocol):
     fill_uninitialized_memory: bool
+
+
+class _DynamoConfig(Protocol):
+    disable: bool
+
+
+class _BatchInvariantRMSNormCls(Protocol):
+    forward: Callable[[object, torch.Tensor, torch.Tensor, float, bool], torch.Tensor]
+
+
+class _ChunkedMarker(Protocol):
+    _metrl_chunked: bool
+
+
+def _enable_batch_invariant_mode() -> None:
+    """Enables Megatron-Core's batch-invariant Triton kernels before CUDA or
+    cuBLASLt handles initialize and disables `@jit_fuser` / TorchDynamo so
+    Inductor fast-math fusion never alters elementwise ops (such as gated
+    attention output sigmoid)."""
+    import torch._dynamo.config as dynamo_config
+
+    from megatron.core import jit
+
+    jit.disable_jit_fuser()
+    cast(_DynamoConfig, dynamo_config).disable = True
+
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        BatchInvariantRMSNormFn,
+        enable_batch_invariant_mode,
+        mean_dim,
+    )
+
+    enable_batch_invariant_mode(backend="triton")
+
+    rms_cls = cast(_BatchInvariantRMSNormCls, BatchInvariantRMSNormFn)
+    orig_fwd = rms_cls.forward
+    if not getattr(orig_fwd, "_metrl_chunked", False):
+
+        def _chunked_rmsnorm_fwd(
+            ctx: object,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            zero_centered_gamma: bool,
+        ) -> torch.Tensor:
+            if (
+                not torch.is_grad_enabled()
+                and x.is_cuda
+                and x.ndim >= 2
+                and int(x.shape[0]) > 65536
+                and int(x.numel()) > 65536 * 2048
+            ):
+                # Slice no-grad long-context RMSNorm along the sequence axis so
+                # FP32 temporaries (`x_fp32`, `x_fp32 * x_fp32`, `out_fp32`) stay
+                # bounded instead of peaking at 3x full-sequence FP32.
+                out = torch.empty_like(x)
+                w_fp32 = weight.to(device=x.device, dtype=torch.float32)
+                if zero_centered_gamma:
+                    w_fp32 = w_fp32 + 1.0
+                rows = int(x.shape[0])
+                for lo in range(0, rows, 32768):
+                    hi = min(lo + 32768, rows)
+                    c_fp32 = x[lo:hi].float()
+                    ms = mean_dim(c_fp32 * c_fp32, dim=-1, keepdim=True)
+                    out[lo:hi].copy_(((c_fp32 * torch.rsqrt(ms + eps)) * w_fp32).to(x.dtype))
+                return out
+            return orig_fwd(ctx, x, weight, eps, zero_centered_gamma)
+
+        cast(_ChunkedMarker, _chunked_rmsnorm_fwd)._metrl_chunked = True
+        rms_cls.forward = staticmethod(_chunked_rmsnorm_fwd)
 
 
 def _enable_deterministic_algorithms() -> None:
@@ -536,6 +692,23 @@ def _configure_common(
 
         _enable_deterministic_algorithms()
         target.attention_backend = AttnBackend.flash
+    if settings.kl0:
+        from megatron.core.transformer.enums import AttnBackend
+
+        target.batch_invariant_mode = True
+        target.batch_invariant_backend = "triton"
+        target.attention_backend = AttnBackend.flash
+        target.flash_attention_version = 4
+        target.bias_activation_fusion = False
+        target.apply_rope_fusion = False
+        if hasattr(cfg, "gdn_pre_gated_delta_rule_fusion"):
+            target.gdn_pre_gated_delta_rule_fusion = False
+        if hasattr(cfg, "gdn_gated_output_norm_fusion"):
+            target.gdn_gated_output_norm_fusion = False
+        if getattr(cfg, "num_moe_experts", None):
+            # BF16 router GEMM via batch-invariant mm + FP32 softmax + BF16 probs matches SGLang.
+            target.moe_router_fusion = False
+            target.moe_router_dtype = None
 
 
 def _install_fla_compat() -> None:
@@ -571,6 +744,21 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
     dtype = _DTYPES.get(dtype_raw.lower())
     if dtype is None:
         raise ValueError(f"megatron dtype must be one of {sorted(_DTYPES)}, got {dtype_raw!r}")
+    kl0 = _bool(settings, "kl0", False)
+    tp_size = _pos_int(settings, "tp_size", 1)
+    pp_size = _pos_int(settings, "pp_size", 1)
+    ep_size = _pos_int(settings, "ep_size", 1)
+    if kl0 and (tp_size != 1 or pp_size != 1 or ep_size != 1):
+        raise ValueError(
+            f"megatron kl0=true requires tp_size=pp_size=ep_size=1, "
+            f"got tp_size={tp_size}, pp_size={pp_size}, ep_size={ep_size}"
+        )
+    cp_min_tokens = _nonneg_int(settings, "cp_min_tokens", 0 if kl0 else _DEFAULT_CP_MIN_TOKENS)
+    if kl0 and cp_min_tokens > 0:
+        raise ValueError(
+            f"megatron kl0=true does not support context parallelism; "
+            f"set cp_min_tokens=0, got {cp_min_tokens}"
+        )
     return _Settings(
         device_index=_nonneg_int(settings, "device", 0),
         dtype=dtype,
@@ -580,11 +768,12 @@ def _parse_settings(settings: Mapping[str, object]) -> _Settings:
         recompute_activations=_bool(settings, "recompute_activations", True),
         score_chunk_size=_pos_int(settings, "score_chunk_size", 1024),
         pack_max_tokens=_nonneg_int(settings, "pack_max_tokens", 0),
-        cp_min_tokens=_nonneg_int(settings, "cp_min_tokens", _DEFAULT_CP_MIN_TOKENS),
+        cp_min_tokens=cp_min_tokens,
         shard_base=_bool(settings, "shard_base", True),
-        tp_size=_pos_int(settings, "tp_size", 1),
-        pp_size=_pos_int(settings, "pp_size", 1),
-        ep_size=_pos_int(settings, "ep_size", 1),
+        tp_size=tp_size,
+        pp_size=pp_size,
+        ep_size=ep_size,
+        kl0=kl0,
     )
 
 
@@ -690,9 +879,18 @@ class _ConfigurableModel(Protocol):
     mtp_num_layers: int | None
     language_max_sequence_length: int
     moe_permute_fusion: bool
+    moe_router_fusion: bool
+    moe_router_dtype: str | None
     moe_router_load_balancing_type: str
     moe_aux_loss_coeff: float
     attention_backend: object
+    batch_invariant_mode: bool
+    batch_invariant_backend: str
+    flash_attention_version: int
+    bias_activation_fusion: bool
+    apply_rope_fusion: bool
+    gdn_pre_gated_delta_rule_fusion: bool
+    gdn_gated_output_norm_fusion: bool
 
 
 class _UnsupportedSampler:

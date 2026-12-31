@@ -10,7 +10,7 @@ from typing import Protocol, cast
 
 import torch
 import torch.nn.functional as F
-from metrl.engines.megatron.qwen4 import PlePrefetcher
+from metrl.engines.megatron.qwen4 import PlePrefetcher, Qwen4ChunkedOps
 from metrl.engines.megatron.recompute import AdaptiveRecompute
 from metrl.engines.megatron.routing import RouterReplayController
 from metrl.engines.megatron.single_slot import SingleSlotRoute
@@ -142,6 +142,7 @@ class LoadedBase:
     gdn_beta_alpha_dim: int | None = None
     single_slot: SingleSlotRoute | None = None
     ple_prefetch: PlePrefetcher | None = None
+    qwen4_ops: Qwen4ChunkedOps | None = None
     recompute: AdaptiveRecompute | None = None
     router_replay: RouterReplayController | None = None
     base_shard: BaseSharder | None = None
@@ -477,6 +478,11 @@ def forward_logits(
     return logits[0, :, :vocab_size]
 
 
+class _PackedSeqParamsLike(Protocol):
+    total_tokens: int | None
+    cu_seqlens_q_cpu: torch.Tensor | None
+
+
 def _build_thd_inputs(
     token_seqs: Sequence[torch.Tensor], *, use_mrope: bool
 ) -> tuple[torch.Tensor, torch.Tensor, object, torch.Tensor, int, torch.Tensor]:
@@ -527,8 +533,9 @@ def _build_thd_inputs(
         total_tokens=None,
         seq_idx=seq_idx,
     )
-    packed.total_tokens = total_tokens
-    packed.cu_seqlens_q_cpu = cu_seqlens_cpu
+    packed_mut = cast(_PackedSeqParamsLike, packed)
+    packed_mut.total_tokens = total_tokens
+    packed_mut.cu_seqlens_q_cpu = cu_seqlens_cpu
     return ids, pos, packed, cu_seqlens, total_tokens, cu_seqlens_cpu
 
 
@@ -614,6 +621,7 @@ def probe_packed_thd(
     single_slot: SingleSlotRoute | None = None,
     ple_prefetch: PlePrefetcher | None = None,
     fail_fast: bool = False,
+    exact: bool = False,
 ) -> bool:
     """Returns True when `GPTModel` accepts `PackedSeqParams(qkv_format='thd')`
     across variable-length sequences without cross-document leakage."""
@@ -730,9 +738,20 @@ def probe_packed_thd(
     thd_lp_b = -F.cross_entropy(packed_ab[a_len:].float(), seq_b, reduction="none")
     mean_diff_a = float((thd_lp_a - ref_lp_a).abs().mean().item())
     mean_diff_b = float((thd_lp_b - ref_lp_b).abs().mean().item())
-    if not (proj_diff < 1e-2 and dup_diff < 1e-2 and mean_diff_a < 0.5 and mean_diff_b < 0.5):
+    passed = (
+        proj_diff == 0.0 and dup_diff == 0.0 and mean_diff_a == 0.0 and mean_diff_b == 0.0
+        if exact
+        else proj_diff < 1e-2 and dup_diff < 1e-2 and mean_diff_a < 0.5 and mean_diff_b < 0.5
+    )
+    if not passed:
+        if exact and fail_fast:
+            raise RuntimeError(
+                f"packed THD probe diverged in exact mode "
+                f"(proj={proj_diff:.6g}, dup={dup_diff:.6g}, "
+                f"diff_a={mean_diff_a:.6g}, diff_b={mean_diff_b:.6g})"
+            )
         _LOG.warning(
-            "packed THD probe diverged (proj=%.4f, dup=%.4f, diff_a=%.4f, diff_b=%.4f); "
+            "packed THD probe diverged (proj=%.6g, dup=%.6g, diff_a=%.6g, diff_b=%.6g); "
             "falling back to single-sequence execution",
             proj_diff,
             dup_diff,

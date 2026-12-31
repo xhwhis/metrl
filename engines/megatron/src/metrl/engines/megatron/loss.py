@@ -282,9 +282,7 @@ def gather_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor
     f32 = logits.to(torch.float32)
     if targets.ndim == 1:
         return -F.cross_entropy(f32, targets, reduction="none")
-    lse = torch.logsumexp(f32, dim=-1, keepdim=True)
-    picked = torch.gather(f32, dim=-1, index=targets)
-    return picked - lse
+    return F.log_softmax(f32, dim=-1).gather(dim=-1, index=targets)
 
 
 def clipped_surrogate(
